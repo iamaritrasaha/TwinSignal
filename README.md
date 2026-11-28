@@ -52,17 +52,17 @@ flowchart LR
 
 ## Expected behaviour
 
-On power-up, both strips run a startup swipe animation (sweeping outward at full red, then sweeping back inward to settle at 50% brightness).
+On power-up, both strips run a 4-stage startup animation: an outward red comet (`0 → 19`), an inward bounce (`19 → 0`), a smooth outward fill to `100%` red, and a smooth settle down to `50%` red.
 
 | Input | Left strip | Right strip |
 |---|---|---|
 | No input | 50% red (always-on tail light) | 50% red (always-on tail light) |
-| Brake | Outward sweep + 2 pulses, then solid 100% red | Outward sweep + 2 pulses, then solid 100% red |
-| Left indicator | Amber outward sweep, then 50% red | 50% red |
-| Right indicator | 50% red | Amber outward sweep, then 50% red |
-| Hazards (both switches) | Synchronized amber sweep, then 50% red | Synchronized amber sweep, then 50% red |
-| Brake + left | Amber sweep during indicator ON; brake red during OFF | Brake animation, then solid 100% red |
-| Brake + right | Brake animation, then solid 100% red | Amber sweep during indicator ON; brake red during OFF |
+| Brake | 3 crisp red pulses, then solid 100% red | 3 crisp red pulses, then solid 100% red |
+| Left indicator | Sequential amber sweep, then off | 50% red |
+| Right indicator | 50% red | Sequential amber sweep, then off |
+| Hazards (both switches) | Synchronized sequential amber sweep, then off | Synchronized sequential amber sweep, then off |
+| Brake + left | Amber sweep during indicator ON; brake red during OFF | Brake pulses, then solid 100% red |
+| Brake + right | Brake pulses, then solid 100% red | Amber sweep during indicator ON; brake red during OFF |
 | Brake + hazards | Both amber during indicator ON; brake red during OFF | Both amber during indicator ON; brake red during OFF |
 
 The amber sweep assumes pixel 0 is mounted at the inner edge and pixel 19 at the outer edge. Reverse the pixel order in `setAmberSweep()` if the strips are installed the other way around.

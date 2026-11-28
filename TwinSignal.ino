@@ -18,13 +18,13 @@ constexpr uint16_t LED_COUNT = 20;          // Per strip; change to match your s
 constexpr uint8_t  BRIGHTNESS = 220;        // Master brightness (0..255)
 constexpr uint32_t INDICATOR_PERIOD_MS = 1000;
 constexpr uint32_t INDICATOR_ON_MS = 500;
-constexpr uint32_t SWEEP_DURATION_MS = 280;
-constexpr uint32_t INDICATOR_FADE_MS = 100;
-constexpr uint32_t BRAKE_SWEEP_MS = 220;
-constexpr uint32_t BRAKE_PULSE_MS = 400;
-constexpr uint32_t BRAKE_ANIM_MS = BRAKE_SWEEP_MS + BRAKE_PULSE_MS;
-constexpr uint32_t STARTUP_OUT_MS = 450;
-constexpr uint32_t STARTUP_IN_MS = 450;
+constexpr uint32_t SWEEP_DURATION_MS = 260;
+constexpr uint32_t INDICATOR_FADE_MS = 80;
+constexpr uint32_t BRAKE_STROBE_MS = 360;   // 3 crisp sportbike pulses, then solid 100% red
+constexpr uint32_t BRAKE_STROBE_STEP_MS = 60;
+constexpr uint32_t STARTUP_COMET_MS = 340;
+constexpr uint32_t STARTUP_FILL_MS = 420;
+constexpr uint32_t STARTUP_SETTLE_MS = 450;
 constexpr uint32_t FRAME_INTERVAL_MS = 16;  // ~60 FPS
 
 Adafruit_NeoPixel leftStrip(LED_COUNT, Pins::LEFT_STRIP, NEO_GRB + NEO_KHZ800);
@@ -78,18 +78,15 @@ void fillStrip(Adafruit_NeoPixel &strip, uint32_t color) {
 }
 
 // Smooth sub-pixel amber sweep from pixel 0 (inner edge) outward,
-// with a soft fade-out at the end of the ON pulse.
+// with a clean fade-out at the end of the ON pulse.
 // Set reverse=true if the physical strip is installed in the opposite direction.
 void setAmberSweep(Adafruit_NeoPixel &strip,
                    uint32_t pulseElapsedMs,
-                   bool brake,
                    bool reverse = false) {
-  const uint8_t bgR = brake ? 255 : 128;
-
   if (pulseElapsedMs >= INDICATOR_ON_MS - INDICATOR_FADE_MS) {
     const float fadeT = static_cast<float>(
         pulseElapsedMs - (INDICATOR_ON_MS - INDICATOR_FADE_MS)) / INDICATOR_FADE_MS;
-    const uint32_t c = lerpColor(255, 105, 0, bgR, 0, 0, smoothstep(fadeT));
+    const uint32_t c = lerpColor(255, 105, 0, 0, 0, 0, smoothstep(fadeT));
     fillStrip(strip, c);
     return;
   }
@@ -105,41 +102,59 @@ void setAmberSweep(Adafruit_NeoPixel &strip,
   }
 }
 
-void renderBrake(Adafruit_NeoPixel &strip, uint32_t brakeElapsedMs, bool reverse = false) {
-  if (brakeElapsedMs < BRAKE_SWEEP_MS) {
-    // Smooth eased outward sweep from 50% tail light to 100% red.
-    const float progress = smoothstep(
-        static_cast<float>(brakeElapsedMs) / BRAKE_SWEEP_MS);
-    const float head = progress * LED_COUNT;
-
-    for (uint16_t i = 0; i < LED_COUNT; ++i) {
-      const uint16_t pixel = reverse ? (LED_COUNT - 1 - i) : i;
-      const float coverage = clamp01(head - static_cast<float>(i));
-      strip.setPixelColor(pixel, lerpColor(128, 0, 0, 255, 0, 0, coverage));
-    }
-    return;
-  }
-
-  if (brakeElapsedMs < BRAKE_ANIM_MS) {
-    // Two smooth cosine-eased pulses before settling at solid 100% red.
-    const float pulseT = static_cast<float>(brakeElapsedMs - BRAKE_SWEEP_MS) / BRAKE_PULSE_MS;
-    const float wave = 0.5f + 0.5f * cosf(pulseT * 4.0f * static_cast<float>(M_PI));
-    const uint32_t c = lerpColor(90, 0, 0, 255, 0, 0, wave);
-    fillStrip(strip, c);
+void renderBrake(Adafruit_NeoPixel &strip, uint32_t brakeElapsedMs) {
+  if (brakeElapsedMs < BRAKE_STROBE_MS) {
+    // 3 crisp sportbike brake pulses (100% <-> low red) before solid 100% red.
+    const uint32_t step = brakeElapsedMs / BRAKE_STROBE_STEP_MS;
+    const bool highPhase = (step % 2) == 0;
+    fillStrip(strip, highPhase ? RED : Adafruit_NeoPixel::Color(35, 0, 0));
     return;
   }
 
   fillStrip(strip, RED);
 }
 
-void runStartupAnimation() {
-  // Phase 1: Smooth outward sweep from 0% to 100% red at ~60 FPS.
-  const uint32_t startOut = millis();
-  while (true) {
-    const uint32_t elapsed = millis() - startOut;
-    const float progress = smoothstep(static_cast<float>(elapsed) / STARTUP_OUT_MS);
-    const float head = progress * LED_COUNT;
+void renderCometFrame(float headPos, float tailWidth) {
+  for (uint16_t i = 0; i < LED_COUNT; ++i) {
+    const float dist = fabsf(static_cast<float>(i) - headPos);
+    const float intensity = clamp01(1.0f - (dist / tailWidth));
+    const float eased = intensity * intensity;
+    const uint32_t c = lerpColor(0, 0, 0, 255, 0, 0, eased);
+    leftStrip.setPixelColor(i, c);
+    rightStrip.setPixelColor(i, c);
+  }
+  leftStrip.show();
+  rightStrip.show();
+}
 
+void runStartupAnimation() {
+  const float tailWidth = 4.5f;
+
+  // 1. Outward red comet (0 -> 19)
+  uint32_t phaseStart = millis();
+  while (true) {
+    const uint32_t elapsed = millis() - phaseStart;
+    const float t = smoothstep(static_cast<float>(elapsed) / STARTUP_COMET_MS);
+    renderCometFrame(t * (LED_COUNT - 1), tailWidth);
+    if (elapsed >= STARTUP_COMET_MS) break;
+    delay(FRAME_INTERVAL_MS);
+  }
+
+  // 2. Bounce comet back inward (19 -> 0)
+  phaseStart = millis();
+  while (true) {
+    const uint32_t elapsed = millis() - phaseStart;
+    const float t = smoothstep(static_cast<float>(elapsed) / STARTUP_COMET_MS);
+    renderCometFrame((1.0f - t) * (LED_COUNT - 1), tailWidth);
+    if (elapsed >= STARTUP_COMET_MS) break;
+    delay(FRAME_INTERVAL_MS);
+  }
+
+  // 3. Smooth outward fill to 100% red
+  phaseStart = millis();
+  while (true) {
+    const uint32_t elapsed = millis() - phaseStart;
+    const float head = smoothstep(static_cast<float>(elapsed) / STARTUP_FILL_MS) * LED_COUNT;
     for (uint16_t i = 0; i < LED_COUNT; ++i) {
       const float coverage = clamp01(head - static_cast<float>(i));
       const uint32_t c = lerpColor(0, 0, 0, 255, 0, 0, coverage);
@@ -148,29 +163,21 @@ void runStartupAnimation() {
     }
     leftStrip.show();
     rightStrip.show();
-
-    if (elapsed >= STARTUP_OUT_MS) break;
+    if (elapsed >= STARTUP_FILL_MS) break;
     delay(FRAME_INTERVAL_MS);
   }
 
-  // Phase 2: Smooth inward sweep settling from 100% red to 50% tail light.
-  const uint32_t startIn = millis();
+  // 4. Smoothly settle from 100% red down to 50% running light
+  phaseStart = millis();
   while (true) {
-    const uint32_t elapsed = millis() - startIn;
-    const float progress = smoothstep(static_cast<float>(elapsed) / STARTUP_IN_MS);
-    const float head = progress * LED_COUNT;
-
-    for (uint16_t i = 0; i < LED_COUNT; ++i) {
-      const uint16_t distFromOuter = LED_COUNT - 1 - i;
-      const float coverage = clamp01(head - static_cast<float>(distFromOuter));
-      const uint32_t c = lerpColor(255, 0, 0, 128, 0, 0, coverage);
-      leftStrip.setPixelColor(i, c);
-      rightStrip.setPixelColor(i, c);
-    }
+    const uint32_t elapsed = millis() - phaseStart;
+    const float t = smoothstep(static_cast<float>(elapsed) / STARTUP_SETTLE_MS);
+    const uint32_t c = lerpColor(255, 0, 0, 128, 0, 0, t);
+    fillStrip(leftStrip, c);
+    fillStrip(rightStrip, c);
     leftStrip.show();
     rightStrip.show();
-
-    if (elapsed >= STARTUP_IN_MS) break;
+    if (elapsed >= STARTUP_SETTLE_MS) break;
     delay(FRAME_INTERVAL_MS);
   }
 }
@@ -190,22 +197,22 @@ void renderStrip(Adafruit_NeoPixel &strip,
                  bool indicatorPulse,
                  uint32_t pulseElapsedMs) {
   if (!indicatorSelected) {
-    // No indicator on this side: brake animation/solid red, or 50% tail light.
+    // No indicator on this side: brake strobe/solid red, or 50% tail light.
     if (brake) renderBrake(strip, brakeElapsedMs);
     else fillStrip(strip, TAIL_RED);
     return;
   }
 
   if (!indicatorPulse) {
-    // Indicator's OFF interval: show brake state when braking, else 50% tail light.
+    // Indicator's OFF interval: show brake state when braking, else OFF for crisp contrast.
     if (brake) renderBrake(strip, brakeElapsedMs);
-    else fillStrip(strip, TAIL_RED);
+    else clearStrip(strip);
     return;
   }
 
   // Indicator's ON interval: run the smooth amber sweep on whichever side(s)
   // are selected. The brake input does not suppress the selected indicator.
-  setAmberSweep(strip, pulseElapsedMs, brake);
+  setAmberSweep(strip, pulseElapsedMs);
 }
 
 void printState(const Inputs &in) {
