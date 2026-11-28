@@ -21,36 +21,7 @@ The slide switches represent the motorcycle's indicator selector. The sketch gen
 
 ## Circuit Diagram & Key Mapping
 
-![TwinSignal Wiring Diagram](wiring-diagram.svg)
-
-```mermaid
-flowchart LR
-    subgraph Inputs ["Inputs & Key Mapping"]
-        BTN["BRAKE Pushbutton<br/>Key: B (Active LOW)"]
-        LSW["LEFT Slide Switch<br/>Left=GND (OFF) | Right=3V3 (ON)"]
-        RSW["RIGHT Slide Switch<br/>Left=GND (OFF) | Right=3V3 (ON)"]
-    end
-
-    subgraph ESP ["ESP32 DevKit C V4"]
-        G25["GPIO 25 (INPUT_PULLUP)"]
-        G26["GPIO 26 (INPUT_PULLDOWN)"]
-        G27["GPIO 27 (INPUT_PULLDOWN)"]
-        G18["GPIO 18 (TX Data)"]
-        G19["GPIO 19 (TX Data)"]
-        PWR["5V / 3V3 / GND"]
-    end
-
-    subgraph Outputs ["LED Strips (20 WS2812 Pixels Each)"]
-        LS["Left Strip (DIN)<br/>VDD=5V, VSS=GND"]
-        RS["Right Strip (DIN)<br/>VDD=5V, VSS=GND"]
-    end
-
-    BTN -->|"1.l -> GPIO 25, 2.l -> GND"| G25
-    LSW -->|"Common (2) -> GPIO 26"| G26
-    RSW -->|"Common (2) -> GPIO 27"| G27
-    G18 -->|"DIN"| LS
-    G19 -->|"DIN"| RS
-```
+![TwinSignal Wiring Diagram](wiring-diagram.svg?raw=true)
 
 ## Expected behaviour
 
