@@ -1,7 +1,7 @@
 #include <Adafruit_NeoPixel.h>
 #include <math.h>
 
-// TwinSignal — standalone dual-strip brake + turn-indicator simulation for Wokwi.
+// TwinSignal - standalone dual-strip brake + turn-indicator simulation for Wokwi.
 // This sketch models the bike's indicator switch state and generates the
 // flashing cycle locally. Physical-bike firmware will instead read protected
 // 12 V brake/indicator inputs through suitable interface circuitry.

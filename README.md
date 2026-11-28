@@ -21,6 +21,8 @@ The slide switches represent the motorcycle's indicator selector. The sketch gen
 
 ## Circuit Diagram & Key Mapping
 
+![TwinSignal Wiring Diagram](wiring-diagram.svg)
+
 ```mermaid
 flowchart LR
     subgraph Inputs ["Inputs & Key Mapping"]
@@ -87,3 +89,7 @@ The amber sweep assumes pixel 0 is mounted at the inner edge and pixel 19 at the
 ## Scope and physical-build warning
 
 This simulation validates the LED logic and input combinations only. It does **not** model a motorcycle's 12 V electrical system, voltage spikes, load-dump events, grounding faults, waterproofing, or legal lighting requirements. Do not connect an ESP32 GPIO directly to a motorcycle's 12 V brake or indicator wire. A real build needs automotive-rated power conditioning and protected input interfaces, and the original brake/indicator lights must remain fully functional.
+
+## Copyright
+
+Copyright (c) 2026 Aritra Saha. All rights reserved.
