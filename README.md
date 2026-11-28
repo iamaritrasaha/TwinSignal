@@ -25,7 +25,24 @@ The slide switches represent the motorcycle's indicator selector. The sketch gen
 
 ## Expected behaviour
 
-On power-up, both strips run a 4-stage startup animation: an outward red comet (`0 → 19`), an inward bounce (`19 → 0`), a smooth outward fill to `100%` red, and a smooth settle down to `50%` red.
+On power-up, both strips run a 4-stage startup animation: an outward red comet (`0 → 19`), an inward bounce (`19 → 0`), a smooth outward fill to `100%` red, and a smooth settle down to `50%` red. Hold **BRAKE** during the animation to skip straight to the tail light, or set `RUN_STARTUP_ANIMATION = false` in the sketch to boot directly to the tail light.
+
+## Configuring
+
+All tunables live in the `Configuration` section at the top of `TwinSignal.ino`:
+
+| Knob | Purpose |
+|---|---|
+| `LEFT_STRIP_CONFIG` / `RIGHT_STRIP_CONFIG` | Per-strip pin, pixel count, `reverseSweep` direction and colour order. The two strips may have different pixel counts. |
+| `BRAKE_ACTIVE_LEVEL` / `SWITCH_ACTIVE_LEVEL` | Pin level that counts as active (`LOW` = input pulls to GND, `HIGH` = input fed 3V3); pull-up/pull-down pin modes follow automatically. |
+| `INDICATOR_PERIOD_MS` / `INDICATOR_ON_MS` | Flasher cycle length and its ON window. |
+| `SWEEP_DURATION_MS` / `INDICATOR_FADE_MS` | Amber sweep travel time and fade-out. |
+| `BRAKE_STROBE_MS` / `BRAKE_STROBE_STEP_MS` | Brake strobe length and half-pulse width. |
+| `DEBOUNCE_MS` | Non-blocking input debounce window; `0` disables it (Wokwi switches are bounce-free, real hardware is not). |
+| `COLOR_RED` / `COLOR_TAIL` / `COLOR_AMBER` / `COLOR_BRAKE_LOW` | Palette — sweep, strobe, tail and startup animation all derive from these. |
+| `BRIGHTNESS`, `FRAME_INTERVAL_MS`, `COMET_TAIL_FRACTION` | Output level, frame rate, comet tail length. |
+
+Invalid timing combinations (a fade longer than the ON window, a sweep that no longer fits inside its ON window, zero-valued divisors that would hard-fault) are rejected at compile time with `static_assert` messages. If you change a strip's pixel count, also update the matching strip's `pixels` attribute in `diagram.json` for Wokwi.
 
 | Input | Left strip | Right strip |
 |---|---|---|
@@ -38,7 +55,7 @@ On power-up, both strips run a 4-stage startup animation: an outward red comet (
 | Brake + right | Brake pulses, then solid 100% red | Amber sweep during indicator ON; brake red during OFF |
 | Brake + hazards | Both amber during indicator ON; brake red during OFF | Both amber during indicator ON; brake red during OFF |
 
-The amber sweep assumes pixel 0 is mounted at the inner edge and pixel 19 at the outer edge. Reverse the pixel order in `setAmberSweep()` if the strips are installed the other way around.
+The amber sweep assumes pixel 0 is mounted at the inner edge and the last pixel at the outer edge. If a strip is installed the other way around, set `reverseSweep: true` in its `StripConfig` — no code changes needed.
 
 ## Load into Wokwi
 
