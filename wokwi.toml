@@ -1,0 +1,4 @@
+[wokwi]
+version = 1
+firmware = "build/TwinSignal.ino.bin"
+elf = "build/TwinSignal.ino.elf"
