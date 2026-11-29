@@ -3,7 +3,7 @@
   "author": "TwinSignal",
   "editor": "wokwi",
   "parts": [
-    { "type": "board-esp32-devkit-c-v4", "id": "esp", "top": -55, "left": 40, "attrs": {} },
+    { "type": "board-aitewinrobot-esp32c3-supermini", "id": "esp", "top": -55, "left": 40, "attrs": {} },
     { "type": "wokwi-led-strip", "id": "leftStrip", "top": -180, "left": 310, "attrs": { "pixels": "20", "pixelShape": "square" } },
     { "type": "wokwi-led-strip", "id": "rightStrip", "top": -80, "left": 310, "attrs": { "pixels": "20", "pixelShape": "square" } },
     { "type": "wokwi-pushbutton", "id": "brake", "top": 175, "left": 70, "attrs": { "color": "red", "label": "BRAKE", "key": "B", "bounce": "0" } },
@@ -14,21 +14,21 @@
   ],
   "connections": [
     [ "leftStrip:VDD", "esp:5V", "red", [ "h0" ] ],
-    [ "leftStrip:VSS", "esp:GND.1", "black", [ "h0" ] ],
-    [ "leftStrip:DIN", "esp:18", "green", [ "h0" ] ],
+    [ "leftStrip:VSS", "esp:GND", "black", [ "h0" ] ],
+    [ "leftStrip:DIN", "esp:4", "green", [ "h0" ] ],
     [ "rightStrip:VDD", "esp:5V", "red", [ "h0" ] ],
-    [ "rightStrip:VSS", "esp:GND.1", "black", [ "h0" ] ],
-    [ "rightStrip:DIN", "esp:19", "green", [ "h0" ] ],
-    [ "brake:1.l", "esp:25", "green", [ "v0" ] ],
-    [ "brake:2.l", "esp:GND.2", "black", [ "v0" ] ],
-    [ "leftSwitch:2", "esp:26", "green", [ "v0" ] ],
-    [ "leftSwitch:1", "esp:GND.2", "black", [ "v0" ] ],
+    [ "rightStrip:VSS", "esp:GND", "black", [ "h0" ] ],
+    [ "rightStrip:DIN", "esp:5", "green", [ "h0" ] ],
+    [ "brake:1.l", "esp:3", "green", [ "v0" ] ],
+    [ "brake:2.l", "esp:GND", "black", [ "v0" ] ],
+    [ "leftSwitch:2", "esp:0", "green", [ "v0" ] ],
+    [ "leftSwitch:1", "esp:GND", "black", [ "v0" ] ],
     [ "leftSwitch:3", "esp:3V3", "red", [ "v0" ] ],
-    [ "rightSwitch:2", "esp:27", "green", [ "v0" ] ],
-    [ "rightSwitch:1", "esp:GND.2", "black", [ "v0" ] ],
+    [ "rightSwitch:2", "esp:1", "green", [ "v0" ] ],
+    [ "rightSwitch:1", "esp:GND", "black", [ "v0" ] ],
     [ "rightSwitch:3", "esp:3V3", "red", [ "v0" ] ],
-    [ "esp:TX0", "$serialMonitor:RX", "", [] ],
-    [ "esp:RX0", "$serialMonitor:TX", "", [] ]
+    [ "esp:TX", "$serialMonitor:RX", "", [] ],
+    [ "esp:RX", "$serialMonitor:TX", "", [] ]
   ],
   "dependencies": {}
 }

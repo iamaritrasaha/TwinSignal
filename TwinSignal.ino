@@ -1,27 +1,71 @@
-#include <Adafruit_NeoPixel.h>
-#include <math.h>
-
-// TwinSignal - standalone dual-strip brake + turn-indicator simulation for Wokwi.
+// TwinSignal - dual-strip brake + turn-indicator firmware.
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Aritra Saha
+//
+// Official hardware target: ESP32-C3 (RISC-V, single core, Wi-Fi + BLE),
+// physically an ESP32-C3 Super Mini class development board. See README.md
+// for the verified pinout rationale and wiring.
+//
 // This sketch models the bike's indicator switch state and generates the
-// flashing cycle locally. Physical-bike firmware will instead read protected
-// 12 V brake/indicator inputs through suitable interface circuitry.
+// flashing cycle locally. Physical-bike firmware reads the original
+// brake/indicator signal circuits through suitable interface circuitry
+// (READ-ONLY: TwinSignal never drives anything back into the bike's
+// lighting circuits).
 //
 // Everything tweakable lives in the Configuration section below. The
 // static_asserts after it catch timing combinations that would misbehave at
 // runtime (unsigned underflow in the fade window, divide-by-zero faults, a
-// sweep that no longer fits inside its ON window).
+// sweep that no longer fits inside its ON window). Numeric defaults can be
+// overridden at build time with -D flags (the test harness in test/ uses
+// this) without editing the file.
+//
+// The whole sketch is non-blocking: loop() debounces inputs, advances the
+// startup state machine and renders animations from a millis() time base,
+// with no delay()-driven loops anywhere on the running path.
+
+#include <Adafruit_NeoPixel.h>
+#include <math.h>
 
 // ---------------------------------------------------------------------------
-// Configuration
+// Pin assignment (ESP32-C3)
 // ---------------------------------------------------------------------------
-
+//
+// Physical target: ESP32-C3 Super Mini (Aitewin "SuperMini" and compatible
+// clones). Verified board facts (see README "GPIO assignments" for sources):
+//
+//   - Exposed GPIOs: 0-10, 20 (UART0 RX), 21 (UART0 TX). GPIO11-17 belong to
+//     the internal flash, GPIO18/19 are the native USB pads (not on header).
+//   - Strapping pins: GPIO2 (must be HIGH at reset), GPIO8 (onboard blue
+//     LED, must be HIGH for download boot), GPIO9 (BOOT button, pulled up).
+//   - GPIO4-7 double as wired JTAG; the practical debug path on this board
+//     is USB-Serial-JTAG via the USB connector, which stays available.
+//
+// All five pins below are broken out on every Super Mini revision, none is a
+// strapping pin, none carries USB or UART0, and each idles at its inactive
+// level at reset thanks to the polarity-derived pull resistors. To support a
+// different ESP32-C3 board variant, remap them here - nothing else in the
+// firmware references raw pin numbers.
 namespace Pins {
-  constexpr uint8_t LEFT_STRIP   = 18;
-  constexpr uint8_t RIGHT_STRIP  = 19;
-  constexpr uint8_t BRAKE        = 25; // momentary button
-  constexpr uint8_t LEFT_SWITCH  = 26; // latched indicator switch
-  constexpr uint8_t RIGHT_SWITCH = 27;
+  constexpr uint8_t LEFT_STRIP   = 4;  // WS2812B data, left strip
+  constexpr uint8_t RIGHT_STRIP  = 5;  // WS2812B data, right strip
+  constexpr uint8_t BRAKE        = 3;  // brake signal input (momentary button in sim)
+  constexpr uint8_t LEFT_SWITCH  = 0;  // left indicator signal input (latched switch in sim)
+  constexpr uint8_t RIGHT_SWITCH = 1;  // right indicator signal input (latched switch in sim)
 }
+
+// Why these pins are safe:
+//   - GPIO0/1: no strapping role on ESP32-C3, so idling LOW (pull-down while
+//     the switch is off) cannot affect boot - unlike classic ESP32's GPIO0.
+//   - GPIO3: idles HIGH via pull-up (brake inactive); no reset-time role.
+//   - GPIO4/5: free, ADC1-capable, no reset-time role. Trade-off: they also
+//     mux wired JTAG (MTMS/MTDI); USB-Serial-JTAG remains available.
+//   - Deliberately NOT used: GPIO2/8/9 (strapping: boot failures if pulled
+//     against their required reset level), GPIO6/7 (exposed on some
+//     revisions but constrained - reserved), GPIO20/21 (UART0 = serial
+//     console / Wokwi serial monitor), GPIO10 (kept spare for expansion).
+//   - Inputs are 3.3 V logic only. Never wire motorcycle 12 V signals
+//     directly to a GPIO; physical deployment needs protected conditioning
+//     (see README).
 
 // Input polarity: the pin level that counts as "active". Flip these to match
 // the real interface circuitry. The matching pull-up/pull-down pin mode is
@@ -29,6 +73,10 @@ namespace Pins {
 // even if left open or mid-travel.
 constexpr uint8_t BRAKE_ACTIVE_LEVEL  = LOW;  // brake button pulls the pin to GND
 constexpr uint8_t SWITCH_ACTIVE_LEVEL = HIGH; // indicator switch feeds 3V3 when ON
+
+// ---------------------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------------------
 
 // Per-strip setup. pixelCount must match the physical strip (and the Wokwi
 // diagram's "pixels" attribute). reverseSweep flips the amber sweep for
@@ -41,27 +89,81 @@ struct StripConfig {
   neoPixelType colorOrder;
 };
 
-constexpr StripConfig LEFT_STRIP_CONFIG  = {Pins::LEFT_STRIP,  20, false, NEO_GRB + NEO_KHZ800};
-constexpr StripConfig RIGHT_STRIP_CONFIG = {Pins::RIGHT_STRIP, 20, false, NEO_GRB + NEO_KHZ800};
+#ifndef TWIN_LEFT_PIXELS
+#define TWIN_LEFT_PIXELS 20
+#endif
+#ifndef TWIN_RIGHT_PIXELS
+#define TWIN_RIGHT_PIXELS 20
+#endif
+
+constexpr StripConfig LEFT_STRIP_CONFIG  = {Pins::LEFT_STRIP,  TWIN_LEFT_PIXELS, false, NEO_GRB + NEO_KHZ800};
+constexpr StripConfig RIGHT_STRIP_CONFIG = {Pins::RIGHT_STRIP, TWIN_RIGHT_PIXELS, false, NEO_GRB + NEO_KHZ800};
 
 // Timing, in milliseconds.
-constexpr uint32_t INDICATOR_PERIOD_MS  = 1000; // full flasher cycle (ON + OFF)
-constexpr uint32_t INDICATOR_ON_MS      = 500;  // ON part of each cycle
-constexpr uint32_t SWEEP_DURATION_MS    = 260;  // amber sweep travel time
-constexpr uint32_t INDICATOR_FADE_MS    = 80;   // amber fade-out at the end of ON
-constexpr uint32_t BRAKE_STROBE_MS      = 360;  // 3 crisp pulses, then solid red
-constexpr uint32_t BRAKE_STROBE_STEP_MS = 60;   // half-period of one strobe pulse
-constexpr uint32_t STARTUP_COMET_MS     = 340;
-constexpr uint32_t STARTUP_FILL_MS      = 420;
-constexpr uint32_t STARTUP_SETTLE_MS    = 450;
-constexpr uint32_t FRAME_INTERVAL_MS    = 16;   // ~60 FPS
-constexpr uint32_t DEBOUNCE_MS          = 30;   // input debounce window; 0 = raw reads
+#ifndef TWIN_INDICATOR_PERIOD_MS
+#define TWIN_INDICATOR_PERIOD_MS 1000  // full flasher cycle (ON + OFF)
+#endif
+#ifndef TWIN_INDICATOR_ON_MS
+#define TWIN_INDICATOR_ON_MS 500      // ON part of each cycle
+#endif
+#ifndef TWIN_SWEEP_DURATION_MS
+#define TWIN_SWEEP_DURATION_MS 260    // amber sweep travel time
+#endif
+#ifndef TWIN_INDICATOR_FADE_MS
+#define TWIN_INDICATOR_FADE_MS 80     // amber fade-out at the end of ON
+#endif
+#ifndef TWIN_BRAKE_STROBE_MS
+#define TWIN_BRAKE_STROBE_MS 360      // 3 crisp pulses, then solid red
+#endif
+#ifndef TWIN_BRAKE_STROBE_STEP_MS
+#define TWIN_BRAKE_STROBE_STEP_MS 60  // half-period of one strobe pulse
+#endif
+#ifndef TWIN_STARTUP_COMET_MS
+#define TWIN_STARTUP_COMET_MS 340
+#endif
+#ifndef TWIN_STARTUP_FILL_MS
+#define TWIN_STARTUP_FILL_MS 420
+#endif
+#ifndef TWIN_STARTUP_SETTLE_MS
+#define TWIN_STARTUP_SETTLE_MS 450
+#endif
+#ifndef TWIN_FRAME_INTERVAL_MS
+#define TWIN_FRAME_INTERVAL_MS 16     // ~60 FPS
+#endif
+#ifndef TWIN_DEBOUNCE_MS
+#define TWIN_DEBOUNCE_MS 30           // input debounce window; 0 = raw reads
+#endif
+
+constexpr uint32_t INDICATOR_PERIOD_MS  = TWIN_INDICATOR_PERIOD_MS;
+constexpr uint32_t INDICATOR_ON_MS      = TWIN_INDICATOR_ON_MS;
+constexpr uint32_t SWEEP_DURATION_MS    = TWIN_SWEEP_DURATION_MS;
+constexpr uint32_t INDICATOR_FADE_MS    = TWIN_INDICATOR_FADE_MS;
+constexpr uint32_t BRAKE_STROBE_MS      = TWIN_BRAKE_STROBE_MS;
+constexpr uint32_t BRAKE_STROBE_STEP_MS = TWIN_BRAKE_STROBE_STEP_MS;
+constexpr uint32_t STARTUP_COMET_MS     = TWIN_STARTUP_COMET_MS;
+constexpr uint32_t STARTUP_FILL_MS      = TWIN_STARTUP_FILL_MS;
+constexpr uint32_t STARTUP_SETTLE_MS    = TWIN_STARTUP_SETTLE_MS;
+constexpr uint32_t FRAME_INTERVAL_MS    = TWIN_FRAME_INTERVAL_MS;
+constexpr uint32_t DEBOUNCE_MS          = TWIN_DEBOUNCE_MS;
 
 // Behaviour switches.
-constexpr bool RUN_STARTUP_ANIMATION = true;   // false: boot straight to tail light
-constexpr bool SKIP_STARTUP_ON_BRAKE = true;   // holding BRAKE skips the animation
-constexpr float COMET_TAIL_FRACTION  = 0.225f; // comet tail length as a fraction of the strip
-constexpr uint8_t BRIGHTNESS         = 220;    // master brightness (0..255)
+#ifndef TWIN_RUN_STARTUP_ANIMATION
+#define TWIN_RUN_STARTUP_ANIMATION true
+#endif
+#ifndef TWIN_SKIP_STARTUP_ON_BRAKE
+#define TWIN_SKIP_STARTUP_ON_BRAKE true
+#endif
+constexpr bool RUN_STARTUP_ANIMATION = TWIN_RUN_STARTUP_ANIMATION; // false: boot straight to tail light
+constexpr bool SKIP_STARTUP_ON_BRAKE = TWIN_SKIP_STARTUP_ON_BRAKE; // holding BRAKE skips the animation
+
+#ifndef TWIN_COMET_TAIL_FRACTION
+#define TWIN_COMET_TAIL_FRACTION 0.225f // comet tail length as a fraction of the strip
+#endif
+#ifndef TWIN_BRIGHTNESS
+#define TWIN_BRIGHTNESS 220             // master brightness (0..255)
+#endif
+constexpr float COMET_TAIL_FRACTION   = TWIN_COMET_TAIL_FRACTION;
+constexpr uint8_t BRIGHTNESS          = TWIN_BRIGHTNESS;
 
 // Palette. The sweep, strobe, tail and startup animation all derive from
 // these, so recolour everything from here.
@@ -76,6 +178,7 @@ const uint32_t COLOR_BLACK     = Adafruit_NeoPixel::Color(0, 0, 0);
 // ---------------------------------------------------------------------------
 
 static_assert(INDICATOR_PERIOD_MS > 0, "INDICATOR_PERIOD_MS must be non-zero (modulo by zero)");
+static_assert(INDICATOR_ON_MS > 0, "INDICATOR_ON_MS must be non-zero (the indicator would never light)");
 static_assert(SWEEP_DURATION_MS > 0 && INDICATOR_FADE_MS > 0 && BRAKE_STROBE_STEP_MS > 0,
               "timing divisors must be non-zero (divide by zero)");
 static_assert(INDICATOR_ON_MS <= INDICATOR_PERIOD_MS,
@@ -87,12 +190,21 @@ static_assert(SWEEP_DURATION_MS + INDICATOR_FADE_MS <= INDICATOR_ON_MS,
               "sweep + fade must fit inside the indicator ON window "
               "(the sweep would otherwise be cut short mid-travel)");
 static_assert(COMET_TAIL_FRACTION > 0.0f, "COMET_TAIL_FRACTION must be positive (divide by zero)");
+static_assert(LEFT_STRIP_CONFIG.pixelCount > 0 && RIGHT_STRIP_CONFIG.pixelCount > 0,
+              "strip pixel counts must be at least 1");
+static_assert(Pins::LEFT_STRIP != Pins::RIGHT_STRIP &&
+              Pins::LEFT_STRIP != Pins::BRAKE && Pins::RIGHT_STRIP != Pins::BRAKE &&
+              Pins::LEFT_STRIP != Pins::LEFT_SWITCH && Pins::LEFT_STRIP != Pins::RIGHT_SWITCH &&
+              Pins::RIGHT_STRIP != Pins::LEFT_SWITCH && Pins::RIGHT_STRIP != Pins::RIGHT_SWITCH &&
+              Pins::BRAKE != Pins::LEFT_SWITCH && Pins::BRAKE != Pins::RIGHT_SWITCH,
+              "pin assignment conflict: each function needs its own GPIO");
 
 Adafruit_NeoPixel leftStrip(LEFT_STRIP_CONFIG.pixelCount, LEFT_STRIP_CONFIG.pin, LEFT_STRIP_CONFIG.colorOrder);
 Adafruit_NeoPixel rightStrip(RIGHT_STRIP_CONFIG.pixelCount, RIGHT_STRIP_CONFIG.pin, RIGHT_STRIP_CONFIG.colorOrder);
 
 // ---------------------------------------------------------------------------
-// Small helpers
+// Mutable state (defined before the functions so plain C++ compilation - the
+// host test harness - works without Arduino's injected prototypes)
 // ---------------------------------------------------------------------------
 
 struct Inputs {
@@ -101,13 +213,36 @@ struct Inputs {
   bool right;
 };
 
-// Non-blocking input debounce state. Defined here, before the first function,
-// because the Arduino preprocessor inserts prototypes above it.
+// Non-blocking input debounce state.
 struct InputTracker {
   bool stable;             // debounced logical state (true = input active)
   bool lastRaw;            // last raw logical reading
   uint32_t lastRawChangeMs;
 };
+
+InputTracker brakeTracker{false, false, 0};
+InputTracker leftTracker{false, false, 0};
+InputTracker rightTracker{false, false, 0};
+uint32_t indicatorEpoch = 0;
+uint32_t brakeEpoch = 0;
+uint32_t lastFrame = 0;
+uint32_t leftSignature = 0;   // content last pushed to each strip
+uint32_t rightSignature = 0;
+
+// Startup animation state machine (replaces the old blocking while(true)/delay loop).
+enum class StartupPhase : uint8_t {
+  CometOut, // outward red comet (0 -> N-1)
+  CometIn,  // bounce comet back inward (N-1 -> 0)
+  Fill,     // smooth outward fill to 100% red
+  Settle,   // smooth settle from 100% red down to 50% running light
+  Done
+};
+StartupPhase startupPhase = StartupPhase::Done; // setup() arms it
+uint32_t startupPhaseStart = 0;
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
 
 float clamp01(float v) {
   if (v < 0.0f) return 0.0f;
@@ -159,6 +294,13 @@ void showIfChanged(Adafruit_NeoPixel &strip, uint32_t &lastSignature) {
   if (signature == lastSignature) return;
   lastSignature = signature;
   strip.show();
+}
+
+// One bus transaction per changed strip per frame, on the operating path and
+// during the startup animation alike.
+void presentStrips() {
+  showIfChanged(leftStrip, leftSignature);
+  showIfChanged(rightStrip, rightSignature);
 }
 
 // ---------------------------------------------------------------------------
@@ -255,7 +397,7 @@ void renderStrip(Adafruit_NeoPixel &strip, const StripConfig &cfg,
 }
 
 // ---------------------------------------------------------------------------
-// Startup animation
+// Startup animation (non-blocking state machine)
 // ---------------------------------------------------------------------------
 
 void renderCometStrip(Adafruit_NeoPixel &strip, float norm) {
@@ -273,8 +415,6 @@ void renderCometStrip(Adafruit_NeoPixel &strip, float norm) {
 void renderCometFrame(float norm) {
   renderCometStrip(leftStrip, norm);
   renderCometStrip(rightStrip, norm);
-  leftStrip.show();
-  rightStrip.show();
 }
 
 void fillOutward(Adafruit_NeoPixel &strip, float t) {
@@ -288,70 +428,80 @@ void fillOutward(Adafruit_NeoPixel &strip, float t) {
 void renderStartupFillFrame(float t) {
   fillOutward(leftStrip, smoothstep(t));
   fillOutward(rightStrip, smoothstep(t));
-  leftStrip.show();
-  rightStrip.show();
 }
 
 void renderStartupSettleFrame(float t) {
   const uint32_t c = lerpColor(COLOR_RED, COLOR_TAIL, smoothstep(t));
   fillStrip(leftStrip, c);
   fillStrip(rightStrip, c);
-  leftStrip.show();
-  rightStrip.show();
 }
 
 // Land on the 50% tail light no matter how the animation ended.
 void finishStartup() {
   fillStrip(leftStrip, COLOR_TAIL);
   fillStrip(rightStrip, COLOR_TAIL);
-  leftStrip.show();
-  rightStrip.show();
+  presentStrips();
 }
 
-// Runs one animation phase: renderFrame(t) with t ramping 0 -> 1 over
-// durationMs at ~FRAME_INTERVAL_MS. Returns false when skipped early.
-template <typename FrameFn>
-bool runPhase(uint32_t durationMs, FrameFn renderFrame) {
-  if (durationMs == 0) {
-    renderFrame(1.0f);
+uint32_t startupPhaseDurationMs(StartupPhase phase) {
+  switch (phase) {
+    case StartupPhase::CometOut:
+    case StartupPhase::CometIn:   return STARTUP_COMET_MS;
+    case StartupPhase::Fill:      return STARTUP_FILL_MS;
+    case StartupPhase::Settle:    return STARTUP_SETTLE_MS;
+    case StartupPhase::Done:      return 0;
+  }
+  return 0;
+}
+
+StartupPhase startupNextPhase(StartupPhase phase) {
+  switch (phase) {
+    case StartupPhase::CometOut: return StartupPhase::CometIn;
+    case StartupPhase::CometIn:  return StartupPhase::Fill;
+    case StartupPhase::Fill:     return StartupPhase::Settle;
+    default:                     return StartupPhase::Done;
+  }
+}
+
+void renderStartupFrame(StartupPhase phase, float t) {
+  switch (phase) {
+    case StartupPhase::CometOut: renderCometFrame(smoothstep(t)); break;
+    case StartupPhase::CometIn:  renderCometFrame(1.0f - smoothstep(t)); break;
+    case StartupPhase::Fill:     renderStartupFillFrame(t); break;
+    case StartupPhase::Settle:   renderStartupSettleFrame(t); break;
+    case StartupPhase::Done:     break;
+  }
+}
+
+// Advances the startup animation by one frame. Inputs keep being debounced
+// by loop() while this runs - nothing blocks. Returns true once the
+// animation has finished (or was skipped), i.e. normal operation may render.
+bool updateStartupAnimation(uint32_t now) {
+  if (!RUN_STARTUP_ANIMATION) return true;
+  if (startupPhase == StartupPhase::Done) return true;
+
+  const uint32_t duration = startupPhaseDurationMs(startupPhase);
+  const uint32_t elapsed = now - startupPhaseStart;
+  const float t = (duration == 0) ? 1.0f : clamp01(static_cast<float>(elapsed) / duration);
+
+  renderStartupFrame(startupPhase, t);
+  presentStrips();
+
+  if (SKIP_STARTUP_ON_BRAKE && readLogical(Pins::BRAKE, BRAKE_ACTIVE_LEVEL)) {
+    finishStartup();
+    startupPhase = StartupPhase::Done;
     return true;
   }
 
-  const uint32_t start = millis();
-  while (true) {
-    const uint32_t elapsed = millis() - start;
-    renderFrame(clamp01(static_cast<float>(elapsed) / durationMs));
-    if (SKIP_STARTUP_ON_BRAKE && readLogical(Pins::BRAKE, BRAKE_ACTIVE_LEVEL)) return false;
-    if (elapsed >= durationMs) return true;
-    delay(FRAME_INTERVAL_MS);
+  if (elapsed >= duration) {
+    startupPhase = startupNextPhase(startupPhase);
+    startupPhaseStart = now;
+    if (startupPhase == StartupPhase::Done) {
+      finishStartup();
+      return true;
+    }
   }
-}
-
-void runStartupAnimation() {
-  if (!RUN_STARTUP_ANIMATION) return;
-
-  // 1. Outward red comet (0 -> N-1)
-  if (!runPhase(STARTUP_COMET_MS, [](float t) { renderCometFrame(smoothstep(t)); })) {
-    finishStartup();
-    return;
-  }
-
-  // 2. Bounce comet back inward (N-1 -> 0)
-  if (!runPhase(STARTUP_COMET_MS, [](float t) { renderCometFrame(1.0f - smoothstep(t)); })) {
-    finishStartup();
-    return;
-  }
-
-  // 3. Smooth outward fill to 100% red
-  if (!runPhase(STARTUP_FILL_MS, [](float t) { renderStartupFillFrame(t); })) {
-    finishStartup();
-    return;
-  }
-
-  // 4. Smoothly settle from 100% red down to 50% running light
-  runPhase(STARTUP_SETTLE_MS, [](float t) { renderStartupSettleFrame(t); });
-
-  finishStartup();
+  return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -373,17 +523,13 @@ void printState(const Inputs &in) {
 // Main
 // ---------------------------------------------------------------------------
 
-InputTracker brakeTracker{false, false, 0};
-InputTracker leftTracker{false, false, 0};
-InputTracker rightTracker{false, false, 0};
-uint32_t indicatorEpoch = 0;
-uint32_t brakeEpoch = 0;
-uint32_t lastFrame = 0;
-uint32_t leftSignature = 0;  // content last pushed to each strip
-uint32_t rightSignature = 0;
-
 void setup() {
   Serial.begin(115200);
+
+#ifdef ARDUINO_ARCH_ESP32
+  Serial.printf("Target: %s rev %u, %u core(s)\n",
+                ESP.getChipModel(), ESP.getChipRevision(), ESP.getChipCores());
+#endif
 
   // Pull direction follows the configured polarity, so each input idles at
   // the inactive level even if its switch is left open or mid-travel.
@@ -399,18 +545,27 @@ void setup() {
   fillStrip(rightStrip, COLOR_BLACK);
   leftStrip.show();
   rightStrip.show();
+  leftSignature = stripSignature(leftStrip);   // the black clear is already on the wire
+  rightSignature = stripSignature(rightStrip);
 
-  runStartupAnimation();
+  // Arm the non-blocking startup animation; loop() advances it from here.
+  const uint32_t now = millis();
+  if (RUN_STARTUP_ANIMATION) {
+    startupPhase = StartupPhase::CometOut;
+    startupPhaseStart = now;
+  } else {
+    startupPhase = StartupPhase::Done;
+  }
 
   // Prime the debouncers with the current control positions so a control
   // already active at boot does not register as a fresh edge.
-  const uint32_t now = millis();
   primeTracker(brakeTracker, readLogical(Pins::BRAKE, BRAKE_ACTIVE_LEVEL), now);
   primeTracker(leftTracker, readLogical(Pins::LEFT_SWITCH, SWITCH_ACTIVE_LEVEL), now);
   primeTracker(rightTracker, readLogical(Pins::RIGHT_SWITCH, SWITCH_ACTIVE_LEVEL), now);
 
   indicatorEpoch = now;
   brakeEpoch = now;
+  lastFrame = now - FRAME_INTERVAL_MS; // render the first frame immediately
 
   const Inputs in{brakeTracker.stable, leftTracker.stable, rightTracker.stable};
   printState(in);
@@ -427,9 +582,17 @@ void loop() {
   if (now - lastFrame < FRAME_INTERVAL_MS) return;
   lastFrame = now;
 
+  // Inputs are debounced every frame, including while the startup animation
+  // plays - nothing on the running path blocks input monitoring.
   const bool brakeChanged = updateTracker(brakeTracker, readLogical(Pins::BRAKE, BRAKE_ACTIVE_LEVEL), now);
   const bool leftChanged  = updateTracker(leftTracker, readLogical(Pins::LEFT_SWITCH, SWITCH_ACTIVE_LEVEL), now);
   const bool rightChanged = updateTracker(rightTracker, readLogical(Pins::RIGHT_SWITCH, SWITCH_ACTIVE_LEVEL), now);
+
+  if (leftChanged || rightChanged) {
+    indicatorEpoch = now; // Start a fresh flash with its ON phase.
+  }
+
+  if (!updateStartupAnimation(now)) return; // startup still running
 
   const Inputs in{brakeTracker.stable, leftTracker.stable, rightTracker.stable};
 
@@ -438,7 +601,6 @@ void loop() {
   }
 
   if (leftChanged || rightChanged) {
-    indicatorEpoch = now; // Start a fresh flash with its ON phase.
     printState(in);
   } else if (brakeChanged) {
     printState(in);
@@ -454,6 +616,5 @@ void loop() {
   renderStrip(leftStrip, LEFT_STRIP_CONFIG, in.brake, brakeElapsed, in.left, indicatorPulse, pulseElapsed);
   renderStrip(rightStrip, RIGHT_STRIP_CONFIG, in.brake, brakeElapsed, in.right, indicatorPulse, pulseElapsed);
 
-  showIfChanged(leftStrip, leftSignature);
-  showIfChanged(rightStrip, rightSignature);
+  presentStrips();
 }

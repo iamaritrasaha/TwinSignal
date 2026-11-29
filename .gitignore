@@ -1,2 +1,5 @@
 build/
 .vscode/
+test/host/*.exe
+test/host/*.obj
+test/host/*.o
