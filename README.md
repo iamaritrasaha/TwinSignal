@@ -102,6 +102,8 @@ All tunables live in the `Configuration` section at the top of `TwinSignal.ino`:
 
 Every numeric default is also overridable at build time with a `-D TWIN_*` flag (used by the test harness; see the guard blocks in the sketch) without editing the file.
 
+These compile-time values are only the factory defaults: the effective runtime configuration can be changed over BLE (see *BLE control & OTA updates* below), persisted in NVS with the save command, and restored to these defaults at any time.
+
 Invalid configurations (a fade longer than the ON window, a sweep that no longer fits inside its ON window, zero-valued divisors that would hard-fault, zero-pixel strips, duplicate pin assignments) are rejected at compile time with `static_assert` messages. If you change a strip's pixel count, also update the matching strip's `pixels` attribute in `diagram.json` for Wokwi.
 
 ## Testing
@@ -120,7 +122,7 @@ On Linux/macOS with g++, the same checks reduce to:
 g++ -std=c++17 -Wall -I test/host -o /tmp/twinsignal_tests test/host/test_main.cpp && /tmp/twinsignal_tests
 ```
 
-The runner additionally builds `TWIN_RUN_STARTUP_ANIMATION=false` (boot-straight-to-tail) and asserts that nine deliberately invalid configurations **fail to compile**. A `0` exit code means everything passed. The tests exercise the logic, not the peripherals: strip timing, RMT output and electrical behaviour still need the Wokwi simulation and a real board.
+The runner additionally builds `TWIN_RUN_STARTUP_ANIMATION=false` (boot-straight-to-tail) and asserts that nine deliberately invalid configurations **fail to compile**. A `0` exit code means everything passed. The tests exercise the lighting logic, not the peripherals: strip timing, RMT output and electrical behaviour still need the Wokwi simulation and a real board. The BLE/OTA layer (`src/twinsignal_ble.*`) is not covered by host tests — it is exercised on hardware with the PulseShift Android app.
 
 ## Load into Wokwi
 
@@ -136,7 +138,7 @@ The runner additionally builds `TWIN_RUN_STARTUP_ANIMATION=false` (boot-straight
 1. Create a new ESP32-C3 project in Wokwi (or open any project using the *Aitewin Robot ESP32-C3 SuperMini* board part).
 2. Replace the generated `sketch.ino` with this folder's `TwinSignal.ino`.
 3. Replace `diagram.json` with this folder's `diagram.json`.
-4. Add `libraries.txt` containing `Adafruit NeoPixel`.
+4. Add `libraries.txt` containing `Adafruit NeoPixel` and `NimBLE-Arduino`.
 5. Start the simulation and test the combinations above.
 
 The Wokwi board is the official *Aitewin Robot ESP32-C3 SuperMini* part. It models the same GPIO map as the physical target; it does not model the BOOT/RESET buttons or USB-CDC serial behaviour of a physical board.
@@ -146,23 +148,63 @@ The Wokwi board is the official *Aitewin Robot ESP32-C3 SuperMini* part. It mode
 Arduino CLI:
 
 ```bash
-# build
-arduino-cli compile --fqbn esp32:esp32:esp32c3 --output-dir build .
+# build (OTA needs the dual-slot partition table from partitions.csv)
+arduino-cli compile --fqbn esp32:esp32:esp32c3:PartitionScheme=custom --output-dir build .
 
 # flash (adjust the port; on Windows e.g. COM7)
-arduino-cli upload -p /dev/ttyACM0 --fqbn esp32:esp32:esp32c3 .
+arduino-cli upload -p /dev/ttyACM0 --fqbn esp32:esp32:esp32c3:PartitionScheme=custom .
 
 # serial monitor
 arduino-cli monitor -p /dev/ttyACM0 -c baudrate=115200
 ```
 
-In the Arduino IDE select the *ESP32C3 Dev Module* board and default options; the sketch needs no board-specific settings.
+In the Arduino IDE select the *ESP32C3 Dev Module* board and the **Custom** partition scheme; the sketch needs no other board-specific settings. The repository `partitions.csv` provides two 1.25 MiB OTA slots plus NVS — the default 4 MB partition layouts have no second OTA slot, so OTA updates are impossible without it.
 
 Serial output notes:
 
 - The `esp32:esp32:esp32c3` default has **USB CDC On Boot disabled**, so `Serial` goes to UART0 on GPIO21 (TX) / GPIO20 (RX) — that is what the Wokwi simulation wires to its serial monitor.
 - To read `Serial` over the same USB-C cable used for flashing on the physical board, enable **USB CDC On Boot: Enabled** (CLI: `--fqbn "esp32:esp32:esp32c3:CDCOnBoot=cdc"`). The firmware code is identical either way.
 - If uploads fail, enter the bootloader manually: hold **BOOT** (GPIO9), tap **RESET**, release **BOOT**, then upload.
+
+## BLE control & OTA updates
+
+The firmware runs a BLE GATT server (NimBLE-Arduino) alongside the lighting engine. With no client connected — and regardless of BLE state — the standalone lighting behaviour is exactly as documented above.
+
+Advertised device name: **TwinSignal**.
+
+### GATT layout
+
+Service UUID: `fe13d210-3d4f-4b9d-a21c-92782ecb4000` (characteristic UUIDs share the prefix, suffixes 11–19).
+
+| Characteristic | Suffix | Properties | Content |
+|---|---|---|---|
+| Live state | `…0011` | read, notify | 20 bytes @ 10 Hz: brake/left/right/hazard flags, indicator pulse phase, startup state, active brightness, sequence, uptime, per-strip pixel counts, indicator timing, config revision |
+| Diagnostics | `…0012` | read, notify | 20 bytes: reset reason, brake/left/right edge counters, NVS save/error counts, active OTA slot and state flags |
+| Config command | `…0015` | write | Command frames (below) |
+| Config result | `…0016` | write, read, indicate | Status/ack for each command |
+| Config snapshot | `…0017` | read | 28 bytes: the full effective configuration |
+| Capabilities | `…0018` | read | 20 bytes: hardware family, feature mask, config revision, firmware version, active OTA slot and OTA capability flags |
+| Device identity | `…0019` | read | 16 bytes: schema, product id (`0x0002` = TwinSignal), hardware family (`0x02` = ESP32-C3), protocol version |
+
+### Command protocol
+
+Frame layout (all little-endian): `version(1) · opcode(1) · sequence(2) · payloadLen(2) · payload…`.
+
+Opcodes: `0x10` set brightness · `0x11` set strip config · `0x12` set indicator timing · `0x13` set brake strobe · `0x14` set startup options · `0x20` save config to NVS · `0x21` restore defaults · `0x51` restart device · `0x60`–`0x64` OTA begin/data/end/abort/confirm.
+
+Every command is answered on the result characteristic. Values are validated before being applied (brightness clamped to 0–255, timing invariants such as "sweep + fade must fit inside the indicator ON window" enforced) and malformed frames are rejected with a status code — the device never applies a partially valid command.
+
+Settings changed over BLE take effect immediately and, after a `0x20` save, persist in NVS across reboots; they override the compile-time defaults from the Configuration section until defaults are restored (`0x21`).
+
+### OTA updates (TSOT format)
+
+Updates stream over the same service: `0x60` begin (total size) → `0x61` data chunks → `0x62` end → reboot → `0x64` confirm. `0x63` aborts a transfer in progress.
+
+Packages use the **TSOT** container: ESP32 application image + 76-byte trailer (`"TSOT"` magic · format version 1 · flags byte · CRC32 of the image · signature length · ECDSA-P-256/SHA-256 signature, raw `r||s`). The device validates the package independently of the client: as the first data chunks arrive it checks the ESP image header magic (`0xE9`) and the chip id in the image header (must be ESP32-C3) before continuing flash writes; at `0x62` end it checks the trailer magic, the CRC32, and the trailer's declared signature mode against the public key compiled into the firmware (`TWINSIGNAL_OTA_PUBLIC_KEY` in `src/twinsignal_ble_protocol.h`), and `esp_ota_end()` re-verifies the complete image before the boot slot is switched.
+
+Both signed and unsigned packages are accepted. The trailer flags byte declares the mode explicitly (never inferred from payload bytes): flags `0x00` means signed (`sigLen 64`, ECDSA verified against the pinned key, unchanged for all existing releases), flags `0x01` means unsigned (`sigLen 0`, all 64 signature bytes zero, no ECDSA). Unsigned packages still pass every integrity and structure check: CRC32 over the image, image header, chip target, and the full `esp_ota_end()` verification before the boot slot switches. Any other flag combination, a stray nonzero signature byte in an unsigned package, or a missing signature on a declared-signed package is rejected (`0x09` checksum status), so a missing signature is never treated as a valid one. `tools/sign_firmware.py sign --unsigned` builds such packages. OTA eligibility is deliberately independent of the vehicle's electrical state: TwinSignal has no CAN interface, and no input (brake, indicator, hazard) or animation state ever gates an update. A new transfer is refused only while an unconfirmed *pending-verify* image is running, so the rollback slot is never overwritten before the client confirmed the previous update. The signature key is fully independent of the PulseShift trust root, so a PulseShift package is rejected at the chip-id/trailer checks.
+
+OTA requires the dual-slot partition table (see *Build and flash* above). After the update reboots into the new slot, the image is in the bootloader's *pending-verify* state: the client must send `0x64` confirm (the PulseShift Android app does this automatically on the next connection) to mark it valid. Until then a reset rolls back to the previous slot.
 
 ## Physical integration requirements
 
@@ -184,13 +226,14 @@ TwinSignal is a **read-only add-on**. The motorcycle's original brake and indica
 
 ## Future compatibility
 
-The firmware is structured so the planned ecosystem can be added without touching the lighting engine:
+The BLE/OTA integration was layered on without restructuring the lighting engine, exactly as this section anticipated:
 
-- **Input → animation engine → output** is already a clean pipeline with debounced logical inputs and per-strip renderers, so BLE configuration, presets and animation customization can layer on top as a settings source feeding `StripConfig`/palette/timing values.
-- Numeric configuration is centralized and compile-time-checked; runtime (persistent) configuration can shadow the same values later (NVS-backed).
-- No wireless, Android or internet dependency exists today — the firmware is fully functional standalone, and BLE/Wi-Fi/OTA can be introduced without restructuring.
+- **Input → animation engine → output** remains a clean pipeline; BLE runtime configuration feeds the same `StripConfig`/palette/timing values the compile-time defaults initialise.
+- Standalone behaviour is fully preserved: no BLE connection is required for any lighting feature, and the device behaves identically with BLE disabled.
+- Product identity, capabilities and protocol version are exposed over GATT so future clients can gate features by protocol level.
+- OTA uses an independent trust root and container format (TSOT) so the TwinSignal ecosystem evolves independently of PulseShift.
 
-Not implemented in this stage (by design): the Android app, the BLE protocol, persistent configuration storage, firmware diagnostics beyond the serial state log, and OTA updates.
+Remaining for future stages: the Android-side experience ships in the PulseShift app repository; multi-page GATT or Wi-Fi based diagnostics could extend the current protocol without breaking it (protocol version byte in identity/live frames guards this).
 
 ## License
 

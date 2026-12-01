@@ -25,6 +25,12 @@
 
 #include <Adafruit_NeoPixel.h>
 #include <math.h>
+#include "src/twinsignal_ble_protocol.h"
+#include "src/twinsignal_ble.h"
+
+struct Inputs;
+struct InputTracker;
+enum class StartupPhase : uint8_t;
 
 // ---------------------------------------------------------------------------
 // Pin assignment (ESP32-C3)
@@ -202,6 +208,46 @@ static_assert(Pins::LEFT_STRIP != Pins::RIGHT_STRIP &&
 Adafruit_NeoPixel leftStrip(LEFT_STRIP_CONFIG.pixelCount, LEFT_STRIP_CONFIG.pin, LEFT_STRIP_CONFIG.colorOrder);
 Adafruit_NeoPixel rightStrip(RIGHT_STRIP_CONFIG.pixelCount, RIGHT_STRIP_CONFIG.pin, RIGHT_STRIP_CONFIG.colorOrder);
 
+// Runtime configuration (initialized from compile-time defaults; overlaid by NVS/BLE on ESP32-C3)
+TwinSignalRuntimeConfig g_cfg{
+  BRIGHTNESS,
+  LEFT_STRIP_CONFIG.pixelCount,
+  RIGHT_STRIP_CONFIG.pixelCount,
+  LEFT_STRIP_CONFIG.reverseSweep,
+  RIGHT_STRIP_CONFIG.reverseSweep,
+  INDICATOR_PERIOD_MS,
+  INDICATOR_ON_MS,
+  SWEEP_DURATION_MS,
+  INDICATOR_FADE_MS,
+  BRAKE_STROBE_MS,
+  BRAKE_STROBE_STEP_MS,
+  RUN_STARTUP_ANIMATION,
+  SKIP_STARTUP_ON_BRAKE,
+  1u
+};
+StripConfig g_leftStripCfg  = LEFT_STRIP_CONFIG;
+StripConfig g_rightStripCfg = RIGHT_STRIP_CONFIG;
+uint32_t g_brakeEdges = 0;
+uint32_t g_leftEdges  = 0;
+uint32_t g_rightEdges = 0;
+
+void applyRuntimeConfig(const TwinSignalRuntimeConfig& cfg) {
+  g_leftStripCfg.pixelCount = cfg.leftPixelCount;
+  g_leftStripCfg.reverseSweep = cfg.leftReverseSweep;
+  g_rightStripCfg.pixelCount = cfg.rightPixelCount;
+  g_rightStripCfg.reverseSweep = cfg.rightReverseSweep;
+#ifdef ARDUINO_ARCH_ESP32
+  if (leftStrip.numPixels() != cfg.leftPixelCount) {
+    leftStrip.updateLength(cfg.leftPixelCount);
+  }
+  if (rightStrip.numPixels() != cfg.rightPixelCount) {
+    rightStrip.updateLength(cfg.rightPixelCount);
+  }
+#endif
+  leftStrip.setBrightness(cfg.brightness);
+  rightStrip.setBrightness(cfg.brightness);
+}
+
 // ---------------------------------------------------------------------------
 // Mutable state (defined before the functions so plain C++ compilation - the
 // host test harness - works without Arduino's injected prototypes)
@@ -340,9 +386,9 @@ bool updateTracker(InputTracker &tracker, bool rawActive, uint32_t now) {
 // ---------------------------------------------------------------------------
 
 void renderBrake(Adafruit_NeoPixel &strip, uint32_t brakeElapsedMs) {
-  if (brakeElapsedMs < BRAKE_STROBE_MS) {
+  if (brakeElapsedMs < g_cfg.brakeStrobeMs) {
     // 3 crisp sportbike brake pulses (100% <-> low red) before solid 100% red.
-    const uint32_t step = brakeElapsedMs / BRAKE_STROBE_STEP_MS;
+    const uint32_t step = brakeElapsedMs / g_cfg.brakeStrobeStepMs;
     const bool highPhase = (step % 2) == 0;
     fillStrip(strip, highPhase ? COLOR_RED : COLOR_BRAKE_LOW);
     return;
@@ -356,16 +402,18 @@ void renderBrake(Adafruit_NeoPixel &strip, uint32_t brakeElapsedMs) {
 // direction just sets reverseSweep in its StripConfig.
 void setAmberSweep(Adafruit_NeoPixel &strip, const StripConfig &cfg, uint32_t pulseElapsedMs) {
   const uint16_t count = strip.numPixels();
+  const uint32_t fadeStartMs = static_cast<uint32_t>(g_cfg.indicatorOnMs) -
+                               static_cast<uint32_t>(g_cfg.indicatorFadeMs);
 
-  if (pulseElapsedMs >= INDICATOR_ON_MS - INDICATOR_FADE_MS) {
+  if (pulseElapsedMs >= fadeStartMs) {
     const float fadeT = static_cast<float>(
-        pulseElapsedMs - (INDICATOR_ON_MS - INDICATOR_FADE_MS)) / INDICATOR_FADE_MS;
+        pulseElapsedMs - fadeStartMs) / static_cast<float>(g_cfg.indicatorFadeMs);
     fillStrip(strip, lerpColor(COLOR_AMBER, COLOR_BLACK, smoothstep(fadeT)));
     return;
   }
 
   const float progress = smoothstep(
-      static_cast<float>(pulseElapsedMs) / SWEEP_DURATION_MS);
+      static_cast<float>(pulseElapsedMs) / g_cfg.sweepDurationMs);
   const float head = progress * count;
 
   for (uint16_t i = 0; i < count; ++i) {
@@ -477,7 +525,7 @@ void renderStartupFrame(StartupPhase phase, float t) {
 // by loop() while this runs - nothing blocks. Returns true once the
 // animation has finished (or was skipped), i.e. normal operation may render.
 bool updateStartupAnimation(uint32_t now) {
-  if (!RUN_STARTUP_ANIMATION) return true;
+  if (!g_cfg.runStartupAnimation) return true;
   if (startupPhase == StartupPhase::Done) return true;
 
   const uint32_t duration = startupPhaseDurationMs(startupPhase);
@@ -487,7 +535,7 @@ bool updateStartupAnimation(uint32_t now) {
   renderStartupFrame(startupPhase, t);
   presentStrips();
 
-  if (SKIP_STARTUP_ON_BRAKE && readLogical(Pins::BRAKE, BRAKE_ACTIVE_LEVEL)) {
+  if (g_cfg.skipStartupOnBrake && readLogical(Pins::BRAKE, BRAKE_ACTIVE_LEVEL)) {
     finishStartup();
     startupPhase = StartupPhase::Done;
     return true;
@@ -539,8 +587,8 @@ void setup() {
 
   leftStrip.begin();
   rightStrip.begin();
-  leftStrip.setBrightness(BRIGHTNESS);
-  rightStrip.setBrightness(BRIGHTNESS);
+  TwinSignalBle::begin(g_cfg, applyRuntimeConfig);
+  applyRuntimeConfig(g_cfg);
   fillStrip(leftStrip, COLOR_BLACK);
   fillStrip(rightStrip, COLOR_BLACK);
   leftStrip.show();
@@ -550,7 +598,7 @@ void setup() {
 
   // Arm the non-blocking startup animation; loop() advances it from here.
   const uint32_t now = millis();
-  if (RUN_STARTUP_ANIMATION) {
+  if (g_cfg.runStartupAnimation) {
     startupPhase = StartupPhase::CometOut;
     startupPhaseStart = now;
   } else {
@@ -588,11 +636,24 @@ void loop() {
   const bool leftChanged  = updateTracker(leftTracker, readLogical(Pins::LEFT_SWITCH, SWITCH_ACTIVE_LEVEL), now);
   const bool rightChanged = updateTracker(rightTracker, readLogical(Pins::RIGHT_SWITCH, SWITCH_ACTIVE_LEVEL), now);
 
+  if (brakeChanged) ++g_brakeEdges;
+  if (leftChanged)  ++g_leftEdges;
+  if (rightChanged) ++g_rightEdges;
+
   if (leftChanged || rightChanged) {
     indicatorEpoch = now; // Start a fresh flash with its ON phase.
   }
 
-  if (!updateStartupAnimation(now)) return; // startup still running
+  if (!updateStartupAnimation(now)) {
+    TwinSignalBle::poll(
+        now,
+        brakeTracker.stable, leftTracker.stable, rightTracker.stable,
+        false, static_cast<uint8_t>(startupPhase),
+        g_brakeEdges, g_leftEdges, g_rightEdges,
+        g_cfg, applyRuntimeConfig
+    );
+    return; // startup still running
+  }
 
   const Inputs in{brakeTracker.stable, leftTracker.stable, rightTracker.stable};
 
@@ -608,13 +669,21 @@ void loop() {
 
   const bool anyIndicator = in.left || in.right;
   const uint32_t turnElapsed = now - indicatorEpoch;
-  const uint32_t phase = anyIndicator ? (turnElapsed % INDICATOR_PERIOD_MS) : 0;
-  const bool indicatorPulse = anyIndicator && (phase < INDICATOR_ON_MS);
+  const uint32_t phase = anyIndicator ? (turnElapsed % g_cfg.indicatorPeriodMs) : 0;
+  const bool indicatorPulse = anyIndicator && (phase < g_cfg.indicatorOnMs);
   const uint32_t pulseElapsed = indicatorPulse ? phase : 0;
   const uint32_t brakeElapsed = in.brake ? (now - brakeEpoch) : 0;
 
-  renderStrip(leftStrip, LEFT_STRIP_CONFIG, in.brake, brakeElapsed, in.left, indicatorPulse, pulseElapsed);
-  renderStrip(rightStrip, RIGHT_STRIP_CONFIG, in.brake, brakeElapsed, in.right, indicatorPulse, pulseElapsed);
+  renderStrip(leftStrip, g_leftStripCfg, in.brake, brakeElapsed, in.left, indicatorPulse, pulseElapsed);
+  renderStrip(rightStrip, g_rightStripCfg, in.brake, brakeElapsed, in.right, indicatorPulse, pulseElapsed);
 
   presentStrips();
+
+  TwinSignalBle::poll(
+      now,
+      in.brake, in.left, in.right,
+      indicatorPulse, static_cast<uint8_t>(startupPhase),
+      g_brakeEdges, g_leftEdges, g_rightEdges,
+      g_cfg, applyRuntimeConfig
+  );
 }

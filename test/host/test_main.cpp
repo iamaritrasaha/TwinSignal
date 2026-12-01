@@ -41,6 +41,7 @@ void Adafruit_NeoPixel::show() {
 
 // --- firmware under test -----------------------------------------------------
 #include "../../TwinSignal.ino"
+#include "../../src/twinsignal_auth_session.h"
 
 // --- tiny check framework ----------------------------------------------------
 static int g_checksPassed = 0;
@@ -508,6 +509,92 @@ static void sc_setup_config() {
   CHECK(Serial.buf.find("ready") != std::string::npos);
 }
 
+static bool verifyAuthFixture(
+    const uint8_t* key, size_t keyLen, const uint8_t* message, size_t messageLen,
+    const uint8_t proof[TwinSignalSecurity::PROOF_BYTES]
+) {
+  static const uint8_t expectedMessage[] = {
+    'T','w','i','n','S','i','g','n','a','l',' ','B','L','E',' ','A','u','t','h',' ','v','2',0,2,
+    1,2,3,4,5,6,
+    0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,
+    0xA0,0xA1,0xA2,0xA3,0xA4,0xA5,0xA6,0xA7,0xA8,0xA9,0xAA,0xAB,0xAC,0xAD,0xAE,0xAF,
+    0x12,0x34,0x56,0x78
+  };
+  if (keyLen != TwinSignalSecurity::KEY_BYTES || key[0] != 0x5A ||
+      messageLen != sizeof(expectedMessage) || memcmp(message, expectedMessage, sizeof(expectedMessage)) != 0) {
+    return false;
+  }
+  for (size_t i = 0; i < TwinSignalSecurity::PROOF_BYTES; ++i) {
+    if (proof[i] != static_cast<uint8_t>(0x80 + i)) return false;
+  }
+  return true;
+}
+
+static void sc_twin_signal_auth_session() {
+  using namespace TwinSignalSecurity;
+  AuthSession session;
+  uint8_t serverNonce[NONCE_BYTES];
+  uint8_t clientNonce[NONCE_BYTES];
+  uint8_t deviceId[DEVICE_ID_BYTES] = {1, 2, 3, 4, 5, 6};
+  uint8_t key[KEY_BYTES];
+  uint8_t proof[PROOF_BYTES];
+  for (size_t i = 0; i < NONCE_BYTES; ++i) {
+    serverNonce[i] = static_cast<uint8_t>(i);
+    clientNonce[i] = static_cast<uint8_t>(0xA0 + i);
+  }
+  memset(key, 0x5A, sizeof(key));
+  for (size_t i = 0; i < PROOF_BYTES; ++i) proof[i] = static_cast<uint8_t>(0x80 + i);
+
+  CHECK(session.issueChallenge(7, serverNonce, 1000));
+  CHECK(!session.authenticate(8, deviceId, clientNonce, 0x78563412u, proof, key, sizeof(key), 1001, true, true, verifyAuthFixture));
+  CHECK(session.isAuthorized(7) == false);
+  CHECK(session.authenticate(7, deviceId, clientNonce, 0x78563412u, proof, key, sizeof(key), 1002, true, true, verifyAuthFixture));
+  CHECK(session.isAuthorized(7));
+  CHECK(!session.authenticate(7, deviceId, clientNonce, 0x78563412u, proof, key, sizeof(key), 1003, true, true, verifyAuthFixture));
+
+  CHECK(!session.consumeCommand(8, 0x78563412u));
+  CHECK(!session.consumeCommand(7, 0x78563413u));
+  CHECK(session.consumeCommand(7, 0x78563412u));
+  CHECK(!session.consumeCommand(7, 0x78563412u));
+  CHECK(session.consumeCommand(7, 0x78563413u));
+  session.reset();
+  CHECK(!session.isAuthorized(7));
+
+  CHECK(session.issueChallenge(7, serverNonce, 2000));
+  CHECK(!session.authenticate(7, deviceId, clientNonce, 0x1234u, proof, key, sizeof(key), 32001, true, true, verifyAuthFixture));
+  CHECK(!session.authenticate(7, deviceId, clientNonce, 0x1234u, proof, key, sizeof(key), 32002, true, true, verifyAuthFixture));
+
+  CHECK(session.issueChallenge(7, serverNonce, 40000));
+  CHECK(!session.authenticate(7, deviceId, clientNonce, 0x1234u, proof, key, sizeof(key), 40001, false, true, verifyAuthFixture));
+  CHECK(!session.isAuthorized(7));
+
+  CHECK(session.issueChallenge(7, serverNonce, 50000));
+  proof[0] ^= 0x01;
+  CHECK(!session.authenticate(7, deviceId, clientNonce, 0x1234u, proof, key, sizeof(key), 50001, true, true, verifyAuthFixture));
+  CHECK(!session.authenticate(7, deviceId, clientNonce, 0x1234u, proof, key, sizeof(key), 50002, true, true, verifyAuthFixture));
+}
+
+static void sc_twin_signal_config_validation() {
+  TwinSignalRuntimeConfig cfg{};
+  cfg.brightness = 220;
+  cfg.leftPixelCount = 20;
+  cfg.rightPixelCount = 20;
+  cfg.indicatorPeriodMs = 1000;
+  cfg.indicatorOnMs = 500;
+  cfg.sweepDurationMs = 260;
+  cfg.indicatorFadeMs = 80;
+  cfg.brakeStrobeMs = 360;
+  cfg.brakeStrobeStepMs = 60;
+  CHECK(validateTwinSignalConfig(cfg));
+  cfg.sweepDurationMs = 0;
+  CHECK(!validateTwinSignalConfig(cfg)); // renderer divides by sweep duration
+  cfg.sweepDurationMs = 421;
+  CHECK(!validateTwinSignalConfig(cfg)); // sweep plus fade must fit the ON window
+  cfg.sweepDurationMs = 260;
+  cfg.leftPixelCount = 121;
+  CHECK(!validateTwinSignalConfig(cfg));
+}
+
 int main() {
   std::printf("TwinSignal host tests (pixels: left=%d right=%d, startup=%d)\n",
               static_cast<int>(LEFT_STRIP_CONFIG.pixelCount),
@@ -515,6 +602,11 @@ int main() {
               RUN_STARTUP_ANIMATION ? 1 : 0);
 
   runScenario("setup: polarity-derived pin modes + boot banner", sc_setup_config);
+  g_scenarioName = "TwinSignal v2 auth/session/replay checks";
+  sc_twin_signal_auth_session();
+  if (g_scenarioFails == 0) std::printf("PASS: TwinSignal v2 auth/session/replay checks\n");
+  g_scenarioName = "";
+  runScenario("TwinSignal configuration range and zero-sweep validation", sc_twin_signal_config_validation);
   runScenario("1/5/6. brake activation and release (dedup while held)", sc_brake);
   runScenario("2. left indicator activation and release", sc_left_indicator);
   runScenario("3. right indicator activation and release", sc_right_indicator);

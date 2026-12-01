@@ -1,0 +1,35 @@
+// TwinSignal BLE, NVS Persistence, and TSOT Dual-Slot OTA Controller
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include "twinsignal_ble_protocol.h"
+
+namespace TwinSignalBle {
+
+using ConfigApplyFn = void (*)(const TwinSignalRuntimeConfig& cfg);
+
+#if defined(ARDUINO_ARCH_ESP32)
+void begin(TwinSignalRuntimeConfig& cfg, ConfigApplyFn onConfigApplied);
+void poll(
+    uint32_t nowMs,
+    bool brakeActive,
+    bool leftActive,
+    bool rightActive,
+    bool indicatorPulse,
+    uint8_t startupPhase,
+    uint32_t brakeEdges,
+    uint32_t leftEdges,
+    uint32_t rightEdges,
+    TwinSignalRuntimeConfig& cfg,
+    ConfigApplyFn onConfigApplied
+);
+#else
+inline void begin(TwinSignalRuntimeConfig&, ConfigApplyFn) {}
+inline void poll(
+    uint32_t, bool, bool, bool, bool, uint8_t,
+    uint32_t, uint32_t, uint32_t,
+    TwinSignalRuntimeConfig&, ConfigApplyFn
+) {}
+#endif
+
+} // namespace TwinSignalBle
