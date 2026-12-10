@@ -124,6 +124,10 @@ g++ -std=c++17 -Wall -I test/host -o /tmp/twinsignal_tests test/host/test_main.c
 
 The runner additionally builds `TWIN_RUN_STARTUP_ANIMATION=false` (boot-straight-to-tail) and asserts that nine deliberately invalid configurations **fail to compile**. A `0` exit code means everything passed. The tests exercise the lighting logic, not the peripherals: strip timing, RMT output and electrical behaviour still need the Wokwi simulation and a real board. The BLE/OTA layer (`src/twinsignal_ble.*`) is not covered by host tests — it is exercised on hardware with the PulseShift Android app.
 
+## Hardware verification
+
+Use the staged, bench-only procedure in [docs/HARDWARE_VERIFICATION.md](docs/HARDWARE_VERIFICATION.md). It keeps chip identification, safe GPIO checks, and a short WS2812B strip test as separate stages. No stage connects TwinSignal to a motorcycle; motorcycle 12 V signals must never be connected directly to ESP32 GPIO.
+
 ## Load into Wokwi
 
 ### Wokwi for VS Code
@@ -145,20 +149,26 @@ The Wokwi board is the official *Aitewin Robot ESP32-C3 SuperMini* part. It mode
 
 ## Build and flash (ESP32-C3 hardware)
 
+### Arduino IDE setup and dependencies
+
+Install **esp32 by Espressif Systems** from Boards Manager. Select **ESP32C3 Dev Module** (`esp32:esp32:esp32c3`), set **CPU Frequency** to `160MHz`, and enable **USB CDC On Boot** to use the Super Mini's USB connection for the Serial Monitor. The tested target uses a 4 MB flash setting; confirm the physical flash size with the identification sketch before using the production partition table.
+
+Install **Adafruit NeoPixel** and **NimBLE-Arduino** from Library Manager. Both names are declared in `libraries.txt`; Arduino IDE does not install them automatically from that file. Adafruit NeoPixel is used for the WS2812B strips. NimBLE-Arduino is required by the main firmware's BLE/OTA layer. The build in this repository was checked with Arduino-ESP32 3.3.12, Adafruit NeoPixel 1.12.3, and NimBLE-Arduino 2.3.8.
+
 Arduino CLI:
 
 ```bash
 # build (OTA needs the dual-slot partition table from partitions.csv)
-arduino-cli compile --fqbn esp32:esp32:esp32c3:PartitionScheme=custom --output-dir build .
+arduino-cli compile --fqbn "esp32:esp32:esp32c3:CDCOnBoot=cdc,CPUFreq=160,FlashSize=4M,PartitionScheme=custom" --output-dir build .
 
 # flash (adjust the port; on Windows e.g. COM7)
-arduino-cli upload -p /dev/ttyACM0 --fqbn esp32:esp32:esp32c3:PartitionScheme=custom .
+arduino-cli upload -p COM7 --fqbn "esp32:esp32:esp32c3:CDCOnBoot=cdc,CPUFreq=160,FlashSize=4M,PartitionScheme=custom" --input-dir build
 
 # serial monitor
-arduino-cli monitor -p /dev/ttyACM0 -c baudrate=115200
+arduino-cli monitor -p COM7 -c baudrate=115200
 ```
 
-In the Arduino IDE select the *ESP32C3 Dev Module* board and the **Custom** partition scheme; the sketch needs no other board-specific settings. The repository `partitions.csv` provides two 1.25 MiB OTA slots plus NVS — the default 4 MB partition layouts have no second OTA slot, so OTA updates are impossible without it.
+In the Arduino IDE select the *ESP32C3 Dev Module* board and the **Custom** partition scheme for the main firmware; the repository `partitions.csv` provides two 1.25 MiB OTA slots plus NVS. The default 4 MB layouts do not match this OTA table. The verification sketches use the ordinary board partition setting and do not need the OTA table.
 
 Serial output notes:
 
