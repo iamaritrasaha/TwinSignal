@@ -72,9 +72,12 @@ foreach ($v in $boundaryVariants) {
   if ((Build-Run $v.tag $v.defines) -ne 0) { Write-Host "RESULT: boundary variant $($v.defines -join ' ') FAILED"; $ok = $false }
 }
 
-# --- 3. boot-straight-to-tail variant ------------------------------------------
+# --- 3. boot-straight-to-tail + polarity variants --------------------------------
 if ((Build-Run 'nostartup' @('TWIN_RUN_STARTUP_ANIMATION=false')) -ne 0) {
   Write-Host 'RESULT: no-startup variant FAILED'; $ok = $false
+}
+if ((Build-Run 'brake_high' @('TWIN_BRAKE_ACTIVE_LEVEL=HIGH')) -ne 0) {
+  Write-Host 'RESULT: active-HIGH brake variant FAILED'; $ok = $false
 }
 
 # --- 4b. OTA trailer signature-mode policy suite --------------------------------

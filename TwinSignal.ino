@@ -57,6 +57,7 @@ namespace Pins {
   constexpr uint8_t BRAKE        = 3;  // brake signal input (momentary button in sim)
   constexpr uint8_t LEFT_SWITCH  = 0;  // left indicator signal input (latched switch in sim)
   constexpr uint8_t RIGHT_SWITCH = 1;  // right indicator signal input (latched switch in sim)
+  constexpr uint8_t BOOT_BUTTON  = 9;  // onboard ESP32-C3 BOOT button (active LOW, setup/recovery)
 }
 
 // Why these pins are safe:
@@ -77,8 +78,14 @@ namespace Pins {
 // the real interface circuitry. The matching pull-up/pull-down pin mode is
 // derived from them in setup(), so each input idles at its inactive level
 // even if left open or mid-travel.
-constexpr uint8_t BRAKE_ACTIVE_LEVEL  = LOW;  // brake button pulls the pin to GND
-constexpr uint8_t SWITCH_ACTIVE_LEVEL = HIGH; // indicator switch feeds 3V3 when ON
+#ifndef TWIN_BRAKE_ACTIVE_LEVEL
+#define TWIN_BRAKE_ACTIVE_LEVEL LOW
+#endif
+#ifndef TWIN_SWITCH_ACTIVE_LEVEL
+#define TWIN_SWITCH_ACTIVE_LEVEL HIGH
+#endif
+constexpr uint8_t BRAKE_ACTIVE_LEVEL  = TWIN_BRAKE_ACTIVE_LEVEL;  // brake button pulls the pin to GND by default
+constexpr uint8_t SWITCH_ACTIVE_LEVEL = TWIN_SWITCH_ACTIVE_LEVEL; // indicator switch feeds 3V3 when ON by default
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -202,7 +209,10 @@ static_assert(Pins::LEFT_STRIP != Pins::RIGHT_STRIP &&
               Pins::LEFT_STRIP != Pins::BRAKE && Pins::RIGHT_STRIP != Pins::BRAKE &&
               Pins::LEFT_STRIP != Pins::LEFT_SWITCH && Pins::LEFT_STRIP != Pins::RIGHT_SWITCH &&
               Pins::RIGHT_STRIP != Pins::LEFT_SWITCH && Pins::RIGHT_STRIP != Pins::RIGHT_SWITCH &&
-              Pins::BRAKE != Pins::LEFT_SWITCH && Pins::BRAKE != Pins::RIGHT_SWITCH,
+              Pins::BRAKE != Pins::LEFT_SWITCH && Pins::BRAKE != Pins::RIGHT_SWITCH &&
+              Pins::BOOT_BUTTON != Pins::LEFT_STRIP && Pins::BOOT_BUTTON != Pins::RIGHT_STRIP &&
+              Pins::BOOT_BUTTON != Pins::BRAKE && Pins::BOOT_BUTTON != Pins::LEFT_SWITCH &&
+              Pins::BOOT_BUTTON != Pins::RIGHT_SWITCH,
               "pin assignment conflict: each function needs its own GPIO");
 
 Adafruit_NeoPixel leftStrip(LEFT_STRIP_CONFIG.pixelCount, LEFT_STRIP_CONFIG.pin, LEFT_STRIP_CONFIG.colorOrder);
@@ -228,8 +238,12 @@ TwinSignalRuntimeConfig g_cfg{
 StripConfig g_leftStripCfg  = LEFT_STRIP_CONFIG;
 StripConfig g_rightStripCfg = RIGHT_STRIP_CONFIG;
 uint32_t g_brakeEdges = 0;
+uint32_t g_brakeRawEdges = 0;
 uint32_t g_leftEdges  = 0;
 uint32_t g_rightEdges = 0;
+bool g_lastRawBrakeActive = false;
+bool g_brakePinHigh = true;
+bool g_forceStripRefresh = true;
 
 void applyRuntimeConfig(const TwinSignalRuntimeConfig& cfg) {
   g_leftStripCfg.pixelCount = cfg.leftPixelCount;
@@ -246,6 +260,7 @@ void applyRuntimeConfig(const TwinSignalRuntimeConfig& cfg) {
 #endif
   leftStrip.setBrightness(cfg.brightness);
   rightStrip.setBrightness(cfg.brightness);
+  g_forceStripRefresh = true;
 }
 
 // ---------------------------------------------------------------------------
@@ -321,12 +336,16 @@ void fillStrip(Adafruit_NeoPixel &strip, uint32_t color) {
   }
 }
 
-// Only re-transmit a strip when its content actually changed, so static
-// frames (idle tail light, held brake) cost no bus time. FNV-1a over the
-// packed pixel values.
+// Only re-transmit a strip when its content, length, or brightness actually
+// changed, so static frames (idle tail light, held brake) cost no bus time.
+// FNV-1a over brightness, pixel count, and packed pixel values.
 uint32_t stripSignature(Adafruit_NeoPixel &strip) {
   uint32_t hash = 2166136261u;
-  for (uint16_t i = 0; i < strip.numPixels(); ++i) {
+  hash = (hash ^ strip.getBrightness()) * 16777619u;
+  const uint16_t count = strip.numPixels();
+  hash = (hash ^ (count & 0xFFu)) * 16777619u;
+  hash = (hash ^ ((count >> 8) & 0xFFu)) * 16777619u;
+  for (uint16_t i = 0; i < count; ++i) {
     const uint32_t c = strip.getPixelColor(i);
     for (uint8_t shift = 0; shift < 32; shift += 8) {
       hash = (hash ^ ((c >> shift) & 0xFFu)) * 16777619u;
@@ -335,9 +354,9 @@ uint32_t stripSignature(Adafruit_NeoPixel &strip) {
   return hash;
 }
 
-void showIfChanged(Adafruit_NeoPixel &strip, uint32_t &lastSignature) {
+void showIfChanged(Adafruit_NeoPixel &strip, uint32_t &lastSignature, bool forceRefresh) {
   const uint32_t signature = stripSignature(strip);
-  if (signature == lastSignature) return;
+  if (!forceRefresh && signature == lastSignature) return;
   lastSignature = signature;
   strip.show();
 }
@@ -345,8 +364,10 @@ void showIfChanged(Adafruit_NeoPixel &strip, uint32_t &lastSignature) {
 // One bus transaction per changed strip per frame, on the operating path and
 // during the startup animation alike.
 void presentStrips() {
-  showIfChanged(leftStrip, leftSignature);
-  showIfChanged(rightStrip, rightSignature);
+  const bool force = g_forceStripRefresh;
+  g_forceStripRefresh = false;
+  showIfChanged(leftStrip, leftSignature, force);
+  showIfChanged(rightStrip, rightSignature, force);
 }
 
 // ---------------------------------------------------------------------------
@@ -385,22 +406,40 @@ bool updateTracker(InputTracker &tracker, bool rawActive, uint32_t now) {
 // Rendering
 // ---------------------------------------------------------------------------
 
-void renderBrake(Adafruit_NeoPixel &strip, uint32_t brakeElapsedMs) {
+uint32_t currentBrakeColor(uint32_t brakeElapsedMs) {
   if (brakeElapsedMs < g_cfg.brakeStrobeMs) {
     // 3 crisp sportbike brake pulses (100% <-> low red) before solid 100% red.
     const uint32_t step = brakeElapsedMs / g_cfg.brakeStrobeStepMs;
     const bool highPhase = (step % 2) == 0;
-    fillStrip(strip, highPhase ? COLOR_RED : COLOR_BRAKE_LOW);
-    return;
+    return highPhase ? COLOR_RED : COLOR_BRAKE_LOW;
   }
 
-  fillStrip(strip, COLOR_RED);
+  return COLOR_RED;
 }
 
-// Smooth sub-pixel amber sweep from pixel 0 (inner edge) outward, with a
-// clean fade-out at the end of the ON pulse. A strip mounted in the opposite
-// direction just sets reverseSweep in its StripConfig.
-void setAmberSweep(Adafruit_NeoPixel &strip, const StripConfig &cfg, uint32_t pulseElapsedMs) {
+void renderBrake(Adafruit_NeoPixel &strip, uint32_t brakeElapsedMs) {
+  fillStrip(strip, currentBrakeColor(brakeElapsedMs));
+}
+
+// Maps logical pixel index (0 = inner edge toward centerline, count-1 = outer
+// edge) to the physical strip index, respecting reverseSweep.
+uint16_t physicalPixelIndex(uint16_t logicalIndex, uint16_t count, bool reverseSweep) {
+  return reverseSweep ? static_cast<uint16_t>(count - 1u - logicalIndex) : logicalIndex;
+}
+
+// Number of inner pixels dedicated to continuous brake illumination when brake
+// and indicator are active on the same strip. On 1-pixel strips, returns 1 so
+// braking is never suppressed.
+uint16_t brakeZoneCount(uint16_t totalPixels) {
+  if (totalPixels <= 1u) return totalPixels;
+  return static_cast<uint16_t>(totalPixels / 2u);
+}
+
+// Smooth sub-pixel amber sweep across [startLogical, startLogical + zoneCount),
+// with a clean fade-out at the end of the ON pulse.
+void setAmberSweepRange(Adafruit_NeoPixel &strip, const StripConfig &cfg,
+                        uint32_t pulseElapsedMs, uint16_t startLogical, uint16_t zoneCount) {
+  if (zoneCount == 0u) return;
   const uint16_t count = strip.numPixels();
   const uint32_t fadeStartMs = static_cast<uint32_t>(g_cfg.indicatorOnMs) -
                                static_cast<uint32_t>(g_cfg.indicatorFadeMs);
@@ -408,23 +447,34 @@ void setAmberSweep(Adafruit_NeoPixel &strip, const StripConfig &cfg, uint32_t pu
   if (pulseElapsedMs >= fadeStartMs) {
     const float fadeT = static_cast<float>(
         pulseElapsedMs - fadeStartMs) / static_cast<float>(g_cfg.indicatorFadeMs);
-    fillStrip(strip, lerpColor(COLOR_AMBER, COLOR_BLACK, smoothstep(fadeT)));
+    const uint32_t fadeColor = lerpColor(COLOR_AMBER, COLOR_BLACK, smoothstep(fadeT));
+    for (uint16_t i = 0; i < zoneCount; ++i) {
+      strip.setPixelColor(
+          physicalPixelIndex(static_cast<uint16_t>(startLogical + i), count, cfg.reverseSweep),
+          fadeColor);
+    }
     return;
   }
 
   const float progress = smoothstep(
       static_cast<float>(pulseElapsedMs) / g_cfg.sweepDurationMs);
-  const float head = progress * count;
+  const float head = progress * zoneCount;
 
-  for (uint16_t i = 0; i < count; ++i) {
-    const uint16_t pixel = cfg.reverseSweep ? static_cast<uint16_t>(count - 1 - i) : i;
+  for (uint16_t i = 0; i < zoneCount; ++i) {
+    const uint16_t pixel = physicalPixelIndex(
+        static_cast<uint16_t>(startLogical + i), count, cfg.reverseSweep);
     strip.setPixelColor(pixel, lerpColor(COLOR_BLACK, COLOR_AMBER, clamp01(head - static_cast<float>(i))));
   }
+}
+
+void setAmberSweep(Adafruit_NeoPixel &strip, const StripConfig &cfg, uint32_t pulseElapsedMs) {
+  setAmberSweepRange(strip, cfg, pulseElapsedMs, 0u, strip.numPixels());
 }
 
 void renderStrip(Adafruit_NeoPixel &strip, const StripConfig &cfg,
                  bool brake, uint32_t brakeElapsedMs,
                  bool indicatorSelected, bool indicatorPulse, uint32_t pulseElapsedMs) {
+  const uint16_t count = strip.numPixels();
   if (!indicatorSelected) {
     // No indicator on this side: brake strobe/solid red, or 50% tail light.
     if (brake) renderBrake(strip, brakeElapsedMs);
@@ -433,15 +483,28 @@ void renderStrip(Adafruit_NeoPixel &strip, const StripConfig &cfg,
   }
 
   if (!indicatorPulse) {
-    // Indicator's OFF interval: show brake state when braking, else OFF for crisp contrast.
+    // Indicator's OFF interval: full-strip brake red when braking, else OFF for crisp contrast.
     if (brake) renderBrake(strip, brakeElapsedMs);
     else fillStrip(strip, COLOR_BLACK);
     return;
   }
 
-  // Indicator's ON interval: run the smooth amber sweep on whichever side(s)
-  // are selected. The brake input does not suppress the selected indicator.
-  setAmberSweep(strip, cfg, pulseElapsedMs);
+  // Indicator's ON interval:
+  if (!brake) {
+    setAmberSweepRange(strip, cfg, pulseElapsedMs, 0u, count);
+    return;
+  }
+
+  // Simultaneous brake + indicator: brake has priority on the inner brake zone
+  // (strobe -> solid red, never suppressed), while outer pixels sweep amber on
+  // multi-pixel strips. On 1-pixel strips, innerBrakeCount == 1 so red wins.
+  const uint16_t innerBrakeCount = brakeZoneCount(count);
+  const uint32_t brakeColor = currentBrakeColor(brakeElapsedMs);
+  for (uint16_t i = 0; i < innerBrakeCount; ++i) {
+    strip.setPixelColor(physicalPixelIndex(i, count, cfg.reverseSweep), brakeColor);
+  }
+  const uint16_t outerIndicatorCount = static_cast<uint16_t>(count - innerBrakeCount);
+  setAmberSweepRange(strip, cfg, pulseElapsedMs, innerBrakeCount, outerIndicatorCount);
 }
 
 // ---------------------------------------------------------------------------
@@ -521,40 +584,48 @@ void renderStartupFrame(StartupPhase phase, float t) {
   }
 }
 
-// Advances the startup animation by one frame. Inputs keep being debounced
-// by loop() while this runs - nothing blocks. Returns true once the
-// animation has finished (or was skipped), i.e. normal operation may render.
-bool updateStartupAnimation(uint32_t now) {
-  if (!g_cfg.runStartupAnimation) return true;
+// Advances the startup animation clock without blocking inputs or suppressing
+// active braking. Returns true when startup is finished (or skipped).
+bool advanceStartupState(uint32_t now, bool brakeActive) {
+  if (!g_cfg.runStartupAnimation) {
+    startupPhase = StartupPhase::Done;
+    return true;
+  }
   if (startupPhase == StartupPhase::Done) return true;
 
-  const uint32_t duration = startupPhaseDurationMs(startupPhase);
-  const uint32_t elapsed = now - startupPhaseStart;
-  const float t = (duration == 0) ? 1.0f : clamp01(static_cast<float>(elapsed) / duration);
-
-  renderStartupFrame(startupPhase, t);
-  presentStrips();
-
-  if (g_cfg.skipStartupOnBrake && readLogical(Pins::BRAKE, BRAKE_ACTIVE_LEVEL)) {
-    finishStartup();
+  if (g_cfg.skipStartupOnBrake && brakeActive) {
     startupPhase = StartupPhase::Done;
     return true;
   }
 
-  if (elapsed >= duration) {
+  while (startupPhase != StartupPhase::Done) {
+    const uint32_t duration = startupPhaseDurationMs(startupPhase);
+    const uint32_t elapsed = now - startupPhaseStart;
+    if (elapsed < duration) break;
     startupPhase = startupNextPhase(startupPhase);
-    startupPhaseStart = now;
-    if (startupPhase == StartupPhase::Done) {
-      finishStartup();
-      return true;
-    }
+    startupPhaseStart += duration;
   }
-  return false;
+  return startupPhase == StartupPhase::Done;
 }
 
 // ---------------------------------------------------------------------------
 // Serial state reporting
 // ---------------------------------------------------------------------------
+
+void printBrakeDiag(int rawPinLevel, bool rawActive, bool debouncedActive) {
+  Serial.print("BRAKE_DIAG raw_pin=");
+  Serial.print(rawPinLevel == HIGH ? "HIGH" : "LOW");
+  Serial.print(" raw=");
+  Serial.print(rawActive ? "ACTIVE" : "INACTIVE");
+  Serial.print(" debounced=");
+  Serial.print(debouncedActive ? "ON" : "OFF");
+  Serial.print(" active_level=");
+  Serial.print(BRAKE_ACTIVE_LEVEL == LOW ? "LOW" : "HIGH");
+  Serial.print(" raw_edges=");
+  Serial.print(g_brakeRawEdges);
+  Serial.print(" debounced_edges=");
+  Serial.println(g_brakeEdges);
+}
 
 void printState(const Inputs &in) {
   Serial.print("BRAKE="); Serial.print(in.brake ? "ON" : "OFF");
@@ -584,6 +655,7 @@ void setup() {
   pinMode(Pins::BRAKE, (BRAKE_ACTIVE_LEVEL == LOW) ? INPUT_PULLUP : INPUT_PULLDOWN);
   pinMode(Pins::LEFT_SWITCH, (SWITCH_ACTIVE_LEVEL == HIGH) ? INPUT_PULLDOWN : INPUT_PULLUP);
   pinMode(Pins::RIGHT_SWITCH, (SWITCH_ACTIVE_LEVEL == HIGH) ? INPUT_PULLDOWN : INPUT_PULLUP);
+  pinMode(Pins::BOOT_BUTTON, INPUT_PULLUP);
 
   leftStrip.begin();
   rightStrip.begin();
@@ -607,7 +679,11 @@ void setup() {
 
   // Prime the debouncers with the current control positions so a control
   // already active at boot does not register as a fresh edge.
-  primeTracker(brakeTracker, readLogical(Pins::BRAKE, BRAKE_ACTIVE_LEVEL), now);
+  const int initialBrakePin = digitalRead(Pins::BRAKE);
+  const bool initialBrakeActive = (initialBrakePin == BRAKE_ACTIVE_LEVEL);
+  g_lastRawBrakeActive = initialBrakeActive;
+  g_brakePinHigh = (initialBrakePin == HIGH);
+  primeTracker(brakeTracker, initialBrakeActive, now);
   primeTracker(leftTracker, readLogical(Pins::LEFT_SWITCH, SWITCH_ACTIVE_LEVEL), now);
   primeTracker(rightTracker, readLogical(Pins::RIGHT_SWITCH, SWITCH_ACTIVE_LEVEL), now);
 
@@ -617,8 +693,9 @@ void setup() {
 
   const Inputs in{brakeTracker.stable, leftTracker.stable, rightTracker.stable};
   printState(in);
+  printBrakeDiag(initialBrakePin, initialBrakeActive, brakeTracker.stable);
 
-  Serial.println("TwinSignal brake + indicator simulator ready.");
+  Serial.println("TwinSignal brake + indicator controller ready.");
   Serial.println("Press BRAKE; switch LEFT / RIGHT on; enable both for hazards.");
   if (SKIP_STARTUP_ON_BRAKE) {
     Serial.println("(Hold BRAKE during the boot animation to skip it.)");
@@ -627,44 +704,80 @@ void setup() {
 
 void loop() {
   const uint32_t now = millis();
-  if (now - lastFrame < FRAME_INTERVAL_MS) return;
-  lastFrame = now;
 
-  // Inputs are debounced every frame, including while the startup animation
-  // plays - nothing on the running path blocks input monitoring.
-  const bool brakeChanged = updateTracker(brakeTracker, readLogical(Pins::BRAKE, BRAKE_ACTIVE_LEVEL), now);
-  const bool leftChanged  = updateTracker(leftTracker, readLogical(Pins::LEFT_SWITCH, SWITCH_ACTIVE_LEVEL), now);
-  const bool rightChanged = updateTracker(rightTracker, readLogical(Pins::RIGHT_SWITCH, SWITCH_ACTIVE_LEVEL), now);
+  // Inputs are sampled and debounced on every loop() iteration (never gated by
+  // the 16 ms frame interval) so rapid transitions and brake activations are
+  // timestamped accurately and never missed between render frames.
+  const int rawBrakePin = digitalRead(Pins::BRAKE);
+  const bool rawBrakeActive = (rawBrakePin == BRAKE_ACTIVE_LEVEL);
+  const bool rawLeftActive  = (digitalRead(Pins::LEFT_SWITCH) == SWITCH_ACTIVE_LEVEL);
+  const bool rawRightActive = (digitalRead(Pins::RIGHT_SWITCH) == SWITCH_ACTIVE_LEVEL);
+  g_brakePinHigh = (rawBrakePin == HIGH);
 
-  if (brakeChanged) ++g_brakeEdges;
+  if (rawBrakeActive != g_lastRawBrakeActive) {
+    g_lastRawBrakeActive = rawBrakeActive;
+    ++g_brakeRawEdges;
+    printBrakeDiag(rawBrakePin, rawBrakeActive, brakeTracker.stable);
+  }
+
+  const bool brakeChanged = updateTracker(brakeTracker, rawBrakeActive, now);
+  const bool leftChanged  = updateTracker(leftTracker, rawLeftActive, now);
+  const bool rightChanged = updateTracker(rightTracker, rawRightActive, now);
+
+  if (brakeChanged) {
+    ++g_brakeEdges;
+    printBrakeDiag(rawBrakePin, rawBrakeActive, brakeTracker.stable);
+  }
   if (leftChanged)  ++g_leftEdges;
   if (rightChanged) ++g_rightEdges;
 
+  // Reset strobe / indicator epochs BEFORE startup handling so activations during
+  // startup are never dropped when startup finishes or aborts.
+  if (brakeChanged && brakeTracker.stable) {
+    brakeEpoch = now;
+  }
   if (leftChanged || rightChanged) {
-    indicatorEpoch = now; // Start a fresh flash with its ON phase.
+    indicatorEpoch = now;
   }
 
-  if (!updateStartupAnimation(now)) {
+  const bool stateChanged = brakeChanged || leftChanged || rightChanged;
+  if (!stateChanged && (now - lastFrame < FRAME_INTERVAL_MS)) {
+    return;
+  }
+  lastFrame = now;
+
+  const bool wasStartupRunning = (startupPhase != StartupPhase::Done);
+  const bool startupDone = advanceStartupState(now, brakeTracker.stable);
+  const Inputs in{brakeTracker.stable, leftTracker.stable, rightTracker.stable};
+  const bool bootPressed = (digitalRead(Pins::BOOT_BUTTON) == LOW);
+
+  if (wasStartupRunning && startupDone && (in.left || in.right) && !(leftChanged || rightChanged)) {
+    indicatorEpoch = now;
+  }
+
+  if (leftChanged || rightChanged || brakeChanged) {
+    printState(in);
+  }
+
+  // Braking must NEVER be suppressed by the startup animation (even if
+  // skipStartupOnBrake is false). Render startup frames only while idle/no-brake.
+  if (!startupDone && !in.brake) {
+    const uint32_t duration = startupPhaseDurationMs(startupPhase);
+    const uint32_t elapsed = now - startupPhaseStart;
+    const float t = (duration == 0) ? 1.0f : clamp01(static_cast<float>(elapsed) / duration);
+    renderStartupFrame(startupPhase, t);
+    presentStrips();
     TwinSignalBle::poll(
         now,
-        brakeTracker.stable, leftTracker.stable, rightTracker.stable,
+        in.brake, rawBrakeActive, g_brakePinHigh, (BRAKE_ACTIVE_LEVEL == HIGH),
+        in.left, rawLeftActive,
+        in.right, rawRightActive,
         false, static_cast<uint8_t>(startupPhase),
         g_brakeEdges, g_leftEdges, g_rightEdges,
+        bootPressed,
         g_cfg, applyRuntimeConfig
     );
-    return; // startup still running
-  }
-
-  const Inputs in{brakeTracker.stable, leftTracker.stable, rightTracker.stable};
-
-  if (brakeChanged && in.brake) {
-    brakeEpoch = now; // restart the strobe on every fresh press
-  }
-
-  if (leftChanged || rightChanged) {
-    printState(in);
-  } else if (brakeChanged) {
-    printState(in);
+    return;
   }
 
   const bool anyIndicator = in.left || in.right;
@@ -681,9 +794,12 @@ void loop() {
 
   TwinSignalBle::poll(
       now,
-      in.brake, in.left, in.right,
+      in.brake, rawBrakeActive, g_brakePinHigh, (BRAKE_ACTIVE_LEVEL == HIGH),
+      in.left, rawLeftActive,
+      in.right, rawRightActive,
       indicatorPulse, static_cast<uint8_t>(startupPhase),
       g_brakeEdges, g_leftEdges, g_rightEdges,
+      bootPressed,
       g_cfg, applyRuntimeConfig
   );
 }

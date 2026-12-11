@@ -40,8 +40,12 @@ struct SerialShim {
   void begin(unsigned long) { open = true; }
   void print(const char* s) { buf += s; }
   void print(const std::string& s) { buf += s; }
+  void print(unsigned long v) { buf += std::to_string(v); }
+  void print(uint32_t v) { buf += std::to_string(v); }
   void println(const char* s) { buf += s; buf += '\n'; }
   void println(const std::string& s) { buf += s; buf += '\n'; }
+  void println(unsigned long v) { buf += std::to_string(v); buf += '\n'; }
+  void println(uint32_t v) { buf += std::to_string(v); buf += '\n'; }
   std::string buf;
   bool open = false;
 };

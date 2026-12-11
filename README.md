@@ -30,6 +30,7 @@ TwinSignal is intended to *read* a motorcycle's original brake and indicator sig
 | Brake input | **GPIO3** | input | HIGH, internal pull-up, active LOW | No reset-time role; idles at its inactive level (brake released) even unpowered-switch. |
 | Left indicator input | **GPIO0** | input | LOW, internal pull-down, active HIGH | Has **no strapping role on ESP32-C3** (unlike classic ESP32), so idling LOW at reset cannot affect boot. |
 | Right indicator input | **GPIO1** | input | LOW, internal pull-down, active HIGH | As GPIO0. |
+| Setup / recovery button | **GPIO9** | input | HIGH, internal pull-up, active LOW | Read-only sample of the onboard ESP32-C3 `BOOT` button after boot (`< 5 s` opens 60 s BLE PIN setup when unset; `>= 5 s` factory-resets PIN and paired device list). Never driven as output. |
 
 Reserved pins — do not use:
 
@@ -68,9 +69,11 @@ The slide switches represent the motorcycle's indicator selector. The sketch gen
 
 ## Expected behaviour
 
-On power-up, both strips run a 4-stage startup animation: an outward red comet (`0 → 19`), an inward bounce (`19 → 0`), a smooth outward fill to `100%` red, and a smooth settle down to `50%` red. Hold **BRAKE** during the animation to skip straight to the tail light, or set `RUN_STARTUP_ANIMATION = false` in the sketch to boot directly to the tail light.
+On power-up, both strips run a non-blocking 4-stage startup animation (`CometOut` -> `CometIn` -> `Fill` -> `Settle` to 50% tail). **Braking always has immediate priority over startup and indicators:**
 
-The startup animation is a **non-blocking state machine**: input monitoring, debouncing and animation advance together from `loop()`, and a brake press aborts the animation on the next animation frame.
+- The input debouncer samples `GPIO3`, `GPIO0`, and `GPIO1` on every `loop()` iteration (independent of the 16 ms render frame gate), timestamping `brakeEpoch` immediately on debounced activation.
+- Even when `skipStartupOnBrake = false`, active braking suppresses startup frames immediately and renders the brake strobe -> solid red sequence without dropping `brakeEpoch`. When `skipStartupOnBrake = true` (default), a debounced brake press finishes startup permanently and transitions directly to braking.
+- During simultaneous braking and turning/hazards, TwinSignal uses **dual-zone brake priority** on every multi-pixel strip: inner LEDs (`0 .. floor(N/2) - 1`, or the single pixel when `N == 1`) continuously display brake red (strobe -> solid), while outer LEDs (`floor(N/2) .. N - 1`) sweep amber during the indicator ON pulse and return to full-strip brake red during the indicator OFF interval.
 
 | Input | Left strip | Right strip |
 |---|---|---|
@@ -79,9 +82,9 @@ The startup animation is a **non-blocking state machine**: input monitoring, deb
 | Left indicator | Sequential amber sweep, then off | 50% red |
 | Right indicator | 50% red | Sequential amber sweep, then off |
 | Hazards (both switches) | Synchronized sequential amber sweep, then off | Synchronized sequential amber sweep, then off |
-| Brake + left | Amber sweep during indicator ON; brake red during OFF | Brake pulses, then solid 100% red |
-| Brake + right | Brake pulses, then solid 100% red | Amber sweep during indicator ON; brake red during OFF |
-| Brake + hazards | Both amber during indicator ON; brake red during OFF | Both amber during indicator ON; brake red during OFF |
+| Brake + left | Inner half: brake strobe/solid red continuously; outer half: amber sweep (ON) / red (OFF) | Brake pulses, then solid 100% red |
+| Brake + right | Brake pulses, then solid 100% red | Inner half: brake strobe/solid red continuously; outer half: amber sweep (ON) / red (OFF) |
+| Brake + hazards | Inner half: brake red continuously; outer half: amber sweep (ON) / red (OFF) | Inner half: brake red continuously; outer half: amber sweep (ON) / red (OFF) |
 
 The amber sweep assumes pixel 0 is mounted at the inner edge and the last pixel at the outer edge. If a strip is installed the other way around, set `reverseSweep: true` in its `StripConfig` — no code changes needed.
 
@@ -108,7 +111,7 @@ Invalid configurations (a fade longer than the ON window, a sweep that no longer
 
 ## Testing
 
-The host-side test suite compiles **the real `TwinSignal.ino`** against minimal Arduino/NeoPixel shims (`test/host/`) and drives `setup()`/`loop()` on a virtual clock. It covers brake activation/release, both indicators, hazards, all brake+indicator priority combinations, rapid input transitions, simultaneous input changes, startup completion/interruption, invalid configuration values (compile-time) and LED count boundaries (1, 7/33 and 60-pixel variants).
+The host-side test suite compiles **the real `TwinSignal.ino`** and security modules (`src/twinsignal_auth_session.h`, `src/twinsignal_ota_policy.h`) against minimal Arduino/NeoPixel shims (`test/host/`) and drives `setup()`/`loop()` on a virtual clock. It covers brake activation/release, both indicators, hazards, dual-zone brake priority (brake+left, brake+right, brake+hazard), rapid input transitions, simultaneous input changes, startup override (`skipStartupOnBrake = true` and `false`), raw vs debounced brake serial diagnostics, brightness dedup invalidation, reverse-sweep dual-zone mapping, active-HIGH brake polarity (`TWIN_BRAKE_ACTIVE_LEVEL=HIGH`), Protocol v3 PBKDF2/throttle/device-table/HMAC session security, invalid configuration values (compile-time), and LED count boundaries (1, 7/33 and 60-pixel variants).
 
 Run it (Windows, MSVC BuildTools or any g++):
 
@@ -178,29 +181,40 @@ Serial output notes:
 
 ## BLE control & OTA updates
 
-The firmware runs a BLE GATT server (NimBLE-Arduino) alongside the lighting engine. With no client connected — and regardless of BLE state — the standalone lighting behaviour is exactly as documented above.
+The firmware runs a BLE GATT server (NimBLE-Arduino, protocol v3) alongside the lighting engine. **Autonomous tail, brake, and indicator lighting operates completely independently of Bluetooth and phone authentication** — if no phone is paired or BLE is disconnected, all lighting works identically.
 
 Advertised device name: **TwinSignal**.
 
+### 6-digit PIN pairing & recovery
+
+1. **First-time PIN setup:** On a factory/reset controller (`PIN_SET = 0`), press the ESP32-C3 `BOOT` button (`GPIO9`) briefly (`60 ms .. 5 s`) — or run `TSAUTH OPEN_SETUP` / `python tools/provision_pin.py --port COM7` while BLE is disconnected — to open a 60 s setup window. Set a unique 6-digit numeric PIN (`000000`–`999999`) from the companion app (`ECDH P-256` ephemeral key exchange) and write the PIN on your controller label.
+2. **Storage & logging:** The firmware stores only a random 16-byte salt + 4096-iteration `PBKDF2-HMAC-SHA256` verifier (`NVS "tsauth"`) and up to 8 paired phone slots (`clientId[16]`, sanitized label, per-device 256-bit `deviceKey`). Plaintext PINs, keys, proofs, and session MAC keys are never logged over `Serial` or BLE.
+3. **Automatic reconnect & failed-attempt throttling:** Paired phones persist their `clientId + deviceKey` in Android Keystore AES-GCM and authenticate silently (`TS_AUTH_OP_TOKEN_AUTH`) on reconnect or after OTA reboots. New PIN pairing attempts allow 3 free tries, then enforce exponential cooldowns (`15s, 30s, 60s, 120s, 240s, 300s cap`) persisted in NVS across reboots. Already-paired phones can still reconnect using their stored device token even during a PIN lockout.
+4. **Device management & physical recovery:** From an authenticated phone you can list paired phones (`...001d`), revoke an individual phone (`0x31`), revoke all other phones (`0x32`), or change the 6-digit PIN (`TS_AUTH_OP_CHANGE_PIN`). To recover from a forgotten PIN, hold `BOOT` (`GPIO9`) for `>= 5 s` (or send `TSAUTH RESET` over USB serial while BLE is disconnected) to clear the PIN, lockout state, and paired device table without interrupting lighting.
+
 ### GATT layout
 
-Service UUID: `fe13d210-3d4f-4b9d-a21c-92782ecb4000` (characteristic UUIDs share the prefix, suffixes 11–19).
+Service UUID: `fe13d210-3d4f-4b9d-a21c-92782ecb4000` (characteristic UUIDs share the prefix, suffixes `0011`–`001d`).
 
 | Characteristic | Suffix | Properties | Content |
 |---|---|---|---|
-| Live state | `…0011` | read, notify | 20 bytes @ 10 Hz: brake/left/right/hazard flags, indicator pulse phase, startup state, active brightness, sequence, uptime, per-strip pixel counts, indicator timing, config revision |
+| Live state | `…0011` | read, notify | 20 bytes @ 10 Hz: brake/left/right/hazard flags, indicator pulse phase, startup state, active brightness, sequence, uptime, per-strip pixel counts, indicator timing, config revision, raw vs debounced brake diagnostics (`diagInputFlags`) |
 | Diagnostics | `…0012` | read, notify | 20 bytes: reset reason, brake/left/right edge counters, NVS save/error counts, active OTA slot and state flags |
-| Config command | `…0015` | write | Command frames (below) |
-| Config result | `…0016` | write, read, indicate | Status/ack for each command |
-| Config snapshot | `…0017` | read | 28 bytes: the full effective configuration |
-| Capabilities | `…0018` | read | 20 bytes: hardware family, feature mask, config revision, firmware version, active OTA slot and OTA capability flags |
-| Device identity | `…0019` | read | 16 bytes: schema, product id (`0x0002` = TwinSignal), hardware family (`0x02` = ESP32-C3), protocol version |
+| Config command | `…0015` | write | Protocol v3 authenticated + 16-byte HMAC-SHA256 command frames |
+| Config result | `…0016` | read, notify | 20-byte command status/ack (version `3`) |
+| Config snapshot | `…0017` | read | 28 bytes: full effective runtime configuration |
+| Capabilities | `…0018` | read | 20 bytes (version `3`): hardware family, feature mask, revision, firmware version, OTA flags, max pixels, `securityFlags` (`AUTH_REQUIRED`, `PIN_SET`, `SETUP_WINDOW_OPEN`, `LOCKED_OUT`, `HAS_PAIRED_DEVICES`), `pairedDeviceCount`, `maxPairedDevices` |
+| Device identity | `…0019` | read | 16 bytes: schema, product id (`0x0002` = TwinSignal), hardware family (`0x02` = ESP32-C3), protocol `3.0` |
+| Auth challenge | `…001a` | read | 111 bytes: flags, lockout status, `deviceId[6]`, `serverNonce[16]`, `pinSalt[16]`, ephemeral P-256 `serverPub[65]` |
+| Auth proof | `…001b` | write | `TOKEN_AUTH` (69B), `PIN_PAIR` (159B), `SETUP_PIN` (165B), or `CHANGE_PIN` (126B) request frames |
+| Auth status | `…001c` | read, notify | 75 bytes: handshake status, throttle counters, and wrapped `deviceKey` confirmation |
+| Authorized devices | `…001d` | read | Authenticated-only list of up to 8 paired devices (`clientId`, current-session flag, label) |
 
 ### Command protocol
 
-Frame layout (all little-endian): `version(1) · opcode(1) · sequence(2) · payloadLen(2) · payload…`.
+Protocol v3 command frames (all little-endian): `version=3(1) · opcode(1) · counter(4) · payloadLen(2, <=219) · flags(1) · payload · hmacTag(16)`. Commands require an active authenticated session, monotonic `counter`, and valid truncated HMAC-SHA256 under the connection's `sessionMacKey`.
 
-Opcodes: `0x10` set brightness · `0x11` set strip config · `0x12` set indicator timing · `0x13` set brake strobe · `0x14` set startup options · `0x20` save config to NVS · `0x21` restore defaults · `0x51` restart device · `0x60`–`0x64` OTA begin/data/end/abort/confirm.
+Opcodes: `0x10` set brightness · `0x11` set strip config · `0x12` set indicator timing · `0x13` set brake strobe · `0x14` set startup options · `0x20` save config to NVS · `0x21` restore defaults · `0x31` revoke one paired device · `0x32` revoke all other paired devices · `0x51` restart device · `0x60`–`0x64` OTA begin/data/end/abort/confirm.
 
 Every command is answered on the result characteristic. Values are validated before being applied (brightness clamped to 0–255, timing invariants such as "sweep + fade must fit inside the indicator ON window" enforced) and malformed frames are rejected with a status code — the device never applies a partially valid command.
 

@@ -1,4 +1,4 @@
-// TwinSignal BLE & Runtime Configuration Protocol v2
+// TwinSignal BLE & Runtime Configuration Protocol v3
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
@@ -6,10 +6,10 @@
 #include <stddef.h>
 
 #define TWINSIGNAL_FW_VERSION_MAJOR 1
-#define TWINSIGNAL_FW_VERSION_MINOR 0
+#define TWINSIGNAL_FW_VERSION_MINOR 1
 #define TWINSIGNAL_FW_VERSION_PATCH 0
 
-#define TWINSIGNAL_BLE_PROTOCOL_MAJOR 2
+#define TWINSIGNAL_BLE_PROTOCOL_MAJOR 3
 #define TWINSIGNAL_BLE_PROTOCOL_MINOR 0
 
 #define TWINSIGNAL_PRODUCT_ID       0x0002
@@ -25,41 +25,78 @@
 #define TWINSIGNAL_CHAR_CONFIG_SNAPSHOT_UUID "fe13d217-3d4f-4b9d-a21c-92782ecb4000"
 #define TWINSIGNAL_CHAR_CAPABILITIES_UUID    "fe13d218-3d4f-4b9d-a21c-92782ecb4000"
 #define TWINSIGNAL_CHAR_DEVICE_IDENTITY_UUID "fe13d219-3d4f-4b9d-a21c-92782ecb4000"
-#define TWINSIGNAL_CHAR_AUTH_CHALLENGE_UUID   "fe13d21a-3d4f-4b9d-a21c-92782ecb4000"
-#define TWINSIGNAL_CHAR_AUTH_PROOF_UUID       "fe13d21b-3d4f-4b9d-a21c-92782ecb4000"
-#define TWINSIGNAL_CHAR_AUTH_STATUS_UUID      "fe13d21c-3d4f-4b9d-a21c-92782ecb4000"
+#define TWINSIGNAL_CHAR_AUTH_CHALLENGE_UUID  "fe13d21a-3d4f-4b9d-a21c-92782ecb4000"
+#define TWINSIGNAL_CHAR_AUTH_PROOF_UUID      "fe13d21b-3d4f-4b9d-a21c-92782ecb4000"
+#define TWINSIGNAL_CHAR_AUTH_STATUS_UUID     "fe13d21c-3d4f-4b9d-a21c-92782ecb4000"
+#define TWINSIGNAL_CHAR_AUTH_DEVICES_UUID    "fe13d21d-3d4f-4b9d-a21c-92782ecb4000"
 
-#define TWINSIGNAL_AUTH_KEY_BYTES 32
-#define TWINSIGNAL_AUTH_NONCE_BYTES 16
-#define TWINSIGNAL_AUTH_PROOF_BYTES 32
+#define TWINSIGNAL_AUTH_KEY_BYTES         32
+#define TWINSIGNAL_AUTH_SALT_BYTES        16
+#define TWINSIGNAL_AUTH_NONCE_BYTES       16
+#define TWINSIGNAL_AUTH_CLIENT_ID_BYTES   16
+#define TWINSIGNAL_AUTH_PUBKEY_BYTES      65
+#define TWINSIGNAL_AUTH_PROOF_BYTES       32
+#define TWINSIGNAL_AUTH_CMD_MAC_BYTES     16
+#define TWINSIGNAL_AUTH_LABEL_MAX_BYTES   24
+#define TWINSIGNAL_AUTH_PIN_LENGTH        6
+#define TWINSIGNAL_AUTH_PBKDF2_ITERS      4096
+#define TWINSIGNAL_MAX_AUTHORIZED_DEVICES 8
+#define TWINSIGNAL_CMD_V3_HEADER_BYTES    9
+#define TWINSIGNAL_CMD_V3_MAX_PAYLOAD     219
+
+enum TwinSignalAuthOp : uint8_t {
+  TS_AUTH_OP_TOKEN_AUTH = 1,
+  TS_AUTH_OP_PIN_PAIR   = 2,
+  TS_AUTH_OP_SETUP_PIN  = 3,
+  TS_AUTH_OP_CHANGE_PIN = 4
+};
 
 enum TwinSignalAuthStatus : uint8_t {
-  TS_AUTH_OK = 0,
-  TS_AUTH_UNPROVISIONED = 1,
-  TS_AUTH_BAD_PROOF = 2,
-  TS_AUTH_EXPIRED = 3,
-  TS_AUTH_REPLAY = 4,
-  TS_AUTH_BLE_SECURITY_REQUIRED = 5,
-  TS_AUTH_INVALID_FRAME = 6
+  TS_AUTH_OK             = 0,
+  TS_AUTH_PIN_NOT_SET    = 1,
+  TS_AUTH_SETUP_REQUIRED = 2,
+  TS_AUTH_BAD_PIN        = 3,
+  TS_AUTH_LOCKED_OUT     = 4,
+  TS_AUTH_UNKNOWN_TOKEN  = 5,
+  TS_AUTH_BAD_PROOF      = 6,
+  TS_AUTH_EXPIRED        = 7,
+  TS_AUTH_REPLAY         = 8,
+  TS_AUTH_DEVICE_LIMIT   = 9,
+  TS_AUTH_UNAUTHORIZED   = 10,
+  TS_AUTH_INVALID_FRAME  = 11,
+  TS_AUTH_STORAGE_ERROR  = 12,
+  TS_AUTH_PENDING        = 13
+};
+
+enum TwinSignalAuthChallengeFlag : uint8_t {
+  TS_CHALLENGE_PIN_SET           = 0x01,
+  TS_CHALLENGE_SETUP_WINDOW_OPEN = 0x02,
+  TS_CHALLENGE_LOCKED_OUT        = 0x04
 };
 
 enum TwinSignalSecurityFlag : uint8_t {
-  TS_SECURITY_AUTH_REQUIRED = 0x01,
-  TS_SECURITY_BLE_ENCRYPTION_REQUIRED = 0x02,
-  TS_SECURITY_BLE_MITM_REQUIRED = 0x04,
-  TS_SECURITY_CREDENTIAL_PROVISIONED = 0x08
+  TS_SECURITY_AUTH_REQUIRED      = 0x01,
+  TS_SECURITY_PIN_SET            = 0x02,
+  TS_SECURITY_SETUP_WINDOW_OPEN  = 0x04,
+  TS_SECURITY_LOCKED_OUT         = 0x08,
+  TS_SECURITY_HAS_PAIRED_DEVICES = 0x10
+};
+
+enum TwinSignalLiveDiagFlag : uint8_t {
+  TS_LIVE_DIAG_BRAKE_RAW_ACTIVE   = 0x01,
+  TS_LIVE_DIAG_BRAKE_DEB_ACTIVE   = 0x02,
+  TS_LIVE_DIAG_BRAKE_PIN_HIGH     = 0x04,
+  TS_LIVE_DIAG_BRAKE_ACTIVE_HIGH  = 0x08,
+  TS_LIVE_DIAG_LEFT_RAW_ACTIVE    = 0x10,
+  TS_LIVE_DIAG_RIGHT_RAW_ACTIVE   = 0x20,
+  TS_LIVE_DIAG_VALID              = 0x80
 };
 
 #define TWINSIGNAL_OTA_MAX_PACKAGE_BYTES 0x140000 // 1280 KiB slot
 
-// ESP app image header validation for incoming OTA packages. The first chunk
-// must start with the ESP image magic (0xE9) and carry the ESP32-C3 chip id
-// (esp_image_header_t.chip_id, little-endian uint16 at offset 12; 0x0005 =
-// ESP_CHIP_ID_ESP32_C3). Packages for any other chip target are rejected
-// before flash writes continue. esp_ota_end() re-verifies the complete image
-// (header, segments, checksum) before the boot slot is switched.
-#define TWINSIGNAL_OTA_IMAGE_MAGIC        0xE9
-#define TWINSIGNAL_OTA_IMAGE_CHIP_ID      0x0005 // ESP_CHIP_ID_ESP32_C3
+// ESP app image header validation for incoming OTA packages.
+#define TWINSIGNAL_OTA_IMAGE_MAGIC          0xE9
+#define TWINSIGNAL_OTA_IMAGE_CHIP_ID        0x0005 // ESP_CHIP_ID_ESP32_C3
 #define TWINSIGNAL_OTA_IMAGE_CHIP_ID_OFFSET 12
 
 // Dedicated TwinSignal OTA ECDSA P-256 public key (SEC1 uncompressed, 65 bytes).
@@ -77,19 +114,21 @@ static constexpr uint8_t TWINSIGNAL_OTA_PUBLIC_KEY[65] = {
 };
 
 enum TwinSignalConfigOpcode : uint8_t {
-  TS_OP_SET_BRIGHTNESS      = 0x10,
-  TS_OP_SET_STRIP_CONFIG    = 0x11,
-  TS_OP_SET_INDICATOR_TIME  = 0x12,
-  TS_OP_SET_BRAKE_STROBE    = 0x13,
-  TS_OP_SET_STARTUP_OPTIONS = 0x14,
-  TS_OP_SAVE_CONFIG         = 0x20,
-  TS_OP_RESTORE_DEFAULTS    = 0x21,
-  TS_OP_RESTART_DEVICE      = 0x51,
-  TS_OP_OTA_BEGIN           = 0x60,
-  TS_OP_OTA_DATA            = 0x61,
-  TS_OP_OTA_END             = 0x62,
-  TS_OP_OTA_ABORT           = 0x63,
-  TS_OP_OTA_CONFIRM         = 0x64
+  TS_OP_SET_BRIGHTNESS       = 0x10,
+  TS_OP_SET_STRIP_CONFIG     = 0x11,
+  TS_OP_SET_INDICATOR_TIME   = 0x12,
+  TS_OP_SET_BRAKE_STROBE     = 0x13,
+  TS_OP_SET_STARTUP_OPTIONS  = 0x14,
+  TS_OP_SAVE_CONFIG          = 0x20,
+  TS_OP_RESTORE_DEFAULTS     = 0x21,
+  TS_OP_REVOKE_DEVICE        = 0x31,
+  TS_OP_REVOKE_OTHER_DEVICES = 0x32,
+  TS_OP_RESTART_DEVICE       = 0x51,
+  TS_OP_OTA_BEGIN            = 0x60,
+  TS_OP_OTA_DATA             = 0x61,
+  TS_OP_OTA_END              = 0x62,
+  TS_OP_OTA_ABORT            = 0x63,
+  TS_OP_OTA_CONFIRM          = 0x64
 };
 
 enum TwinSignalStatusCode : uint8_t {
@@ -150,7 +189,7 @@ struct TwinSignalLiveStatePacket {
   uint16_t indicatorPeriodMs;
   uint16_t indicatorOnMs;
   uint8_t  configRevisionLo;
-  uint8_t  reserved;
+  uint8_t  diagInputFlags;    // TwinSignalLiveDiagFlag (raw/debounced brake & indicator diagnostics)
 };
 
 struct TwinSignalDiagnosticsPacket {
@@ -166,27 +205,8 @@ struct TwinSignalDiagnosticsPacket {
   uint8_t  otaFlags;          // bit0=otaSupported, bit1=dualSlot, bit2=rollbackPossible
 };
 
-struct TwinSignalConfigCmdPacket {
-  uint8_t  version;           // 1
-  uint8_t  opcode;
-  uint16_t sequence;
-  uint8_t  payloadLength;
-  uint8_t  flags;
-  uint8_t  payload[14];
-};
-
-struct TwinSignalConfigResultPacket {
-  uint8_t  version;           // 1
-  uint8_t  respondedOpcode;
-  uint16_t sequence;
-  uint8_t  status;
-  uint32_t activeRevision;
-  uint8_t  payloadLength;
-  uint8_t  payload[10];
-};
-
 struct TwinSignalConfigResultPacketV2 {
-  uint8_t  version;           // 2
+  uint8_t  version;           // 3
   uint8_t  respondedOpcode;
   uint32_t counter;
   uint8_t  status;
@@ -196,23 +216,83 @@ struct TwinSignalConfigResultPacketV2 {
 };
 
 struct TwinSignalAuthChallengePacket {
-  uint8_t  protocolMajor;     // 2
-  uint8_t  status;            // TwinSignalAuthStatus
-  uint8_t  deviceId[6];       // ESP32-C3 Bluetooth MAC, little-endian byte order as returned by esp_read_mac
-  uint8_t  serverNonce[16];   // fresh per read, single use, 30-second lifetime
+  uint8_t  protocolMajor;       // 3
+  uint8_t  status;              // TwinSignalAuthStatus
+  uint8_t  flags;               // TwinSignalAuthChallengeFlag
+  uint8_t  failedAttempts;
+  uint16_t lockoutRemainingSec;
+  uint8_t  pairedDeviceCount;
+  uint8_t  maxPairedDevices;
+  uint8_t  deviceId[6];         // ESP32-C3 Bluetooth MAC
+  uint8_t  serverNonce[16];     // fresh per read, single use, 30s lifetime
+  uint8_t  pinSalt[16];         // device PIN salt or fresh setup salt
+  uint8_t  serverPub[65];       // ephemeral NIST P-256 uncompressed public key
 };
 
-struct TwinSignalAuthProofPacket {
-  uint8_t  protocolMajor;     // 2
-  uint8_t  clientNonce[16];
+struct TwinSignalTokenAuthRequestPacket {
+  uint8_t  authOp;              // TS_AUTH_OP_TOKEN_AUTH (1)
   uint32_t firstCounter;
-  uint8_t  proof[32];         // HMAC-SHA-256(device-specific 32-byte credential)
+  uint8_t  clientId[16];
+  uint8_t  clientNonce[16];
+  uint8_t  proof[32];
+};
+
+struct TwinSignalPinPairRequestPacket {
+  uint8_t  authOp;              // TS_AUTH_OP_PIN_PAIR (2)
+  uint32_t firstCounter;
+  uint8_t  clientId[16];
+  uint8_t  labelLen;
+  uint8_t  label[24];
+  uint8_t  clientNonce[16];
+  uint8_t  clientPub[65];
+  uint8_t  pinProof[32];
+};
+
+struct TwinSignalSetupPinRequestPacket {
+  uint8_t  authOp;              // TS_AUTH_OP_SETUP_PIN (3)
+  uint32_t firstCounter;
+  uint8_t  clientId[16];
+  uint8_t  labelLen;
+  uint8_t  label[24];
+  uint8_t  clientNonce[16];
+  uint8_t  clientPub[65];
+  uint8_t  wrappedPin[6];
+  uint8_t  setupTag[32];
+};
+
+struct TwinSignalChangePinRequestPacket {
+  uint8_t  authOp;              // TS_AUTH_OP_CHANGE_PIN (4)
+  uint8_t  clientNonce[16];
+  uint8_t  clientPub[65];
+  uint8_t  wrappedCurrentPin[6];
+  uint8_t  wrappedNewPin[6];
+  uint8_t  changeTag[32];
 };
 
 struct TwinSignalAuthStatusPacket {
-  uint8_t  protocolMajor;     // 2
-  uint8_t  status;            // TwinSignalAuthStatus
+  uint8_t  protocolMajor;       // 3
+  uint8_t  authOp;              // TwinSignalAuthOp
+  uint8_t  status;              // TwinSignalAuthStatus
+  uint8_t  failedAttempts;
+  uint16_t lockoutRemainingSec;
   uint32_t firstCounter;
+  uint8_t  hasWrappedKey;
+  uint8_t  wrappedDeviceKey[32];
+  uint8_t  wrapTag[32];
+};
+
+struct TwinSignalAuthorizedDevicesHeader {
+  uint8_t  version;             // 1
+  uint8_t  status;              // TS_AUTH_OK or TS_AUTH_UNAUTHORIZED
+  uint8_t  count;
+  uint8_t  maxCount;
+};
+
+struct TwinSignalAuthorizedDeviceEntry {
+  uint8_t  clientId[16];
+  uint8_t  flags;               // bit0 = isCurrentSession
+  uint8_t  labelLen;
+  uint8_t  label[24];
 };
 
 struct TwinSignalConfigSnapshotPacket {
@@ -232,7 +312,7 @@ struct TwinSignalConfigSnapshotPacket {
 };
 
 struct TwinSignalCapabilitiesPacket {
-  uint8_t  version;           // 1
+  uint8_t  version;           // 3
   uint8_t  hardwareFamily;    // 0x02 = ESP32-C3
   uint32_t featureMask;
   uint32_t configRevision;
@@ -243,14 +323,15 @@ struct TwinSignalCapabilitiesPacket {
   uint8_t  otaFlags;
   uint16_t maxPixelsPerStrip;
   uint8_t  securityFlags;     // TwinSignalSecurityFlag
-  uint8_t  reserved[2];
+  uint8_t  pairedDeviceCount;
+  uint8_t  maxPairedDevices;
 };
 
 struct TwinSignalDeviceIdentityPacket {
   uint8_t  identitySchemaVersion; // 1
   uint16_t productId;             // 0x0002 = TwinSignal
   uint8_t  hardwareFamily;        // 0x02 = ESP32-C3
-  uint8_t  protocolMajor;         // 1
+  uint8_t  protocolMajor;         // 3
   uint8_t  protocolMinor;         // 0
   uint8_t  firmwareMajor;
   uint8_t  firmwareMinor;
@@ -258,19 +339,6 @@ struct TwinSignalDeviceIdentityPacket {
   uint8_t  reserved[7];
 };
 
-// TwinSignal Authenticated OTA Trailer (76 bytes appended to firmware binary)
-// Magic: "TSOT" (0x54, 0x53, 0x4F, 0x54)
-//
-// Signature mode policy (TSOT v1, backward compatible). The flags byte
-// declares the package mode explicitly; it is never inferred from payload
-// bytes:
-//  - Signed (flags 0x00, all existing releases): sigLen 64, ECDSA P-256 over
-//    the SHA-256 of the application payload, verified against the pinned key.
-//  - Unsigned (flags 0x01): sigLen 0 and all 64 signature bytes zero. No
-//    signature is required or verified; CRC32, image structure, chip target,
-//    size and partition checks still apply.
-//  - Any other flag combination is rejected. A missing signature is never
-//    treated as a valid signature.
 #define TWINSIGNAL_OTA_TRAILER_FLAG_UNSIGNED   0x01
 #define TWINSIGNAL_OTA_TRAILER_FLAG_KNOWN_MASK 0x01
 
@@ -287,12 +355,15 @@ struct TwinSignalOtaTrailer {
 
 static_assert(sizeof(TwinSignalLiveStatePacket) == 20, "TwinSignalLiveStatePacket must be 20 bytes");
 static_assert(sizeof(TwinSignalDiagnosticsPacket) == 20, "TwinSignalDiagnosticsPacket must be 20 bytes");
-static_assert(sizeof(TwinSignalConfigCmdPacket) == 20, "TwinSignalConfigCmdPacket must be 20 bytes");
-static_assert(sizeof(TwinSignalConfigResultPacket) == 20, "TwinSignalConfigResultPacket must be 20 bytes");
 static_assert(sizeof(TwinSignalConfigResultPacketV2) == 20, "TwinSignalConfigResultPacketV2 must be 20 bytes");
-static_assert(sizeof(TwinSignalAuthChallengePacket) == 24, "TwinSignalAuthChallengePacket must be 24 bytes");
-static_assert(sizeof(TwinSignalAuthProofPacket) == 53, "TwinSignalAuthProofPacket must be 53 bytes");
-static_assert(sizeof(TwinSignalAuthStatusPacket) == 6, "TwinSignalAuthStatusPacket must be 6 bytes");
+static_assert(sizeof(TwinSignalAuthChallengePacket) == 111, "TwinSignalAuthChallengePacket must be 111 bytes");
+static_assert(sizeof(TwinSignalTokenAuthRequestPacket) == 69, "TwinSignalTokenAuthRequestPacket must be 69 bytes");
+static_assert(sizeof(TwinSignalPinPairRequestPacket) == 159, "TwinSignalPinPairRequestPacket must be 159 bytes");
+static_assert(sizeof(TwinSignalSetupPinRequestPacket) == 165, "TwinSignalSetupPinRequestPacket must be 165 bytes");
+static_assert(sizeof(TwinSignalChangePinRequestPacket) == 126, "TwinSignalChangePinRequestPacket must be 126 bytes");
+static_assert(sizeof(TwinSignalAuthStatusPacket) == 75, "TwinSignalAuthStatusPacket must be 75 bytes");
+static_assert(sizeof(TwinSignalAuthorizedDevicesHeader) == 4, "TwinSignalAuthorizedDevicesHeader must be 4 bytes");
+static_assert(sizeof(TwinSignalAuthorizedDeviceEntry) == 42, "TwinSignalAuthorizedDeviceEntry must be 42 bytes");
 static_assert(sizeof(TwinSignalConfigSnapshotPacket) == 28, "TwinSignalConfigSnapshotPacket must be 28 bytes");
 static_assert(sizeof(TwinSignalCapabilitiesPacket) == 20, "TwinSignalCapabilitiesPacket must be 20 bytes");
 static_assert(sizeof(TwinSignalDeviceIdentityPacket) == 16, "TwinSignalDeviceIdentityPacket must be 16 bytes");

@@ -1,141 +1,794 @@
-// TwinSignal BLE application authentication state, protocol v2.
+// TwinSignal BLE application authentication, PIN pairing, throttling, and session MAC (protocol v3).
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include "twinsignal_ble_protocol.h"
 
 namespace TwinSignalSecurity {
 
-static constexpr size_t KEY_BYTES = 32;
-static constexpr size_t NONCE_BYTES = 16;
+static constexpr size_t KEY_BYTES = TWINSIGNAL_AUTH_KEY_BYTES;
+static constexpr size_t SALT_BYTES = TWINSIGNAL_AUTH_SALT_BYTES;
+static constexpr size_t NONCE_BYTES = TWINSIGNAL_AUTH_NONCE_BYTES;
+static constexpr size_t CLIENT_ID_BYTES = TWINSIGNAL_AUTH_CLIENT_ID_BYTES;
 static constexpr size_t DEVICE_ID_BYTES = 6;
-static constexpr size_t PROOF_BYTES = 32;
+static constexpr size_t PUBKEY_BYTES = TWINSIGNAL_AUTH_PUBKEY_BYTES;
+static constexpr size_t PROOF_BYTES = TWINSIGNAL_AUTH_PROOF_BYTES;
+static constexpr size_t CMD_MAC_BYTES = TWINSIGNAL_AUTH_CMD_MAC_BYTES;
+static constexpr size_t LABEL_MAX_BYTES = TWINSIGNAL_AUTH_LABEL_MAX_BYTES;
+static constexpr size_t PIN_LENGTH = TWINSIGNAL_AUTH_PIN_LENGTH;
+static constexpr uint32_t PIN_PBKDF2_ITERS = TWINSIGNAL_AUTH_PBKDF2_ITERS;
+static constexpr size_t MAX_DEVICES = TWINSIGNAL_MAX_AUTHORIZED_DEVICES;
 static constexpr uint32_t CHALLENGE_TTL_MS = 30000u;
+static constexpr uint32_t SETUP_WINDOW_MS = 60000u;
+static constexpr uint32_t THROTTLE_FREE_ATTEMPTS = 3u;
 
-using ProofVerifier = bool (*)(
+using HmacSha256Fn = bool (*)(
     const uint8_t* key,
     size_t keyLen,
     const uint8_t* message,
     size_t messageLen,
-    const uint8_t proof[PROOF_BYTES]
+    uint8_t out[PROOF_BYTES]
 );
 
-inline size_t buildProofMessage(
+inline void writeLe32(uint8_t* dst, uint32_t v) {
+  dst[0] = static_cast<uint8_t>(v);
+  dst[1] = static_cast<uint8_t>(v >> 8);
+  dst[2] = static_cast<uint8_t>(v >> 16);
+  dst[3] = static_cast<uint8_t>(v >> 24);
+}
+
+inline uint32_t readLe32(const uint8_t* src) {
+  return static_cast<uint32_t>(src[0]) |
+         (static_cast<uint32_t>(src[1]) << 8) |
+         (static_cast<uint32_t>(src[2]) << 16) |
+         (static_cast<uint32_t>(src[3]) << 24);
+}
+
+inline uint16_t readLe16(const uint8_t* src) {
+  return static_cast<uint16_t>(src[0]) | (static_cast<uint16_t>(src[1]) << 8);
+}
+
+inline bool constantTimeEquals(const uint8_t* a, const uint8_t* b, size_t len) {
+  if (a == nullptr || b == nullptr) return false;
+  uint8_t diff = 0;
+  for (size_t i = 0; i < len; ++i) {
+    diff |= static_cast<uint8_t>(a[i] ^ b[i]);
+  }
+  return diff == 0;
+}
+
+inline bool isNonZero(const uint8_t* data, size_t len) {
+  if (data == nullptr) return false;
+  uint8_t acc = 0;
+  for (size_t i = 0; i < len; ++i) acc |= data[i];
+  return acc != 0;
+}
+
+inline bool isValidPinDigits(const uint8_t* pin, size_t len) {
+  if (pin == nullptr || len != PIN_LENGTH) return false;
+  for (size_t i = 0; i < PIN_LENGTH; ++i) {
+    if (pin[i] < static_cast<uint8_t>('0') || pin[i] > static_cast<uint8_t>('9')) {
+      return false;
+    }
+  }
+  return true;
+}
+
+inline uint8_t sanitizeLabel(const uint8_t* raw, size_t rawLen, uint8_t out[LABEL_MAX_BYTES]) {
+  memset(out, 0, LABEL_MAX_BYTES);
+  if (raw == nullptr || rawLen == 0) return 0;
+  const size_t clamped = rawLen > LABEL_MAX_BYTES ? LABEL_MAX_BYTES : rawLen;
+  size_t outLen = 0;
+  for (size_t i = 0; i < clamped; ++i) {
+    const uint8_t c = raw[i];
+    if (c == 0) break;
+    if (c >= 0x20 && c != 0x7F) {
+      out[outLen++] = c;
+    }
+  }
+  return static_cast<uint8_t>(outLen);
+}
+
+// Incremental RFC 8018 PBKDF2-HMAC-SHA256 (32-byte derived key, block index 1)
+// so single-core ESP32-C3 can execute it across short non-blocking slices.
+struct Pbkdf2Job {
+  uint8_t password[PIN_LENGTH]{};
+  uint8_t u[PROOF_BYTES]{};
+  uint8_t t[PROOF_BYTES]{};
+  uint32_t completedIters = 0;
+  uint32_t totalIters = PIN_PBKDF2_ITERS;
+  bool initialized = false;
+  bool finished = false;
+
+  void reset() {
+    memset(password, 0, sizeof(password));
+    memset(u, 0, sizeof(u));
+    memset(t, 0, sizeof(t));
+    completedIters = 0;
+    totalIters = PIN_PBKDF2_ITERS;
+    initialized = false;
+    finished = false;
+  }
+
+  bool start(const uint8_t pin[PIN_LENGTH], const uint8_t salt[SALT_BYTES], uint32_t iterations, HmacSha256Fn hmac) {
+    reset();
+    if (!isValidPinDigits(pin, PIN_LENGTH) || salt == nullptr || iterations == 0 || hmac == nullptr) {
+      return false;
+    }
+    memcpy(password, pin, PIN_LENGTH);
+    totalIters = iterations;
+
+    uint8_t blockInput[SALT_BYTES + 4]{};
+    memcpy(blockInput, salt, SALT_BYTES);
+    blockInput[SALT_BYTES] = 0x00;
+    blockInput[SALT_BYTES + 1] = 0x00;
+    blockInput[SALT_BYTES + 2] = 0x00;
+    blockInput[SALT_BYTES + 3] = 0x01; // big-endian block index 1
+
+    if (!hmac(password, PIN_LENGTH, blockInput, sizeof(blockInput), u)) {
+      reset();
+      return false;
+    }
+    memcpy(t, u, PROOF_BYTES);
+    completedIters = 1;
+    initialized = true;
+    finished = (completedIters >= totalIters);
+    if (finished) {
+      memset(password, 0, sizeof(password));
+      memset(u, 0, sizeof(u));
+    }
+    return true;
+  }
+
+  bool step(uint32_t maxIters, HmacSha256Fn hmac) {
+    if (!initialized || hmac == nullptr) return false;
+    if (finished) return true;
+    uint32_t doneThisSlice = 0;
+    while (completedIters < totalIters && doneThisSlice < maxIters) {
+      uint8_t nextU[PROOF_BYTES]{};
+      if (!hmac(password, PIN_LENGTH, u, PROOF_BYTES, nextU)) {
+        reset();
+        return false;
+      }
+      memcpy(u, nextU, PROOF_BYTES);
+      for (size_t i = 0; i < PROOF_BYTES; ++i) {
+        t[i] ^= u[i];
+      }
+      ++completedIters;
+      ++doneThisSlice;
+    }
+    if (completedIters >= totalIters) {
+      finished = true;
+      memset(password, 0, sizeof(password));
+      memset(u, 0, sizeof(u));
+    }
+    return true;
+  }
+};
+
+inline bool pbkdf2HmacSha256(
+    const uint8_t pin[PIN_LENGTH],
+    const uint8_t salt[SALT_BYTES],
+    uint32_t iterations,
+    HmacSha256Fn hmac,
+    uint8_t out[KEY_BYTES]
+) {
+  if (out == nullptr) return false;
+  Pbkdf2Job job;
+  if (!job.start(pin, salt, iterations, hmac)) return false;
+  if (!job.finished && !job.step(iterations, hmac)) return false;
+  if (!job.finished) {
+    job.reset();
+    return false;
+  }
+  memcpy(out, job.t, KEY_BYTES);
+  job.reset();
+  return true;
+}
+
+inline size_t buildTokenAuthMessage(
     const uint8_t deviceId[DEVICE_ID_BYTES],
+    const uint8_t clientId[CLIENT_ID_BYTES],
     const uint8_t serverNonce[NONCE_BYTES],
     const uint8_t clientNonce[NONCE_BYTES],
     uint32_t firstCounter,
-    uint8_t out[80]
+    uint8_t out[83]
 ) {
-    // The trailing NUL is part of the domain separator and wire specification.
-    static constexpr char AUTH_V2_DOMAIN_SEPARATOR[] = "TwinSignal BLE Auth v2";
-    size_t offset = 0;
-    memcpy(out + offset, AUTH_V2_DOMAIN_SEPARATOR, sizeof(AUTH_V2_DOMAIN_SEPARATOR));
-    offset += sizeof(AUTH_V2_DOMAIN_SEPARATOR);
-    out[offset++] = 2; // protocol major
-    memcpy(out + offset, deviceId, DEVICE_ID_BYTES);
-    offset += DEVICE_ID_BYTES;
-    memcpy(out + offset, serverNonce, NONCE_BYTES);
-    offset += NONCE_BYTES;
-    memcpy(out + offset, clientNonce, NONCE_BYTES);
-    offset += NONCE_BYTES;
-    out[offset++] = static_cast<uint8_t>(firstCounter);
-    out[offset++] = static_cast<uint8_t>(firstCounter >> 8);
-    out[offset++] = static_cast<uint8_t>(firstCounter >> 16);
-    out[offset++] = static_cast<uint8_t>(firstCounter >> 24);
-    return offset;
+  static constexpr char kDomainSep[] = "TwinSignal Token Auth v3";
+  size_t off = 0;
+  memcpy(out + off, kDomainSep, sizeof(kDomainSep)); off += sizeof(kDomainSep); // 25 incl NUL
+  memcpy(out + off, deviceId, DEVICE_ID_BYTES); off += DEVICE_ID_BYTES;
+  memcpy(out + off, clientId, CLIENT_ID_BYTES); off += CLIENT_ID_BYTES;
+  memcpy(out + off, serverNonce, NONCE_BYTES); off += NONCE_BYTES;
+  memcpy(out + off, clientNonce, NONCE_BYTES); off += NONCE_BYTES;
+  writeLe32(out + off, firstCounter); off += 4;
+  return off;
 }
+
+inline size_t buildPinPairMessage(
+    const uint8_t sharedSecret[KEY_BYTES],
+    const uint8_t deviceId[DEVICE_ID_BYTES],
+    const uint8_t serverNonce[NONCE_BYTES],
+    const uint8_t clientNonce[NONCE_BYTES],
+    const uint8_t serverPub[PUBKEY_BYTES],
+    const uint8_t clientPub[PUBKEY_BYTES],
+    const uint8_t clientId[CLIENT_ID_BYTES],
+    uint8_t labelLen,
+    const uint8_t label[LABEL_MAX_BYTES],
+    uint32_t firstCounter,
+    uint8_t out[268]
+) {
+  static constexpr char kDomainSep[] = "TwinSignal PIN Pair v3";
+  size_t off = 0;
+  memcpy(out + off, kDomainSep, sizeof(kDomainSep)); off += sizeof(kDomainSep); // 23 incl NUL
+  memcpy(out + off, sharedSecret, KEY_BYTES); off += KEY_BYTES;
+  memcpy(out + off, deviceId, DEVICE_ID_BYTES); off += DEVICE_ID_BYTES;
+  memcpy(out + off, serverNonce, NONCE_BYTES); off += NONCE_BYTES;
+  memcpy(out + off, clientNonce, NONCE_BYTES); off += NONCE_BYTES;
+  memcpy(out + off, serverPub, PUBKEY_BYTES); off += PUBKEY_BYTES;
+  memcpy(out + off, clientPub, PUBKEY_BYTES); off += PUBKEY_BYTES;
+  memcpy(out + off, clientId, CLIENT_ID_BYTES); off += CLIENT_ID_BYTES;
+  out[off++] = labelLen;
+  memcpy(out + off, label, LABEL_MAX_BYTES); off += LABEL_MAX_BYTES;
+  writeLe32(out + off, firstCounter); off += 4;
+  return off;
+}
+
+inline bool derivePinWrapKey(
+    const uint8_t sharedSecret[KEY_BYTES],
+    const uint8_t deviceId[DEVICE_ID_BYTES],
+    const uint8_t serverNonce[NONCE_BYTES],
+    const uint8_t clientNonce[NONCE_BYTES],
+    const uint8_t serverPub[PUBKEY_BYTES],
+    const uint8_t clientPub[PUBKEY_BYTES],
+    HmacSha256Fn hmac,
+    uint8_t out[KEY_BYTES]
+) {
+  static constexpr char kDomainSep[] = "TwinSignal Wrap PIN v3";
+  uint8_t msg[191]{};
+  size_t off = 0;
+  memcpy(msg + off, kDomainSep, sizeof(kDomainSep)); off += sizeof(kDomainSep); // 23 incl NUL
+  memcpy(msg + off, deviceId, DEVICE_ID_BYTES); off += DEVICE_ID_BYTES;
+  memcpy(msg + off, serverNonce, NONCE_BYTES); off += NONCE_BYTES;
+  memcpy(msg + off, clientNonce, NONCE_BYTES); off += NONCE_BYTES;
+  memcpy(msg + off, serverPub, PUBKEY_BYTES); off += PUBKEY_BYTES;
+  memcpy(msg + off, clientPub, PUBKEY_BYTES); off += PUBKEY_BYTES;
+  const bool ok = hmac(sharedSecret, KEY_BYTES, msg, off, out);
+  memset(msg, 0, sizeof(msg));
+  return ok;
+}
+
+inline size_t buildSetupTagMessage(
+    const uint8_t deviceId[DEVICE_ID_BYTES],
+    const uint8_t serverNonce[NONCE_BYTES],
+    const uint8_t clientNonce[NONCE_BYTES],
+    const uint8_t serverPub[PUBKEY_BYTES],
+    const uint8_t clientPub[PUBKEY_BYTES],
+    const uint8_t clientId[CLIENT_ID_BYTES],
+    uint8_t labelLen,
+    const uint8_t label[LABEL_MAX_BYTES],
+    uint32_t firstCounter,
+    const uint8_t wrappedPin[PIN_LENGTH],
+    uint8_t out[243]
+) {
+  static constexpr char kDomainSep[] = "TwinSignal Setup Tag v3";
+  size_t off = 0;
+  memcpy(out + off, kDomainSep, sizeof(kDomainSep)); off += sizeof(kDomainSep); // 24 incl NUL
+  memcpy(out + off, deviceId, DEVICE_ID_BYTES); off += DEVICE_ID_BYTES;
+  memcpy(out + off, serverNonce, NONCE_BYTES); off += NONCE_BYTES;
+  memcpy(out + off, clientNonce, NONCE_BYTES); off += NONCE_BYTES;
+  memcpy(out + off, serverPub, PUBKEY_BYTES); off += PUBKEY_BYTES;
+  memcpy(out + off, clientPub, PUBKEY_BYTES); off += PUBKEY_BYTES;
+  memcpy(out + off, clientId, CLIENT_ID_BYTES); off += CLIENT_ID_BYTES;
+  out[off++] = labelLen;
+  memcpy(out + off, label, LABEL_MAX_BYTES); off += LABEL_MAX_BYTES;
+  writeLe32(out + off, firstCounter); off += 4;
+  memcpy(out + off, wrappedPin, PIN_LENGTH); off += PIN_LENGTH;
+  return off;
+}
+
+inline bool deriveChangePinKeystream(
+    const uint8_t sharedSecret[KEY_BYTES],
+    const uint8_t sessionMacKey[KEY_BYTES],
+    const uint8_t deviceId[DEVICE_ID_BYTES],
+    const uint8_t serverNonce[NONCE_BYTES],
+    const uint8_t clientNonce[NONCE_BYTES],
+    const uint8_t serverPub[PUBKEY_BYTES],
+    const uint8_t clientPub[PUBKEY_BYTES],
+    HmacSha256Fn hmac,
+    uint8_t out[KEY_BYTES]
+) {
+  static constexpr char kDomainSep[] = "TwinSignal Change PIN v3";
+  uint8_t msg[225]{};
+  size_t off = 0;
+  memcpy(msg + off, sessionMacKey, KEY_BYTES); off += KEY_BYTES;
+  memcpy(msg + off, kDomainSep, sizeof(kDomainSep)); off += sizeof(kDomainSep); // 25 incl NUL
+  memcpy(msg + off, deviceId, DEVICE_ID_BYTES); off += DEVICE_ID_BYTES;
+  memcpy(msg + off, serverNonce, NONCE_BYTES); off += NONCE_BYTES;
+  memcpy(msg + off, clientNonce, NONCE_BYTES); off += NONCE_BYTES;
+  memcpy(msg + off, serverPub, PUBKEY_BYTES); off += PUBKEY_BYTES;
+  memcpy(msg + off, clientPub, PUBKEY_BYTES); off += PUBKEY_BYTES;
+  const bool ok = hmac(sharedSecret, KEY_BYTES, msg, off, out);
+  memset(msg, 0, sizeof(msg));
+  return ok;
+}
+
+inline size_t buildChangeTagMessage(
+    const uint8_t sharedSecret[KEY_BYTES],
+    const uint8_t deviceId[DEVICE_ID_BYTES],
+    const uint8_t serverNonce[NONCE_BYTES],
+    const uint8_t clientNonce[NONCE_BYTES],
+    const uint8_t serverPub[PUBKEY_BYTES],
+    const uint8_t clientPub[PUBKEY_BYTES],
+    const uint8_t wrappedCurrentPin[PIN_LENGTH],
+    const uint8_t wrappedNewPin[PIN_LENGTH],
+    uint8_t out[237]
+) {
+  static constexpr char kDomainSep[] = "TwinSignal Change Tag v3";
+  size_t off = 0;
+  memcpy(out + off, kDomainSep, sizeof(kDomainSep)); off += sizeof(kDomainSep); // 25 incl NUL
+  memcpy(out + off, sharedSecret, KEY_BYTES); off += KEY_BYTES;
+  memcpy(out + off, deviceId, DEVICE_ID_BYTES); off += DEVICE_ID_BYTES;
+  memcpy(out + off, serverNonce, NONCE_BYTES); off += NONCE_BYTES;
+  memcpy(out + off, clientNonce, NONCE_BYTES); off += NONCE_BYTES;
+  memcpy(out + off, serverPub, PUBKEY_BYTES); off += PUBKEY_BYTES;
+  memcpy(out + off, clientPub, PUBKEY_BYTES); off += PUBKEY_BYTES;
+  memcpy(out + off, wrappedCurrentPin, PIN_LENGTH); off += PIN_LENGTH;
+  memcpy(out + off, wrappedNewPin, PIN_LENGTH); off += PIN_LENGTH;
+  return off;
+}
+
+inline bool deriveDeviceKeyWrapAndTag(
+    const uint8_t sharedSecret[KEY_BYTES],
+    const uint8_t pinKey[KEY_BYTES],
+    const uint8_t serverNonce[NONCE_BYTES],
+    const uint8_t clientNonce[NONCE_BYTES],
+    const uint8_t deviceKey[KEY_BYTES],
+    HmacSha256Fn hmac,
+    uint8_t wrappedDeviceKeyOut[KEY_BYTES],
+    uint8_t wrapTagOut[PROOF_BYTES]
+) {
+  uint8_t wrapMsg[68]{};
+  size_t off = 0;
+  memcpy(wrapMsg + off, pinKey, KEY_BYTES); off += KEY_BYTES;
+  memcpy(wrapMsg + off, "wrap", 4); off += 4;
+  memcpy(wrapMsg + off, serverNonce, NONCE_BYTES); off += NONCE_BYTES;
+  memcpy(wrapMsg + off, clientNonce, NONCE_BYTES); off += NONCE_BYTES;
+
+  uint8_t wrapMask[KEY_BYTES]{};
+  if (!hmac(sharedSecret, KEY_BYTES, wrapMsg, off, wrapMask)) {
+    memset(wrapMsg, 0, sizeof(wrapMsg));
+    return false;
+  }
+  memset(wrapMsg, 0, sizeof(wrapMsg));
+
+  for (size_t i = 0; i < KEY_BYTES; ++i) {
+    wrappedDeviceKeyOut[i] = static_cast<uint8_t>(deviceKey[i] ^ wrapMask[i]);
+  }
+  memset(wrapMask, 0, sizeof(wrapMask));
+
+  uint8_t ackMsg[67]{};
+  memcpy(ackMsg, "ack", 3);
+  memcpy(ackMsg + 3, wrappedDeviceKeyOut, KEY_BYTES);
+  memcpy(ackMsg + 3 + KEY_BYTES, deviceKey, KEY_BYTES);
+  const bool ok = hmac(pinKey, KEY_BYTES, ackMsg, sizeof(ackMsg), wrapTagOut);
+  memset(ackMsg, 0, sizeof(ackMsg));
+  return ok;
+}
+
+inline bool deriveSessionMacKey(
+    const uint8_t deviceKey[KEY_BYTES],
+    const uint8_t deviceId[DEVICE_ID_BYTES],
+    const uint8_t clientId[CLIENT_ID_BYTES],
+    const uint8_t serverNonce[NONCE_BYTES],
+    const uint8_t clientNonce[NONCE_BYTES],
+    uint32_t firstCounter,
+    HmacSha256Fn hmac,
+    uint8_t out[KEY_BYTES]
+) {
+  static constexpr char kDomainSep[] = "TwinSignal Session v3";
+  uint8_t msg[80]{};
+  size_t off = 0;
+  memcpy(msg + off, kDomainSep, sizeof(kDomainSep)); off += sizeof(kDomainSep); // 22 incl NUL
+  memcpy(msg + off, deviceId, DEVICE_ID_BYTES); off += DEVICE_ID_BYTES;
+  memcpy(msg + off, clientId, CLIENT_ID_BYTES); off += CLIENT_ID_BYTES;
+  memcpy(msg + off, serverNonce, NONCE_BYTES); off += NONCE_BYTES;
+  memcpy(msg + off, clientNonce, NONCE_BYTES); off += NONCE_BYTES;
+  writeLe32(msg + off, firstCounter); off += 4;
+  const bool ok = hmac(deviceKey, KEY_BYTES, msg, off, out);
+  memset(msg, 0, sizeof(msg));
+  return ok;
+}
+
+inline bool verifyCommandMac(
+    const uint8_t sessionMacKey[KEY_BYTES],
+    const uint8_t* frameBytes,
+    size_t bodyLen,
+    const uint8_t macTag[CMD_MAC_BYTES],
+    HmacSha256Fn hmac
+) {
+  if (sessionMacKey == nullptr || frameBytes == nullptr || macTag == nullptr || hmac == nullptr) {
+    return false;
+  }
+  uint8_t fullMac[PROOF_BYTES]{};
+  const bool computed = hmac(sessionMacKey, KEY_BYTES, frameBytes, bodyLen, fullMac);
+  const bool matched = computed && constantTimeEquals(fullMac, macTag, CMD_MAC_BYTES);
+  memset(fullMac, 0, sizeof(fullMac));
+  return matched;
+}
+
+class PinThrottleState {
+public:
+  static uint32_t cooldownMsForFailures(uint32_t fails) {
+    if (fails <= THROTTLE_FREE_ATTEMPTS) return 0u;
+    const uint32_t shift = (fails - 4u) > 5u ? 5u : (fails - 4u);
+    const uint32_t ms = 15000u << shift;
+    return ms > 300000u ? 300000u : ms;
+  }
+
+  void armOnBoot(uint32_t persistedFailures, uint32_t nowMs) {
+    failedAttempts_ = persistedFailures;
+    const uint32_t cd = cooldownMsForFailures(failedAttempts_);
+    if (cd > 0u) {
+      lockedOut_ = true;
+      lockoutStartMs_ = nowMs;
+      lockoutDurationMs_ = cd;
+    } else {
+      lockedOut_ = false;
+      lockoutStartMs_ = 0u;
+      lockoutDurationMs_ = 0u;
+    }
+  }
+
+  bool isLockedOut(uint32_t nowMs) const {
+    if (!lockedOut_) return false;
+    return static_cast<uint32_t>(nowMs - lockoutStartMs_) < lockoutDurationMs_;
+  }
+
+  uint16_t remainingSec(uint32_t nowMs) const {
+    if (!isLockedOut(nowMs)) return 0u;
+    const uint32_t elapsed = static_cast<uint32_t>(nowMs - lockoutStartMs_);
+    const uint32_t remMs = lockoutDurationMs_ - elapsed;
+    const uint32_t sec = (remMs + 999u) / 1000u;
+    return sec > 65535u ? 65535u : static_cast<uint16_t>(sec);
+  }
+
+  uint32_t recordFailure(uint32_t nowMs) {
+    if (failedAttempts_ < 255u) ++failedAttempts_;
+    const uint32_t cd = cooldownMsForFailures(failedAttempts_);
+    if (cd > 0u) {
+      lockedOut_ = true;
+      lockoutStartMs_ = nowMs;
+      lockoutDurationMs_ = cd;
+    }
+    return failedAttempts_;
+  }
+
+  void recordSuccess() {
+    failedAttempts_ = 0u;
+    lockedOut_ = false;
+    lockoutStartMs_ = 0u;
+    lockoutDurationMs_ = 0u;
+  }
+
+  void reset() { recordSuccess(); }
+
+  uint32_t failedAttempts() const { return failedAttempts_; }
+  uint8_t failedAttemptsClamped() const {
+    return failedAttempts_ > 255u ? 255u : static_cast<uint8_t>(failedAttempts_);
+  }
+
+private:
+  uint32_t failedAttempts_ = 0u;
+  bool lockedOut_ = false;
+  uint32_t lockoutStartMs_ = 0u;
+  uint32_t lockoutDurationMs_ = 0u;
+};
+
+struct AuthorizedDeviceRecord {
+  bool occupied = false;
+  uint8_t clientId[CLIENT_ID_BYTES]{};
+  uint8_t labelLen = 0;
+  uint8_t label[LABEL_MAX_BYTES]{};
+  uint8_t deviceKey[KEY_BYTES]{};
+};
+
+class AuthorizedDeviceTable {
+public:
+  void clear() {
+    for (size_t i = 0; i < MAX_DEVICES; ++i) {
+      memset(&slots_[i], 0, sizeof(slots_[i]));
+    }
+  }
+
+  uint8_t count() const {
+    uint8_t n = 0;
+    for (size_t i = 0; i < MAX_DEVICES; ++i) {
+      if (slots_[i].occupied) ++n;
+    }
+    return n;
+  }
+
+  int findSlot(const uint8_t clientId[CLIENT_ID_BYTES]) const {
+    if (clientId == nullptr || !isNonZero(clientId, CLIENT_ID_BYTES)) return -1;
+    for (size_t i = 0; i < MAX_DEVICES; ++i) {
+      if (slots_[i].occupied && constantTimeEquals(slots_[i].clientId, clientId, CLIENT_ID_BYTES)) {
+        return static_cast<int>(i);
+      }
+    }
+    return -1;
+  }
+
+  const AuthorizedDeviceRecord* getSlot(size_t index) const {
+    if (index >= MAX_DEVICES || !slots_[index].occupied) return nullptr;
+    return &slots_[index];
+  }
+
+  bool setSlotDirect(size_t index, const AuthorizedDeviceRecord& rec) {
+    if (index >= MAX_DEVICES) return false;
+    if (!rec.occupied || !isNonZero(rec.clientId, CLIENT_ID_BYTES) || !isNonZero(rec.deviceKey, KEY_BYTES)) {
+      return false;
+    }
+    slots_[index] = rec;
+    if (slots_[index].labelLen > LABEL_MAX_BYTES) slots_[index].labelLen = LABEL_MAX_BYTES;
+    return true;
+  }
+
+  bool upsert(
+      const uint8_t clientId[CLIENT_ID_BYTES],
+      uint8_t rawLabelLen,
+      const uint8_t* rawLabel,
+      const uint8_t deviceKey[KEY_BYTES],
+      int* outSlot = nullptr
+  ) {
+    if (clientId == nullptr || !isNonZero(clientId, CLIENT_ID_BYTES) ||
+        deviceKey == nullptr || !isNonZero(deviceKey, KEY_BYTES)) {
+      return false;
+    }
+    int slot = findSlot(clientId);
+    if (slot < 0) {
+      for (size_t i = 0; i < MAX_DEVICES; ++i) {
+        if (!slots_[i].occupied) {
+          slot = static_cast<int>(i);
+          break;
+        }
+      }
+    }
+    if (slot < 0) return false;
+    slots_[slot].occupied = true;
+    memcpy(slots_[slot].clientId, clientId, CLIENT_ID_BYTES);
+    slots_[slot].labelLen = sanitizeLabel(rawLabel, rawLabelLen, slots_[slot].label);
+    memcpy(slots_[slot].deviceKey, deviceKey, KEY_BYTES);
+    if (outSlot) *outSlot = slot;
+    return true;
+  }
+
+  bool revoke(const uint8_t clientId[CLIENT_ID_BYTES], int* outClearedSlot = nullptr) {
+    const int slot = findSlot(clientId);
+    if (slot < 0) return false;
+    memset(&slots_[slot], 0, sizeof(slots_[slot]));
+    if (outClearedSlot) *outClearedSlot = slot;
+    return true;
+  }
+
+  size_t revokeOthers(const uint8_t keepClientId[CLIENT_ID_BYTES]) {
+    size_t removed = 0;
+    for (size_t i = 0; i < MAX_DEVICES; ++i) {
+      if (slots_[i].occupied && !constantTimeEquals(slots_[i].clientId, keepClientId, CLIENT_ID_BYTES)) {
+        memset(&slots_[i], 0, sizeof(slots_[i]));
+        ++removed;
+      }
+    }
+    return removed;
+  }
+
+private:
+  AuthorizedDeviceRecord slots_[MAX_DEVICES]{};
+};
 
 class AuthSession {
 public:
-    bool issueChallenge(uint16_t connHandle, const uint8_t nonce[NONCE_BYTES], uint32_t nowMs) {
-        reset();
-        if (connHandle == INVALID_CONN) return false;
-        uint8_t any = 0;
-        for (size_t i = 0; i < NONCE_BYTES; ++i) any |= nonce[i];
-        if (any == 0) return false;
-        pending_ = true;
-        pendingConn_ = connHandle;
-        pendingAtMs_ = nowMs;
-        memcpy(serverNonce_, nonce, NONCE_BYTES);
-        return true;
+  static constexpr uint16_t INVALID_CONN = 0xFFFFu;
+
+  struct ChallengeSnapshot {
+    uint8_t serverNonce[NONCE_BYTES]{};
+    uint8_t serverPub[PUBKEY_BYTES]{};
+    uint32_t issuedAtMs = 0;
+    uint16_t connHandle = INVALID_CONN;
+  };
+
+  bool issueChallenge(
+      uint16_t connHandle,
+      const uint8_t nonce[NONCE_BYTES],
+      const uint8_t serverPub[PUBKEY_BYTES],
+      uint32_t nowMs
+  ) {
+    clearChallenge();
+    if (connHandle == INVALID_CONN || nonce == nullptr || serverPub == nullptr) return false;
+    if (!isNonZero(nonce, NONCE_BYTES) || serverPub[0] != 0x04) return false;
+    // Preserve active authorization only if this same connection is requesting a
+    // fresh challenge (e.g., for an authenticated CHANGE_PIN flow).
+    if (authorized_ && authorizedConn_ != connHandle) {
+      clearAuthorization();
+    }
+    pending_ = true;
+    pendingConn_ = connHandle;
+    pendingAtMs_ = nowMs;
+    memcpy(serverNonce_, nonce, NONCE_BYTES);
+    memcpy(serverPub_, serverPub, PUBKEY_BYTES);
+    return true;
+  }
+
+  bool consumeChallenge(uint16_t connHandle, uint32_t nowMs, ChallengeSnapshot& out, bool& outExpired) {
+    outExpired = false;
+    if (!pending_ || pendingConn_ != connHandle) return false;
+    outExpired = static_cast<uint32_t>(nowMs - pendingAtMs_) > CHALLENGE_TTL_MS;
+    out.connHandle = pendingConn_;
+    out.issuedAtMs = pendingAtMs_;
+    memcpy(out.serverNonce, serverNonce_, NONCE_BYTES);
+    memcpy(out.serverPub, serverPub_, PUBKEY_BYTES);
+    clearChallenge();
+    return !outExpired;
+  }
+
+  bool authenticateToken(
+      uint16_t connHandle,
+      const uint8_t deviceId[DEVICE_ID_BYTES],
+      const uint8_t clientId[CLIENT_ID_BYTES],
+      const uint8_t clientNonce[NONCE_BYTES],
+      uint32_t firstCounter,
+      const uint8_t proof[PROOF_BYTES],
+      const uint8_t deviceKey[KEY_BYTES],
+      uint32_t nowMs,
+      HmacSha256Fn hmac,
+      uint8_t& outFailureStatus
+  ) {
+    outFailureStatus = TS_AUTH_BAD_PROOF;
+    ChallengeSnapshot ch{};
+    bool expired = false;
+    if (!consumeChallenge(connHandle, nowMs, ch, expired)) {
+      outFailureStatus = expired ? TS_AUTH_EXPIRED : TS_AUTH_REPLAY;
+      return false;
+    }
+    if (clientId == nullptr || !isNonZero(clientId, CLIENT_ID_BYTES) ||
+        clientNonce == nullptr || deviceKey == nullptr || !isNonZero(deviceKey, KEY_BYTES) ||
+        hmac == nullptr || firstCounter == UINT32_MAX) {
+      memset(&ch, 0, sizeof(ch));
+      outFailureStatus = TS_AUTH_INVALID_FRAME;
+      return false;
     }
 
-    bool authenticate(
-        uint16_t connHandle,
-        const uint8_t deviceId[DEVICE_ID_BYTES],
-        const uint8_t clientNonce[NONCE_BYTES],
-        uint32_t firstCounter,
-        const uint8_t proof[PROOF_BYTES],
-        const uint8_t* key,
-        size_t keyLen,
-        uint32_t nowMs,
-        bool linkEncrypted,
-        bool linkMitmAuthenticated,
-        ProofVerifier verify
-    ) {
-        if (!pending_ || pendingConn_ != connHandle) return false;
-        const bool expired = static_cast<uint32_t>(nowMs - pendingAtMs_) > CHALLENGE_TTL_MS;
-        uint8_t serverNonce[NONCE_BYTES];
-        memcpy(serverNonce, serverNonce_, sizeof(serverNonce));
-        pending_ = false; // Consume before checking the proof: retries need a new nonce.
-        memset(serverNonce_, 0, sizeof(serverNonce_));
-        if (expired || !linkEncrypted || !linkMitmAuthenticated ||
-            key == nullptr || keyLen != KEY_BYTES || verify == nullptr) {
-            memset(serverNonce, 0, sizeof(serverNonce));
-            return false;
-        }
-
-        uint8_t message[80]{};
-        const size_t messageLen = buildProofMessage(deviceId, serverNonce, clientNonce, firstCounter, message);
-        const bool valid = verify(key, keyLen, message, messageLen, proof);
-        memset(serverNonce, 0, sizeof(serverNonce));
-        memset(message, 0, sizeof(message));
-        if (!valid) return false;
-
-        authorized_ = true;
-        authorizedConn_ = connHandle;
-        expectedCounter_ = firstCounter;
-        return true;
+    uint8_t msg[83]{};
+    const size_t msgLen = buildTokenAuthMessage(deviceId, clientId, ch.serverNonce, clientNonce, firstCounter, msg);
+    uint8_t expected[PROOF_BYTES]{};
+    const bool hmacOk = hmac(deviceKey, KEY_BYTES, msg, msgLen, expected);
+    const bool valid = hmacOk && constantTimeEquals(expected, proof, PROOF_BYTES);
+    memset(msg, 0, sizeof(msg));
+    memset(expected, 0, sizeof(expected));
+    if (!valid) {
+      memset(&ch, 0, sizeof(ch));
+      outFailureStatus = TS_AUTH_BAD_PROOF;
+      return false;
     }
 
-    bool expectsCommand(uint16_t connHandle, uint32_t counter) const {
-        return authorized_ && authorizedConn_ == connHandle && expectedCounter_ != UINT32_MAX &&
-            counter == expectedCounter_;
+    const bool established = establishSession(
+        connHandle, deviceId, clientId, ch.serverNonce, clientNonce, firstCounter, deviceKey, hmac
+    );
+    memset(&ch, 0, sizeof(ch));
+    if (!established) {
+      outFailureStatus = TS_AUTH_INVALID_FRAME;
+      return false;
     }
+    outFailureStatus = TS_AUTH_OK;
+    return true;
+  }
 
-    bool consumeCommand(uint16_t connHandle, uint32_t counter) {
-        if (!expectsCommand(connHandle, counter)) return false;
-        ++expectedCounter_;
-        return true;
+  bool establishSession(
+      uint16_t connHandle,
+      const uint8_t deviceId[DEVICE_ID_BYTES],
+      const uint8_t clientId[CLIENT_ID_BYTES],
+      const uint8_t serverNonce[NONCE_BYTES],
+      const uint8_t clientNonce[NONCE_BYTES],
+      uint32_t firstCounter,
+      const uint8_t deviceKey[KEY_BYTES],
+      HmacSha256Fn hmac
+  ) {
+    if (connHandle == INVALID_CONN || firstCounter == UINT32_MAX || hmac == nullptr) return false;
+    uint8_t macKey[KEY_BYTES]{};
+    if (!deriveSessionMacKey(deviceKey, deviceId, clientId, serverNonce, clientNonce, firstCounter, hmac, macKey)) {
+      memset(macKey, 0, sizeof(macKey));
+      return false;
     }
+    authorized_ = true;
+    authorizedConn_ = connHandle;
+    expectedCounter_ = firstCounter;
+    memcpy(authorizedClientId_, clientId, CLIENT_ID_BYTES);
+    memcpy(sessionMacKey_, macKey, KEY_BYTES);
+    memset(macKey, 0, sizeof(macKey));
+    return true;
+  }
 
-    bool isAuthorized(uint16_t connHandle) const {
-        return authorized_ && authorizedConn_ == connHandle;
+  bool verifyAndConsumeCommand(
+      uint16_t connHandle,
+      uint32_t counter,
+      const uint8_t* frameBytes,
+      size_t bodyLen,
+      const uint8_t macTag[CMD_MAC_BYTES],
+      HmacSha256Fn hmac,
+      uint8_t& outRejectStatus
+  ) {
+    if (!isAuthorized(connHandle)) {
+      outRejectStatus = TS_STATUS_UNAUTHORIZED;
+      return false;
     }
-
-    void reset() {
-        pending_ = false;
-        pendingConn_ = INVALID_CONN;
-        pendingAtMs_ = 0;
-        memset(serverNonce_, 0, sizeof(serverNonce_));
-        authorized_ = false;
-        authorizedConn_ = INVALID_CONN;
-        expectedCounter_ = 0;
+    if (!verifyCommandMac(sessionMacKey_, frameBytes, bodyLen, macTag, hmac)) {
+      outRejectStatus = TS_STATUS_UNAUTHORIZED;
+      return false;
     }
+    if (!expectsCommand(connHandle, counter)) {
+      outRejectStatus = TS_STATUS_REPLAY;
+      return false;
+    }
+    ++expectedCounter_;
+    outRejectStatus = TS_STATUS_OK;
+    return true;
+  }
 
-    static constexpr uint16_t INVALID_CONN = 0xFFFFu;
+  bool expectsCommand(uint16_t connHandle, uint32_t counter) const {
+    return authorized_ && authorizedConn_ == connHandle && expectedCounter_ != UINT32_MAX &&
+           counter == expectedCounter_;
+  }
+
+  bool isAuthorized(uint16_t connHandle) const {
+    return authorized_ && authorizedConn_ == connHandle;
+  }
+
+  bool isAuthorizedClient(const uint8_t clientId[CLIENT_ID_BYTES]) const {
+    return authorized_ && constantTimeEquals(authorizedClientId_, clientId, CLIENT_ID_BYTES);
+  }
+
+  const uint8_t* authorizedClientId() const { return authorizedClientId_; }
+  const uint8_t* sessionMacKey() const { return sessionMacKey_; }
+  bool hasPendingChallenge(uint16_t connHandle) const {
+    return pending_ && pendingConn_ == connHandle;
+  }
+
+  void clearChallenge() {
+    pending_ = false;
+    pendingConn_ = INVALID_CONN;
+    pendingAtMs_ = 0;
+    memset(serverNonce_, 0, sizeof(serverNonce_));
+    memset(serverPub_, 0, sizeof(serverPub_));
+  }
+
+  void clearAuthorization() {
+    authorized_ = false;
+    authorizedConn_ = INVALID_CONN;
+    expectedCounter_ = 0;
+    memset(authorizedClientId_, 0, sizeof(authorizedClientId_));
+    memset(sessionMacKey_, 0, sizeof(sessionMacKey_));
+  }
+
+  void reset() {
+    clearChallenge();
+    clearAuthorization();
+  }
 
 private:
-    bool pending_ = false;
-    uint16_t pendingConn_ = INVALID_CONN;
-    uint32_t pendingAtMs_ = 0;
-    uint8_t serverNonce_[NONCE_BYTES]{};
-    bool authorized_ = false;
-    uint16_t authorizedConn_ = INVALID_CONN;
-    uint32_t expectedCounter_ = 0;
+  bool pending_ = false;
+  uint16_t pendingConn_ = INVALID_CONN;
+  uint32_t pendingAtMs_ = 0;
+  uint8_t serverNonce_[NONCE_BYTES]{};
+  uint8_t serverPub_[PUBKEY_BYTES]{};
+
+  bool authorized_ = false;
+  uint16_t authorizedConn_ = INVALID_CONN;
+  uint32_t expectedCounter_ = 0;
+  uint8_t authorizedClientId_[CLIENT_ID_BYTES]{};
+  uint8_t sessionMacKey_[KEY_BYTES]{};
 };
 
 } // namespace TwinSignalSecurity

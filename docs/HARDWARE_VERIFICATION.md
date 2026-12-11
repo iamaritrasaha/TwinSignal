@@ -91,6 +91,32 @@ Arduino CLI equivalent:
 
 A passing result applies only to this bench setup and this strip. It does not verify the main firmware's dual-strip wiring, vehicle compatibility, automotive transients, weatherproofing, or legal lighting requirements.
 
+## Stage 4 — production firmware bench checks (brake diagnostics, lighting matrix & PIN auth)
+
+Only after Stages 1–3 pass:
+
+1. Compile and flash the root `TwinSignal.ino` sketch using the custom OTA partition scheme (`PartitionScheme=custom`).
+2. Open Serial Monitor at **115200 baud** (`CDCOnBoot=cdc`) with 3.3 V test jumpers (via `1 kΩ` resistors, no 12 V!).
+3. **Verify raw vs debounced brake diagnostics:**
+   - Observe `BRAKE_DIAG raw_pin=... raw=... debounced=... active_level=... raw_edges=... debounced_edges=...` on boot and on every brake pin transition.
+   - Touch `GPIO3` to `GND` for `< 15 ms` -> `raw_edges` increases and `BRAKE_DIAG raw=ACTIVE debounced=OFF` logs without triggering brake LEDs.
+   - Hold `GPIO3` to `GND` (`> 30 ms`) -> `debounced_edges` increments (`BRAKE=ON | MODE=BRAKE`), and strips run brake strobe (`360 ms`) then solid red.
+4. **Verify brake priority & indicator combinations on real WS2812B strips:**
+   - Check idle tail (50% red), left/right sweep, hazard sync, brake during startup animation (both `skipStartupOnBrake = true` and `false`), brake + left, brake + right, brake + hazard (inner half brake red continuously, outer half sweeping amber on ON pulse and solid red during OFF interval), and brightness updates.
+5. **Verify PIN pairing, throttling, persistence & BOOT recovery (with Android companion app):**
+   - Disconnect phone or confirm lighting continues identically with BLE off.
+   - Tap `BOOT` (`GPIO9`, `< 5 s`) when unset (or run `python tools/provision_pin.py --port COM7`), set/record a unique 6-digit PIN, and confirm no secret appears on Serial.
+   - Test wrong PIN throttling (cooldown after 4th failure, persists across reboot), kill/reopen or reboot controller and confirm silent auto-reconnect works, test revoking an unauthorized/secondary phone, and confirm holding `BOOT` (`>= 5 s`) prints `TSAUTH RECOVERY RESET OK` and clears PIN + device list cleanly.
+
+## Vehicle 12 V conditioning interface requirements
+
+Before any future bench-to-vehicle integration review:
+
+- All motorcycle signals (`12–14.8 V` switched brake and turn indicators plus inductive load-dump transients) MUST be isolated/conditioned down to `0–3.3 V`:
+  - **Recommended (active-LOW, matches default `BRAKE_ACTIVE_LEVEL=LOW` on GPIO3):** Optocoupler (`PC817` or automotive-rated equivalent) with a series current-limiting resistor + reverse-polarity diode + TVS diode on the `12 V` LED side, collector wired to `GPIO3`, emitter to `GND`, and a `4.7 kΩ` external pull-up to `3V3`. When bike brakes turn on (12 V -> LED turns on -> optocoupler conducts -> `GPIO3` pulls `LOW`).
+  - **Alternative (active-HIGH, e.g. `GPIO0`/`GPIO1` or `TWIN_BRAKE_ACTIVE_LEVEL=HIGH`):** Precision resistor divider sized so `16 V` stays `<= 3.1 V`, Schottky clamping diode (`BAT54S`) to `3V3`/`GND`, TVS surge suppressor on the `12 V` input, and `10–100 nF` RC filter before the GPIO.
+- Never connect 12 V or 5 V directly to `GPIO0`/`GPIO1`/`GPIO3`/`GPIO4`/`GPIO5`. Keep all sensing read-only so factory motorcycle lamps never rely on ESP32 power or firmware.
+
 ## Safety boundary
 
 This guide intentionally ends with bench testing. Do not continue to motorcycle wiring or vehicle testing. **Never attach motorcycle 12 V brake or indicator wires directly to GPIO.** Any later vehicle-signal sensing requires a separately designed, protected interface and its own review; it is outside this verification procedure.
