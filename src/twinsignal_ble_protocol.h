@@ -387,7 +387,7 @@ struct TwinSignalDeviceIdentityPacket {
   uint16_t productId;             // 0x0002 = TwinSignal
   uint8_t  hardwareFamily;        // 0x02 = ESP32-C3
   uint8_t  protocolMajor;         // 3
-  uint8_t  protocolMinor;         // 1
+  uint8_t  protocolMinor;         // 3.2 (TWINSIGNAL_BLE_PROTOCOL_MINOR)
   uint8_t  firmwareMajor;
   uint8_t  firmwareMinor;
   uint8_t  firmwarePatch;
