@@ -72,12 +72,33 @@ foreach ($v in $boundaryVariants) {
   if ((Build-Run $v.tag $v.defines) -ne 0) { Write-Host "RESULT: boundary variant $($v.defines -join ' ') FAILED"; $ok = $false }
 }
 
-# --- 3. boot-straight-to-tail variant ------------------------------------------
+# --- 3. boot-straight-to-tail + polarity variants --------------------------------
 if ((Build-Run 'nostartup' @('TWIN_RUN_STARTUP_ANIMATION=false')) -ne 0) {
   Write-Host 'RESULT: no-startup variant FAILED'; $ok = $false
 }
+if ((Build-Run 'brake_high' @('TWIN_BRAKE_ACTIVE_LEVEL=HIGH')) -ne 0) {
+  Write-Host 'RESULT: active-HIGH brake variant FAILED'; $ok = $false
+}
 
-# --- 4. invalid configuration values: must FAIL to compile ----------------------
+# --- 4b. OTA trailer signature-mode policy suite --------------------------------
+# Compiles the exact twinsignal_ota_policy.h the firmware uses for TSOT
+# packages and asserts the signed/unsigned acceptance rules.
+Write-Host '==> build + run: OTA trailer policy suite'
+$policyExe = Join-Path $hostDir 'twinsignal_ota_policy_tests.exe'
+if ($vcvars) {
+  $r = Invoke-BuildCmd "cl /nologo /EHsc /std:c++17 /W3 /I `"$hostDir`" /Fe:`"$policyExe`" /Fo:`"$hostDir\ota_policy.obj`" `"$hostDir\test_ota_policy.cpp`""
+} else {
+  $r = Invoke-BuildCmd "g++ -std=c++17 -Wall -I `"$hostDir`" -o `"$policyExe`" `"$hostDir\test_ota_policy.cpp`""
+}
+if ($r.code -ne 0 -or -not (Test-Path $policyExe)) {
+  Write-Host 'RESULT: OTA trailer policy suite FAILED (build)'; $ok = $false
+} else {
+  $run = & $policyExe
+  $run | ForEach-Object { Write-Host "    $_" }
+  if ($LASTEXITCODE -ne 0) { Write-Host 'RESULT: OTA trailer policy suite FAILED'; $ok = $false }
+}
+
+# --- 5. invalid configuration values: must FAIL to compile ----------------------
 # A case only passes when the compiler actually ran and reported an error
 # (guards against false passes when the toolchain itself is broken).
 $badConfigs = @(
@@ -108,7 +129,7 @@ foreach ($case in $badConfigs) {
 
 # --- cleanup (keep the main-suite exe for reference) -----------------------------
 Get-ChildItem $hostDir -File -ErrorAction SilentlyContinue |
-  Where-Object { $_.Name -match '\.(obj|o)$' -or $_.Name -like 'bad.*' -or ($_.Name -like 'twinsignal_tests_*.exe' -and $_.Name -ne 'twinsignal_tests_main.exe') } |
+  Where-Object { $_.Name -match '\.(obj|o)$' -or $_.Name -like 'bad.*' -or ($_.Name -like 'twinsignal_tests_*.exe' -and $_.Name -ne 'twinsignal_tests_main.exe') -or $_.Name -eq 'twinsignal_ota_policy_tests.exe' } |
   Remove-Item -Force -ErrorAction SilentlyContinue
 
 if ($ok) { Write-Host 'RESULT: ALL HOST TESTS PASSED' }

@@ -37,7 +37,7 @@ Reserved pins — do not use:
 |---|---|
 | GPIO2 | Strapping pin: must be HIGH at reset for SPI-flash boot. An active-HIGH indicator input idling LOW here could put the board into a bad boot mode. |
 | GPIO8 | Strapping pin; drives the onboard blue LED on Super Minis. |
-| GPIO9 | Strapping pin; wired to the BOOT button (internal pull-up). |
+| GPIO9 | Strapping pin wired to the onboard ESP32-C3 `BOOT` button; kept exclusively for ROM bootloader firmware flashing and never polled by TwinSignal runtime logic. |
 | GPIO6, GPIO7 | Broken out on some revisions but constrained (wired JTAG / flash-adjacent); treated as reserved. |
 | GPIO20, GPIO21 | UART0 (`TX`=GPIO21, `RX`=GPIO20) — the serial console and the Wokwi serial monitor. |
 | GPIO10 | Free and safe; deliberately left as spare for expansion (status LED, buzzer, future inputs). |
@@ -68,9 +68,11 @@ The slide switches represent the motorcycle's indicator selector. The sketch gen
 
 ## Expected behaviour
 
-On power-up, both strips run a 4-stage startup animation: an outward red comet (`0 → 19`), an inward bounce (`19 → 0`), a smooth outward fill to `100%` red, and a smooth settle down to `50%` red. Hold **BRAKE** during the animation to skip straight to the tail light, or set `RUN_STARTUP_ANIMATION = false` in the sketch to boot directly to the tail light.
+On power-up, both strips run a non-blocking 4-stage startup animation (`CometOut` -> `CometIn` -> `Fill` -> `Settle` to 50% tail). **Braking always has immediate priority over startup and indicators:**
 
-The startup animation is a **non-blocking state machine**: input monitoring, debouncing and animation advance together from `loop()`, and a brake press aborts the animation on the next animation frame.
+- The input debouncer samples `GPIO3`, `GPIO0`, and `GPIO1` on every `loop()` iteration (independent of the 16 ms render frame gate), timestamping `brakeEpoch` immediately on debounced activation.
+- Even when `skipStartupOnBrake = false`, active braking suppresses startup frames immediately and renders the brake strobe -> solid red sequence without dropping `brakeEpoch`. When `skipStartupOnBrake = true` (default), a debounced brake press finishes startup permanently and transitions directly to braking.
+- During simultaneous braking and turning/hazards, TwinSignal uses **dual-zone brake priority** on every multi-pixel strip: inner LEDs (`0 .. floor(N/2) - 1`, or the single pixel when `N == 1`) continuously display brake red (strobe -> solid), while outer LEDs (`floor(N/2) .. N - 1`) sweep amber during the indicator ON pulse and return to full-strip brake red during the indicator OFF interval.
 
 | Input | Left strip | Right strip |
 |---|---|---|
@@ -79,9 +81,9 @@ The startup animation is a **non-blocking state machine**: input monitoring, deb
 | Left indicator | Sequential amber sweep, then off | 50% red |
 | Right indicator | 50% red | Sequential amber sweep, then off |
 | Hazards (both switches) | Synchronized sequential amber sweep, then off | Synchronized sequential amber sweep, then off |
-| Brake + left | Amber sweep during indicator ON; brake red during OFF | Brake pulses, then solid 100% red |
-| Brake + right | Brake pulses, then solid 100% red | Amber sweep during indicator ON; brake red during OFF |
-| Brake + hazards | Both amber during indicator ON; brake red during OFF | Both amber during indicator ON; brake red during OFF |
+| Brake + left | Inner half: brake strobe/solid red continuously; outer half: amber sweep (ON) / red (OFF) | Brake pulses, then solid 100% red |
+| Brake + right | Brake pulses, then solid 100% red | Inner half: brake strobe/solid red continuously; outer half: amber sweep (ON) / red (OFF) |
+| Brake + hazards | Inner half: brake red continuously; outer half: amber sweep (ON) / red (OFF) | Inner half: brake red continuously; outer half: amber sweep (ON) / red (OFF) |
 
 The amber sweep assumes pixel 0 is mounted at the inner edge and the last pixel at the outer edge. If a strip is installed the other way around, set `reverseSweep: true` in its `StripConfig` — no code changes needed.
 
@@ -102,11 +104,13 @@ All tunables live in the `Configuration` section at the top of `TwinSignal.ino`:
 
 Every numeric default is also overridable at build time with a `-D TWIN_*` flag (used by the test harness; see the guard blocks in the sketch) without editing the file.
 
+These compile-time values are only the factory defaults: the effective runtime configuration can be changed over BLE (see *BLE control & OTA updates* below), persisted in NVS with the save command, and restored to these defaults at any time.
+
 Invalid configurations (a fade longer than the ON window, a sweep that no longer fits inside its ON window, zero-valued divisors that would hard-fault, zero-pixel strips, duplicate pin assignments) are rejected at compile time with `static_assert` messages. If you change a strip's pixel count, also update the matching strip's `pixels` attribute in `diagram.json` for Wokwi.
 
 ## Testing
 
-The host-side test suite compiles **the real `TwinSignal.ino`** against minimal Arduino/NeoPixel shims (`test/host/`) and drives `setup()`/`loop()` on a virtual clock. It covers brake activation/release, both indicators, hazards, all brake+indicator priority combinations, rapid input transitions, simultaneous input changes, startup completion/interruption, invalid configuration values (compile-time) and LED count boundaries (1, 7/33 and 60-pixel variants).
+The host-side test suite compiles **the real `TwinSignal.ino`** and security modules (`src/twinsignal_auth_session.h`, `src/twinsignal_ota_policy.h`) against minimal Arduino/NeoPixel shims (`test/host/`) and drives `setup()`/`loop()` on a virtual clock. It covers brake activation/release, both indicators, hazards, dual-zone brake priority (brake+left, brake+right, brake+hazard), rapid input transitions, simultaneous input changes, startup override (`skipStartupOnBrake = true` and `false`), raw vs debounced brake serial diagnostics, brightness dedup invalidation, reverse-sweep dual-zone mapping, active-HIGH brake polarity (`TWIN_BRAKE_ACTIVE_LEVEL=HIGH`), Protocol v3 PBKDF2/throttle/device-table/HMAC session security, invalid configuration values (compile-time), and LED count boundaries (1, 7/33 and 60-pixel variants).
 
 Run it (Windows, MSVC BuildTools or any g++):
 
@@ -120,7 +124,11 @@ On Linux/macOS with g++, the same checks reduce to:
 g++ -std=c++17 -Wall -I test/host -o /tmp/twinsignal_tests test/host/test_main.cpp && /tmp/twinsignal_tests
 ```
 
-The runner additionally builds `TWIN_RUN_STARTUP_ANIMATION=false` (boot-straight-to-tail) and asserts that nine deliberately invalid configurations **fail to compile**. A `0` exit code means everything passed. The tests exercise the logic, not the peripherals: strip timing, RMT output and electrical behaviour still need the Wokwi simulation and a real board.
+The runner additionally builds `TWIN_RUN_STARTUP_ANIMATION=false` (boot-straight-to-tail) and asserts that nine deliberately invalid configurations **fail to compile**. A `0` exit code means everything passed. The tests exercise the lighting logic, not the peripherals: strip timing, RMT output and electrical behaviour still need the Wokwi simulation and a real board. The BLE/OTA layer (`src/twinsignal_ble.*`) is not covered by host tests — it is exercised on hardware with the PulseShift Android app.
+
+## Hardware verification
+
+Use the staged, bench-only procedure in [docs/HARDWARE_VERIFICATION.md](docs/HARDWARE_VERIFICATION.md). It keeps chip identification, safe GPIO checks, and a short WS2812B strip test as separate stages. No stage connects TwinSignal to a motorcycle; motorcycle 12 V signals must never be connected directly to ESP32 GPIO.
 
 ## Load into Wokwi
 
@@ -136,33 +144,93 @@ The runner additionally builds `TWIN_RUN_STARTUP_ANIMATION=false` (boot-straight
 1. Create a new ESP32-C3 project in Wokwi (or open any project using the *Aitewin Robot ESP32-C3 SuperMini* board part).
 2. Replace the generated `sketch.ino` with this folder's `TwinSignal.ino`.
 3. Replace `diagram.json` with this folder's `diagram.json`.
-4. Add `libraries.txt` containing `Adafruit NeoPixel`.
+4. Add `libraries.txt` containing `Adafruit NeoPixel` and `NimBLE-Arduino`.
 5. Start the simulation and test the combinations above.
 
 The Wokwi board is the official *Aitewin Robot ESP32-C3 SuperMini* part. It models the same GPIO map as the physical target; it does not model the BOOT/RESET buttons or USB-CDC serial behaviour of a physical board.
 
 ## Build and flash (ESP32-C3 hardware)
 
+### Arduino IDE setup and dependencies
+
+Install **esp32 by Espressif Systems** from Boards Manager. Select **ESP32C3 Dev Module** (`esp32:esp32:esp32c3`), set **CPU Frequency** to `160MHz`, and enable **USB CDC On Boot** to use the Super Mini's USB connection for the Serial Monitor. The tested target uses a 4 MB flash setting; confirm the physical flash size with the identification sketch before using the production partition table.
+
+Install **Adafruit NeoPixel** and **NimBLE-Arduino** from Library Manager. Both names are declared in `libraries.txt`; Arduino IDE does not install them automatically from that file. Adafruit NeoPixel is used for the WS2812B strips. NimBLE-Arduino is required by the main firmware's BLE/OTA layer. The build in this repository was checked with Arduino-ESP32 3.3.12, Adafruit NeoPixel 1.12.3, and NimBLE-Arduino 2.3.8.
+
 Arduino CLI:
 
 ```bash
-# build
-arduino-cli compile --fqbn esp32:esp32:esp32c3 --output-dir build .
+# build (OTA needs the dual-slot partition table from partitions.csv)
+arduino-cli compile --fqbn "esp32:esp32:esp32c3:CDCOnBoot=cdc,CPUFreq=160,FlashSize=4M,PartitionScheme=custom" --output-dir build .
 
 # flash (adjust the port; on Windows e.g. COM7)
-arduino-cli upload -p /dev/ttyACM0 --fqbn esp32:esp32:esp32c3 .
+arduino-cli upload -p COM7 --fqbn "esp32:esp32:esp32c3:CDCOnBoot=cdc,CPUFreq=160,FlashSize=4M,PartitionScheme=custom" --input-dir build
 
 # serial monitor
-arduino-cli monitor -p /dev/ttyACM0 -c baudrate=115200
+arduino-cli monitor -p COM7 -c baudrate=115200
 ```
 
-In the Arduino IDE select the *ESP32C3 Dev Module* board and default options; the sketch needs no board-specific settings.
+In the Arduino IDE select the *ESP32C3 Dev Module* board and the **Custom** partition scheme for the main firmware; the repository `partitions.csv` provides two 1.25 MiB OTA slots plus NVS. The default 4 MB layouts do not match this OTA table. The verification sketches use the ordinary board partition setting and do not need the OTA table.
 
 Serial output notes:
 
 - The `esp32:esp32:esp32c3` default has **USB CDC On Boot disabled**, so `Serial` goes to UART0 on GPIO21 (TX) / GPIO20 (RX) — that is what the Wokwi simulation wires to its serial monitor.
 - To read `Serial` over the same USB-C cable used for flashing on the physical board, enable **USB CDC On Boot: Enabled** (CLI: `--fqbn "esp32:esp32:esp32c3:CDCOnBoot=cdc"`). The firmware code is identical either way.
 - If uploads fail, enter the bootloader manually: hold **BOOT** (GPIO9), tap **RESET**, release **BOOT**, then upload.
+
+## BLE control & OTA updates
+
+The firmware runs a BLE GATT server (NimBLE-Arduino, protocol v3.1) alongside the lighting engine. **Autonomous tail, brake, and indicator lighting operates completely independently of Bluetooth and phone authentication** — if no phone is paired or BLE is disconnected, all lighting works identically.
+
+Advertised device name: **TwinSignal**.
+
+### Ownership, 6-digit Owner PIN & zero-button recovery
+
+No onboard physical buttons are used for ownership setup, adding devices, or owner recovery (`GPIO9`/`BOOT` remains solely the ESP32-C3 ROM bootloader pin for flashing).
+
+1. **First-time Owner Claim (direct BLE, zero-button):** On an unclaimed controller (`OWNER_CLAIMED = 0`), the first phone initiates ownership enrollment directly over BLE using ephemeral `ECDH P-256` key exchange (`TS_AUTH_OP_CLAIM_OWNER`). The owner creates and confirms a 6-digit Owner PIN (`000000`–`999999`), while PulseShift generates a 128-bit high-entropy Recovery Key (`16` bytes), displays it **once** for offline backup, and sends both wrapped over the ECDH session. The controller atomically stores only a salted `PBKDF2-HMAC-SHA256` (4096 iterations) PIN verifier, a salted SHA-256 Recovery Key verifier (`NVS "tsauth"`), and slot 0 with `role = TS_ROLE_OWNER` + a 256-bit per-device token. Simultaneous competing claims from a second BLE client are rejected cleanly (`TS_AUTH_ALREADY_CLAIMED` / `CLAIM_IN_PROGRESS`).
+2. **Owner vs paired-device sessions & automatic restore:** Every phone stores its own `clientId + role + deviceKey` inside Android Keystore AES-GCM and silently authenticates on reconnect or after OTA/power cycles via `TS_AUTH_OP_TOKEN_AUTH` without re-entering a PIN. Slot 0 holds the single `OWNER` role; ordinary paired phones receive `DEVICE` role (`TS_ROLE_DEVICE`) with distinct revocable 256-bit keys and never receive the owner's credential. Plaintext PINs, Recovery Keys, device tokens, and session MAC keys are never logged or persisted in plaintext.
+3. **Additional device authorization:** Only an authenticated `OWNER` session can open the temporary 60-second Add-Device window (`TS_OP_SET_ENROLLMENT_WIN`, `0x30`). Once opened, a second phone verifies the 6-digit Owner PIN (`TS_AUTH_OP_PIN_PAIR`), receives its own `TS_ROLE_DEVICE` credential, and closes the window automatically. Unauthenticated or closed enrollment attempts are rejected (`TS_AUTH_PAIRING_CLOSED`).
+4. **Owner management:** Authenticated `OWNER` sessions can change the Owner PIN (`TS_AUTH_OP_CHANGE_PIN`), list paired phones (`…001d`, showing owner and current-session flags), rename devices (`0x33`), revoke any secondary device (`0x31`), or revoke all secondary devices at once (`0x32`). Secondary `DEVICE` sessions can read status/config and manage lighting/OTA settings but receive `TS_STATUS_UNAUTHORIZED` / `TS_AUTH_OWNER_REQUIRED` on owner-only actions. Failed PIN or Recovery Key attempts share NVS-persisted exponential cooldowns (`15s, 30s, 60s, 120s, 240s, 300s cap` after 3 free attempts), while already-paired phones can still restore sessions via token auth.
+5. **Owner recovery without physical buttons (and service recovery fallback):** If the Owner PIN is forgotten or the owner switches phones, the owner authenticates directly over BLE (`TS_AUTH_OP_RECOVER_OWNER`) using `ECDH P-256` plus a proof derived from the 128-bit Recovery Key, atomically rotating the Owner PIN, Recovery Key verifier, and slot 0 Owner token while invalidating **all** previous owner and paired-device credentials. An unauthenticated nearby BLE client without the Recovery Key cannot claim ownership or reset the controller. If **both** the Owner PIN and the 128-bit Recovery Key are lost, there is intentionally no insecure BLE factory reset — run the physical wired USB service command while BLE is disconnected (`TSAUTH SERVICE_RESET CONFIRM` or `python tools/provision_pin.py --port COM7 --service-reset --confirm`) or re-flash erasing NVS (`esptool erase_flash`).
+
+### GATT layout
+
+Service UUID: `fe13d210-3d4f-4b9d-a21c-92782ecb4000` (characteristic UUIDs share the prefix, suffixes `0011`–`001d`).
+
+| Characteristic | Suffix | Properties | Content |
+|---|---|---|---|
+| Live state | `…0011` | read, notify | 20 bytes @ 10 Hz: brake/left/right/hazard flags, indicator pulse phase, startup state, active brightness, sequence, uptime, per-strip pixel counts, indicator timing, config revision, raw vs debounced brake diagnostics (`diagInputFlags`) |
+| Diagnostics | `…0012` | read, notify | 20 bytes: reset reason, brake/left/right edge counters, NVS save/error counts, active OTA slot and state flags |
+| Config command | `…0015` | write | Protocol v3 authenticated + 16-byte HMAC-SHA256 command frames |
+| Config result | `…0016` | read, notify | 20-byte command status/ack (version `3`) |
+| Config snapshot | `…0017` | read | 28 bytes: full effective runtime configuration |
+| Capabilities | `…0018` | read | 20 bytes (version `3`): hardware family, feature mask, revision, firmware version `1.2.0`, OTA flags, max pixels, `securityFlags` (`AUTH_REQUIRED`, `OWNER_CLAIMED`, `ENROLLMENT_OPEN`, `LOCKED_OUT`, `HAS_PAIRED_DEVICES`, `RECOVERY_SET`), `pairedDeviceCount`, `maxPairedDevices` |
+| Device identity | `…0019` | read | 16 bytes: schema, product id (`0x0002` = TwinSignal), hardware family (`0x02` = ESP32-C3), protocol `3.1` |
+| Auth challenge | `…001a` | read | 127 bytes: flags, lockout status, `deviceId[6]`, `serverNonce[16]`, `pinSalt[16]`, `recoverySalt[16]`, ephemeral P-256 `serverPub[65]` |
+| Auth proof | `…001b` | write | `TOKEN_AUTH` (69B), `CLAIM_OWNER` (181B), `PIN_PAIR` (159B), `CHANGE_PIN` (126B), or `RECOVER_OWNER` (213B) request frames |
+| Auth status | `…001c` | read, notify | 76 bytes: handshake status, `sessionRole`, throttle counters, and wrapped `deviceKey` confirmation |
+| Authorized devices | `…001d` | read | Authenticated-only list of up to 8 paired devices (`clientId`, flags `isCurrentSession`/`isOwner`, label; 42B per record after 4B header) |
+
+### Command protocol
+
+Protocol v3.1 command frames (all little-endian): `version=3(1) · opcode(1) · counter(4) · payloadLen(2, <=219) · flags(1) · payload · hmacTag(16)`. Commands require an active authenticated session, monotonic `counter`, and valid truncated HMAC-SHA256 under the connection's `sessionMacKey`.
+
+Opcodes: `0x10` set brightness · `0x11` set strip config · `0x12` set indicator timing · `0x13` set brake strobe · `0x14` set startup options · `0x20` save config to NVS · `0x21` restore defaults · `0x30` open/close Add-Device enrollment window (owner-only) · `0x31` revoke one secondary paired device (owner-only) · `0x32` revoke all other secondary paired devices (owner-only) · `0x33` rename paired device (owner-only) · `0x51` restart device · `0x60`–`0x64` OTA begin/data/end/abort/confirm.
+
+Every command is answered on the result characteristic. Values are validated before being applied (brightness clamped to 0–255, timing invariants such as "sweep + fade must fit inside the indicator ON window" enforced) and malformed frames are rejected with a status code — the device never applies a partially valid command.
+
+Settings changed over BLE take effect immediately and, after a `0x20` save, persist in NVS across reboots; they override the compile-time defaults from the Configuration section until defaults are restored (`0x21`).
+
+### OTA updates (TSOT format)
+
+Updates stream over the same service: `0x60` begin (total size) → `0x61` data chunks → `0x62` end → reboot → `0x64` confirm. `0x63` aborts a transfer in progress.
+
+Packages use the **TSOT** container: ESP32 application image + 76-byte trailer (`"TSOT"` magic · format version 1 · flags byte · CRC32 of the image · signature length · ECDSA-P-256/SHA-256 signature, raw `r||s`). The device validates the package independently of the client: as the first data chunks arrive it checks the ESP image header magic (`0xE9`) and the chip id in the image header (must be ESP32-C3) before continuing flash writes; at `0x62` end it checks the trailer magic, the CRC32, and the trailer's declared signature mode against the public key compiled into the firmware (`TWINSIGNAL_OTA_PUBLIC_KEY` in `src/twinsignal_ble_protocol.h`), and `esp_ota_end()` re-verifies the complete image before the boot slot is switched.
+
+Both signed and unsigned packages are accepted. The trailer flags byte declares the mode explicitly (never inferred from payload bytes): flags `0x00` means signed (`sigLen 64`, ECDSA verified against the pinned key, unchanged for all existing releases), flags `0x01` means unsigned (`sigLen 0`, all 64 signature bytes zero, no ECDSA). Unsigned packages still pass every integrity and structure check: CRC32 over the image, image header, chip target, and the full `esp_ota_end()` verification before the boot slot switches. Any other flag combination, a stray nonzero signature byte in an unsigned package, or a missing signature on a declared-signed package is rejected (`0x09` checksum status), so a missing signature is never treated as a valid one. `tools/sign_firmware.py sign --unsigned` builds such packages. OTA eligibility is deliberately independent of the vehicle's electrical state: TwinSignal has no CAN interface, and no input (brake, indicator, hazard) or animation state ever gates an update. A new transfer is refused only while an unconfirmed *pending-verify* image is running, so the rollback slot is never overwritten before the client confirmed the previous update. The signature key is fully independent of the PulseShift trust root, so a PulseShift package is rejected at the chip-id/trailer checks.
+
+OTA requires the dual-slot partition table (see *Build and flash* above). After the update reboots into the new slot, the image is in the bootloader's *pending-verify* state: the client must send `0x64` confirm (the PulseShift Android app does this automatically on the next connection) to mark it valid. Until then a reset rolls back to the previous slot.
 
 ## Physical integration requirements
 
@@ -184,13 +252,14 @@ TwinSignal is a **read-only add-on**. The motorcycle's original brake and indica
 
 ## Future compatibility
 
-The firmware is structured so the planned ecosystem can be added without touching the lighting engine:
+The BLE/OTA integration was layered on without restructuring the lighting engine, exactly as this section anticipated:
 
-- **Input → animation engine → output** is already a clean pipeline with debounced logical inputs and per-strip renderers, so BLE configuration, presets and animation customization can layer on top as a settings source feeding `StripConfig`/palette/timing values.
-- Numeric configuration is centralized and compile-time-checked; runtime (persistent) configuration can shadow the same values later (NVS-backed).
-- No wireless, Android or internet dependency exists today — the firmware is fully functional standalone, and BLE/Wi-Fi/OTA can be introduced without restructuring.
+- **Input → animation engine → output** remains a clean pipeline; BLE runtime configuration feeds the same `StripConfig`/palette/timing values the compile-time defaults initialise.
+- Standalone behaviour is fully preserved: no BLE connection is required for any lighting feature, and the device behaves identically with BLE disabled.
+- Product identity, capabilities and protocol version are exposed over GATT so future clients can gate features by protocol level.
+- OTA uses an independent trust root and container format (TSOT) so the TwinSignal ecosystem evolves independently of PulseShift.
 
-Not implemented in this stage (by design): the Android app, the BLE protocol, persistent configuration storage, firmware diagnostics beyond the serial state log, and OTA updates.
+Remaining for future stages: the Android-side experience ships in the PulseShift app repository; multi-page GATT or Wi-Fi based diagnostics could extend the current protocol without breaking it (protocol version byte in identity/live frames guards this).
 
 ## License
 

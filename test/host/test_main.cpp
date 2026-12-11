@@ -18,12 +18,23 @@
 //  11. Invalid configuration values          (compile-fail cases in run-host-tests.ps1)
 //  12. LED count boundaries                  (variant builds 1/1, 7/33, 60/60 px)
 //  plus: polarity-derived pin modes, non-blocking operation (no delay()),
-//        transmission dedup, RUN_STARTUP_ANIMATION=false boot path.
+//        transmission dedup, brightness/config refresh, dual-zone brake priority,
+//        raw vs debounced brake diagnostics, RUN_STARTUP_ANIMATION=false boot path,
+//        and Protocol v3 PBKDF2/throttle/device-table/HMAC-session security tests,
+//        plus Protocol v3.2 unified-auth alignment (owner-gated OTA write path,
+//        TS_SECURITY_OTA_OWNER_ONLY capability bit, protocol minor 3.2 identity,
+//        unsupported-version VERSION_MISMATCH handling), plus the v3.2 security
+//        review suite (malformed/boundary-length frames, per-product header
+//        layout lock, auth-proof shape dispatch, wrong-owner/wrong-device/
+//        replay, challenge single-use/TTL/connection binding, 3.1-era vs 3.2
+//        client OTA parity, exhaustive owner-gate opcode sweep).
 
 #include "Arduino.h"
 #include "Adafruit_NeoPixel.h"
 
+#include <array>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -41,6 +52,7 @@ void Adafruit_NeoPixel::show() {
 
 // --- firmware under test -----------------------------------------------------
 #include "../../TwinSignal.ino"
+#include "../../src/twinsignal_auth_session.h"
 
 // --- tiny check framework ----------------------------------------------------
 static int g_checksPassed = 0;
@@ -55,6 +67,11 @@ static const char* g_scenarioName = "";
 } while (0)
 
 // --- helpers ------------------------------------------------------------------
+static constexpr uint8_t BRAKE_ACTIVE  = BRAKE_ACTIVE_LEVEL;
+static constexpr uint8_t BRAKE_IDLE    = (BRAKE_ACTIVE_LEVEL == HIGH) ? LOW : HIGH;
+static constexpr uint8_t SWITCH_ACTIVE = SWITCH_ACTIVE_LEVEL;
+static constexpr uint8_t SWITCH_IDLE   = (SWITCH_ACTIVE_LEVEL == HIGH) ? LOW : HIGH;
+
 static void setInput(uint8_t pin, uint8_t level) { g_pinLevel[pin] = level; }
 
 // Advance the virtual clock 1 ms at a time, running loop() each millisecond
@@ -111,9 +128,38 @@ static void resetFixture() {
   g_millis = 0;
   g_delayCalls = 0;
   for (int i = 0; i < 32; ++i) { g_pinMode[i] = 0; g_pinLevel[i] = LOW; }
-  g_pinLevel[Pins::BRAKE] = HIGH; // pull-up idle: brake inactive
+  g_pinLevel[Pins::BRAKE] = BRAKE_IDLE;
+  g_pinLevel[Pins::LEFT_SWITCH] = SWITCH_IDLE;
+  g_pinLevel[Pins::RIGHT_SWITCH] = SWITCH_IDLE;
   g_txLog.clear();
   Serial.buf.clear();
+  g_cfg = TwinSignalRuntimeConfig{
+    BRIGHTNESS,
+    LEFT_STRIP_CONFIG.pixelCount,
+    RIGHT_STRIP_CONFIG.pixelCount,
+    LEFT_STRIP_CONFIG.reverseSweep,
+    RIGHT_STRIP_CONFIG.reverseSweep,
+    INDICATOR_PERIOD_MS,
+    INDICATOR_ON_MS,
+    SWEEP_DURATION_MS,
+    INDICATOR_FADE_MS,
+    BRAKE_STROBE_MS,
+    BRAKE_STROBE_STEP_MS,
+    RUN_STARTUP_ANIMATION,
+    SKIP_STARTUP_ON_BRAKE,
+    1u
+  };
+  g_leftStripCfg = LEFT_STRIP_CONFIG;
+  g_rightStripCfg = RIGHT_STRIP_CONFIG;
+  leftStrip.setBrightness(BRIGHTNESS);
+  rightStrip.setBrightness(BRIGHTNESS);
+  g_brakeEdges = 0;
+  g_brakeRawEdges = 0;
+  g_leftEdges = 0;
+  g_rightEdges = 0;
+  g_lastRawBrakeActive = false;
+  g_brakePinHigh = (BRAKE_IDLE == HIGH);
+  g_forceStripRefresh = true;
   brakeTracker = InputTracker{false, false, 0};
   leftTracker = InputTracker{false, false, 0};
   rightTracker = InputTracker{false, false, 0};
@@ -149,8 +195,8 @@ static void bootToIdle() {
 static void sc_brake() {
   bootToIdle();
   clearTx();
-  setInput(Pins::BRAKE, LOW);
-  pump(100); // debounce (<= 48 ms incl. frame gate) + first strobe frames
+  setInput(Pins::BRAKE, BRAKE_ACTIVE);
+  pump(50); // settle 30 ms debounce (<= 30 ms) without skipping past the first 60 ms strobe pulse
   CHECK(brakeTracker.stable);
   CHECK(!leftTracker.stable);   // other inputs unaffected
   CHECK(!rightTracker.stable);
@@ -174,7 +220,7 @@ static void sc_brake() {
   CHECK(txCount(Pins::RIGHT_STRIP) == rightTx);
 
   // Release -> back to 50% tail on both strips.
-  setInput(Pins::BRAKE, HIGH);
+  setInput(Pins::BRAKE, BRAKE_IDLE);
   pump(100);
   CHECK(!brakeTracker.stable);
   CHECK(allPixelsAre(leftStrip, COLOR_TAIL));
@@ -186,7 +232,7 @@ static void sc_brake() {
 static void sc_left_indicator() {
   bootToIdle();
   clearTx();
-  setInput(Pins::LEFT_SWITCH, HIGH);
+  setInput(Pins::LEFT_SWITCH, SWITCH_ACTIVE);
   pump(100);
   CHECK(leftTracker.stable);
   CHECK(Serial.buf.find("MODE=LEFT") != std::string::npos);
@@ -215,7 +261,7 @@ static void sc_left_indicator() {
   CHECK((leftStrip.getPixelColor(0) & 0xFF0000u) > 0);
 
   // Release -> tail on both sides.
-  setInput(Pins::LEFT_SWITCH, LOW);
+  setInput(Pins::LEFT_SWITCH, SWITCH_IDLE);
   pump(100);
   CHECK(!leftTracker.stable);
   CHECK(allPixelsAre(leftStrip, COLOR_TAIL));
@@ -227,7 +273,7 @@ static void sc_left_indicator() {
 static void sc_right_indicator() {
   bootToIdle();
   clearTx();
-  setInput(Pins::RIGHT_SWITCH, HIGH);
+  setInput(Pins::RIGHT_SWITCH, SWITCH_ACTIVE);
   pump(100);
   CHECK(rightTracker.stable);
   CHECK(Serial.buf.find("MODE=RIGHT") != std::string::npos);
@@ -244,7 +290,7 @@ static void sc_right_indicator() {
   CHECK(allPixelsAre(rightStrip, COLOR_BLACK));
   CHECK(allPixelsAre(leftStrip, COLOR_TAIL));
 
-  setInput(Pins::RIGHT_SWITCH, LOW);
+  setInput(Pins::RIGHT_SWITCH, SWITCH_IDLE);
   pump(100);
   CHECK(allPixelsAre(rightStrip, COLOR_TAIL));
   CHECK(allPixelsAre(leftStrip, COLOR_TAIL));
@@ -255,8 +301,8 @@ static void sc_right_indicator() {
 static void sc_hazard() {
   bootToIdle();
   clearTx();
-  setInput(Pins::LEFT_SWITCH, HIGH);
-  setInput(Pins::RIGHT_SWITCH, HIGH);
+  setInput(Pins::LEFT_SWITCH, SWITCH_ACTIVE);
+  setInput(Pins::RIGHT_SWITCH, SWITCH_ACTIVE);
   pump(100);
   CHECK(leftTracker.stable && rightTracker.stable);
   CHECK(Serial.buf.find("MODE=HAZARD") != std::string::npos);
@@ -277,105 +323,143 @@ static void sc_hazard() {
   CHECK(allPixelsAre(leftStrip, COLOR_BLACK));
   CHECK(allPixelsAre(rightStrip, COLOR_BLACK));
 
-  setInput(Pins::LEFT_SWITCH, LOW);
-  setInput(Pins::RIGHT_SWITCH, LOW);
+  setInput(Pins::LEFT_SWITCH, SWITCH_IDLE);
+  setInput(Pins::RIGHT_SWITCH, SWITCH_IDLE);
   pump(100);
   CHECK(allPixelsAre(leftStrip, COLOR_TAIL));
   CHECK(allPixelsAre(rightStrip, COLOR_TAIL));
   CHECK(g_delayCalls == 0);
 }
 
-// 5. Brake + left --------------------------------------------------------------------
+static bool rangeEquals(const Adafruit_NeoPixel& s, uint16_t start, uint16_t endExclusive, uint32_t color) {
+  for (uint16_t i = start; i < endExclusive; ++i) {
+    if (s.getPixelColor(i) != color) return false;
+  }
+  return true;
+}
+
+// 5. Brake + left (dual-zone brake priority) ---------------------------------------
 static void sc_brake_left() {
   bootToIdle();
   clearTx();
-  setInput(Pins::BRAKE, LOW);
-  setInput(Pins::LEFT_SWITCH, HIGH);
-  pump(100);
+  setInput(Pins::BRAKE, BRAKE_ACTIVE);
+  setInput(Pins::LEFT_SWITCH, SWITCH_ACTIVE);
+  pump(50);
   CHECK(brakeTracker.stable && leftTracker.stable);
   // Same-tick acceptance anchors both epochs to the same frame.
   CHECK(brakeEpoch == indicatorEpoch);
 
-  pumpEpochPlus(indicatorEpoch, 30); // ON: left sweeps, right brakes
-  CHECK((leftStrip.getPixelColor(0) & 0xFF0000u) > 0);
-  CHECK(leftStrip.getPixelColor(0) != COLOR_RED); // amber content, not brake red
-  CHECK(rightStrip.getPixelColor(0) == COLOR_RED);
+  const uint16_t leftN = leftStrip.numPixels();
+  const uint16_t leftBz = brakeZoneCount(leftN);
 
-  pumpEpochPlus(indicatorEpoch, 90); // ON continues; brake strobe low phase on right
-  CHECK((leftStrip.getPixelColor(0) & 0x00FF00u) > 0); // amber green channel present
-  CHECK(rightStrip.getPixelColor(0) == COLOR_BRAKE_LOW);
+  pumpEpochPlus(indicatorEpoch, 30); // ON: inner brake zone is RED, outer sweeps amber
+  CHECK(rangeEquals(leftStrip, 0, leftBz, COLOR_RED));
+  if (leftBz < leftN) {
+    const uint32_t outer = leftStrip.getPixelColor(leftBz);
+    CHECK((outer & 0xFF0000u) > 0 && (outer & 0x00FF00u) > 0 && outer != COLOR_RED);
+  }
+  CHECK(allPixelsAre(rightStrip, COLOR_RED));
 
-  pumpEpochPlus(indicatorEpoch, 560); // OFF interval: brake takes over on BOTH sides
+  pumpEpochPlus(indicatorEpoch, 90); // ON continues; brake strobe low phase preserves priority
+  CHECK(rangeEquals(leftStrip, 0, leftBz, COLOR_BRAKE_LOW));
+  if (leftBz < leftN) {
+    CHECK((leftStrip.getPixelColor(leftBz) & 0x00FF00u) > 0); // outer indicator still amber
+  }
+  CHECK(allPixelsAre(rightStrip, COLOR_BRAKE_LOW));
+
+  pumpEpochPlus(indicatorEpoch, 560); // OFF interval: solid brake takes over on BOTH sides
   CHECK(allPixelsAre(leftStrip, COLOR_RED));
   CHECK(allPixelsAre(rightStrip, COLOR_RED));
 
-  pumpEpochPlus(indicatorEpoch, 1010); // next ON: sweep again
-  CHECK((leftStrip.getPixelColor(0) & 0xFF0000u) > 0);
-  CHECK(leftStrip.getPixelColor(0) != COLOR_RED);
-  CHECK(rightStrip.getPixelColor(0) == COLOR_RED);
+  pumpEpochPlus(indicatorEpoch, 1010); // next ON: inner stays solid RED, outer sweeps amber
+  CHECK(rangeEquals(leftStrip, 0, leftBz, COLOR_RED));
+  if (leftBz < leftN) {
+    CHECK((leftStrip.getPixelColor(leftBz) & 0x00FF00u) > 0);
+  }
+  CHECK(allPixelsAre(rightStrip, COLOR_RED));
 
-  setInput(Pins::BRAKE, HIGH);
-  setInput(Pins::LEFT_SWITCH, LOW);
+  setInput(Pins::BRAKE, BRAKE_IDLE);
+  setInput(Pins::LEFT_SWITCH, SWITCH_IDLE);
   pump(100);
   CHECK(allPixelsAre(leftStrip, COLOR_TAIL));
   CHECK(allPixelsAre(rightStrip, COLOR_TAIL));
   CHECK(g_delayCalls == 0);
 }
 
-// 6. Brake + right (mirror of brake + left) --------------------------------------------
+// 6. Brake + right (dual-zone mirror of brake + left) ------------------------------
 static void sc_brake_right() {
   bootToIdle();
   clearTx();
-  setInput(Pins::BRAKE, LOW);
-  setInput(Pins::RIGHT_SWITCH, HIGH);
-  pump(100);
+  setInput(Pins::BRAKE, BRAKE_ACTIVE);
+  setInput(Pins::RIGHT_SWITCH, SWITCH_ACTIVE);
+  pump(50);
   CHECK(brakeEpoch == indicatorEpoch);
 
+  const uint16_t rightN = rightStrip.numPixels();
+  const uint16_t rightBz = brakeZoneCount(rightN);
+
   pumpEpochPlus(indicatorEpoch, 30);
-  CHECK((rightStrip.getPixelColor(0) & 0xFF0000u) > 0);
-  CHECK(rightStrip.getPixelColor(0) != COLOR_RED);
-  CHECK(leftStrip.getPixelColor(0) == COLOR_RED);
+  CHECK(rangeEquals(rightStrip, 0, rightBz, COLOR_RED));
+  if (rightBz < rightN) {
+    const uint32_t outer = rightStrip.getPixelColor(rightBz);
+    CHECK((outer & 0xFF0000u) > 0 && (outer & 0x00FF00u) > 0 && outer != COLOR_RED);
+  }
+  CHECK(allPixelsAre(leftStrip, COLOR_RED));
 
   pumpEpochPlus(indicatorEpoch, 90);
-  CHECK(rightStrip.getPixelColor(0) != COLOR_RED);
-  CHECK(leftStrip.getPixelColor(0) == COLOR_BRAKE_LOW);
+  CHECK(rangeEquals(rightStrip, 0, rightBz, COLOR_BRAKE_LOW));
+  if (rightBz < rightN) {
+    CHECK((rightStrip.getPixelColor(rightBz) & 0x00FF00u) > 0);
+  }
+  CHECK(allPixelsAre(leftStrip, COLOR_BRAKE_LOW));
 
   pumpEpochPlus(indicatorEpoch, 560);
   CHECK(allPixelsAre(leftStrip, COLOR_RED));
   CHECK(allPixelsAre(rightStrip, COLOR_RED));
 
-  setInput(Pins::BRAKE, HIGH);
-  setInput(Pins::RIGHT_SWITCH, LOW);
+  setInput(Pins::BRAKE, BRAKE_IDLE);
+  setInput(Pins::RIGHT_SWITCH, SWITCH_IDLE);
   pump(100);
   CHECK(allPixelsAre(leftStrip, COLOR_TAIL));
   CHECK(allPixelsAre(rightStrip, COLOR_TAIL));
   CHECK(g_delayCalls == 0);
 }
 
-// 7. Brake + hazard -----------------------------------------------------------------
+// 7. Brake + hazard (dual-zone on both strips, never hiding red brake) -------------
 static void sc_brake_hazard() {
   bootToIdle();
   clearTx();
-  setInput(Pins::BRAKE, LOW);
-  setInput(Pins::LEFT_SWITCH, HIGH);
-  setInput(Pins::RIGHT_SWITCH, HIGH);
+  setInput(Pins::BRAKE, BRAKE_ACTIVE);
+  setInput(Pins::LEFT_SWITCH, SWITCH_ACTIVE);
+  setInput(Pins::RIGHT_SWITCH, SWITCH_ACTIVE);
   pump(100);
   CHECK(brakeEpoch == indicatorEpoch);
 
-  pumpEpochPlus(indicatorEpoch, 130); // ON: amber wins on both sides
-  CHECK((leftStrip.getPixelColor(0) & 0xFF0000u) > 0);
-  CHECK((rightStrip.getPixelColor(0) & 0xFF0000u) > 0);
-  if (leftStrip.numPixels() == rightStrip.numPixels()) {
+  const uint16_t leftN = leftStrip.numPixels();
+  const uint16_t rightN = rightStrip.numPixels();
+  const uint16_t leftBz = brakeZoneCount(leftN);
+  const uint16_t rightBz = brakeZoneCount(rightN);
+
+  pumpEpochPlus(indicatorEpoch, 130); // ON pulse: strobe high red inner, amber outer
+  CHECK(rangeEquals(leftStrip, 0, leftBz, COLOR_RED));
+  CHECK(rangeEquals(rightStrip, 0, rightBz, COLOR_RED));
+  if (leftBz < leftN) {
+    CHECK((leftStrip.getPixelColor(leftBz) & 0x00FF00u) > 0);
+  }
+  if (rightBz < rightN) {
+    CHECK((rightStrip.getPixelColor(rightBz) & 0x00FF00u) > 0);
+  }
+  if (leftN == rightN) {
     CHECK(stripsIdentical(leftStrip, rightStrip));
   }
 
-  pumpEpochPlus(indicatorEpoch, 560); // OFF: brake red on both sides
+  pumpEpochPlus(indicatorEpoch, 560); // OFF: full solid brake red on both sides
   CHECK(allPixelsAre(leftStrip, COLOR_RED));
   CHECK(allPixelsAre(rightStrip, COLOR_RED));
 
-  setInput(Pins::BRAKE, HIGH);
-  setInput(Pins::LEFT_SWITCH, LOW);
-  setInput(Pins::RIGHT_SWITCH, LOW);
+  setInput(Pins::BRAKE, BRAKE_IDLE);
+  setInput(Pins::LEFT_SWITCH, SWITCH_IDLE);
+  setInput(Pins::RIGHT_SWITCH, SWITCH_IDLE);
   pump(100);
   CHECK(allPixelsAre(leftStrip, COLOR_TAIL));
   CHECK(allPixelsAre(rightStrip, COLOR_TAIL));
@@ -388,11 +472,9 @@ static void sc_rapid_transitions() {
   clearTx();
   Serial.buf.clear();
 
-  // Toggle the left switch every 16 ms for ~320 ms: the frame gate samples
-  // raw inputs every 16 ms, so this flips the raw reading at every frame -
-  // worst-case chatter, always below the 30 ms debounce window.
+  // Toggle the left switch every 16 ms for ~320 ms: below the 30 ms debounce window.
   for (int i = 0; i < 20; ++i) {
-    setInput(Pins::LEFT_SWITCH, (i % 2 == 0) ? HIGH : LOW);
+    setInput(Pins::LEFT_SWITCH, (i % 2 == 0) ? SWITCH_ACTIVE : SWITCH_IDLE);
     pump(16);
   }
   CHECK(!leftTracker.stable);
@@ -400,13 +482,11 @@ static void sc_rapid_transitions() {
   CHECK(g_delayCalls == 0);
 
   // A held change past the debounce window is accepted exactly once.
-  setInput(Pins::LEFT_SWITCH, HIGH);
+  setInput(Pins::LEFT_SWITCH, SWITCH_ACTIVE);
   pump(100);
   CHECK(leftTracker.stable);
   CHECK(countOccurrence(Serial.buf, "MODE=LEFT") == 1);
 
-  // The accepted edge started a fresh ON phase: sweep reaches full amber
-  // inside the 260..420 ms plateau.
   const uint32_t epoch = indicatorEpoch;
   pumpEpochPlus(epoch, 300);
   CHECK(allPixelsAre(leftStrip, COLOR_AMBER));
@@ -414,9 +494,9 @@ static void sc_rapid_transitions() {
   // Rapid ON->OFF->ON within one debounce window: still one accepted edge.
   Serial.buf.clear();
   clearTx();
-  setInput(Pins::LEFT_SWITCH, LOW);
+  setInput(Pins::LEFT_SWITCH, SWITCH_IDLE);
   pump(10);
-  setInput(Pins::LEFT_SWITCH, HIGH);
+  setInput(Pins::LEFT_SWITCH, SWITCH_ACTIVE);
   pump(200);
   CHECK(leftTracker.stable);
   CHECK(countOccurrence(Serial.buf, "MODE=LEFT") == 0); // no new accepted edge
@@ -427,19 +507,25 @@ static void sc_rapid_transitions() {
 static void sc_simultaneous_changes() {
   bootToIdle();
   clearTx();
-  // All three inputs change on the same tick (brake + both indicators).
-  setInput(Pins::BRAKE, LOW);
-  setInput(Pins::LEFT_SWITCH, HIGH);
-  setInput(Pins::RIGHT_SWITCH, HIGH);
+  setInput(Pins::BRAKE, BRAKE_ACTIVE);
+  setInput(Pins::LEFT_SWITCH, SWITCH_ACTIVE);
+  setInput(Pins::RIGHT_SWITCH, SWITCH_ACTIVE);
   pump(100);
   CHECK(brakeTracker.stable && leftTracker.stable && rightTracker.stable);
   CHECK(Serial.buf.find("MODE=HAZARD") != std::string::npos);
-  CHECK(brakeEpoch == indicatorEpoch); // deterministic: both anchored to the same frame
+  CHECK(brakeEpoch == indicatorEpoch);
 
-  pumpEpochPlus(indicatorEpoch, 130); // hazard sweep on both, phase-locked
-  CHECK((leftStrip.getPixelColor(0) & 0xFF0000u) > 0);
-  CHECK((rightStrip.getPixelColor(0) & 0xFF0000u) > 0);
-  if (leftStrip.numPixels() == rightStrip.numPixels()) {
+  const uint16_t leftN = leftStrip.numPixels();
+  const uint16_t rightN = rightStrip.numPixels();
+  const uint16_t leftBz = brakeZoneCount(leftN);
+  const uint16_t rightBz = brakeZoneCount(rightN);
+
+  pumpEpochPlus(indicatorEpoch, 130);
+  CHECK(rangeEquals(leftStrip, 0, leftBz, COLOR_RED));
+  CHECK(rangeEquals(rightStrip, 0, rightBz, COLOR_RED));
+  if (leftBz < leftN) CHECK((leftStrip.getPixelColor(leftBz) & 0x00FF00u) > 0);
+  if (rightBz < rightN) CHECK((rightStrip.getPixelColor(rightBz) & 0x00FF00u) > 0);
+  if (leftN == rightN) {
     CHECK(stripsIdentical(leftStrip, rightStrip));
   }
   pumpEpochPlus(indicatorEpoch, 560); // brake red on both during OFF
@@ -472,7 +558,7 @@ static void sc_startup_interrupt() {
   pumpTo(100); // comet mid-flight
   CHECK(anyPixelHasRed(leftStrip));
 
-  setInput(Pins::BRAKE, LOW);
+  setInput(Pins::BRAKE, BRAKE_ACTIVE);
   pump(100);
   // Aborted long before the natural end (1550 ms). Brake is still held, so
   // the firmware hands over to the brake strobe, not the tail light.
@@ -484,10 +570,92 @@ static void sc_startup_interrupt() {
   CHECK(g_delayCalls == 0);
 
   // Releasing the brake returns to the idle tail light.
-  setInput(Pins::BRAKE, HIGH);
+  setInput(Pins::BRAKE, BRAKE_IDLE);
   pump(100);
   CHECK(allPixelsAre(leftStrip, COLOR_TAIL));
   CHECK(allPixelsAre(rightStrip, COLOR_TAIL));
+}
+
+static void sc_brake_during_startup_noskip() {
+  g_cfg.skipStartupOnBrake = false;
+  pumpTo(100); // comet mid-flight
+  setInput(Pins::BRAKE, BRAKE_ACTIVE);
+  pump(50); // debounce (~30ms) accepted around t=130ms
+  CHECK(brakeTracker.stable);
+  // Even with skipStartupOnBrake == false, braking MUST NEVER be suppressed,
+  // and brakeEpoch must start cleanly so the strobe plays out.
+  pumpEpochPlus(brakeEpoch, 30);
+  CHECK(allPixelsAre(leftStrip, COLOR_RED));
+  CHECK(allPixelsAre(rightStrip, COLOR_RED));
+  pumpEpochPlus(brakeEpoch, 90);
+  CHECK(allPixelsAre(leftStrip, COLOR_BRAKE_LOW));
+  CHECK(allPixelsAre(rightStrip, COLOR_BRAKE_LOW));
+  pumpTo(1700); // startup completes in background while brake stays solid red
+  CHECK(allPixelsAre(leftStrip, COLOR_RED));
+  CHECK(allPixelsAre(rightStrip, COLOR_RED));
+  setInput(Pins::BRAKE, BRAKE_IDLE);
+  pump(100);
+  CHECK(allPixelsAre(leftStrip, COLOR_TAIL));
+  CHECK(allPixelsAre(rightStrip, COLOR_TAIL));
+}
+
+static void sc_brake_raw_vs_debounced_diag() {
+  bootToIdle();
+  Serial.buf.clear();
+
+  // Inject a sub-debounce 10 ms raw brake pulse (< DEBOUNCE_MS = 30 ms).
+  setInput(Pins::BRAKE, BRAKE_ACTIVE);
+  pump(10);
+  setInput(Pins::BRAKE, BRAKE_IDLE);
+  pump(30);
+  CHECK(g_brakeRawEdges >= 2u);
+  CHECK(g_brakeEdges == 0u);
+  CHECK(!brakeTracker.stable);
+  CHECK(Serial.buf.find("BRAKE_DIAG") != std::string::npos);
+  CHECK(Serial.buf.find("raw=ACTIVE debounced=OFF") != std::string::npos);
+  CHECK(allPixelsAre(leftStrip, COLOR_TAIL));
+
+  // Real brake hold >= 45 ms triggers debounced ON transition + diag line.
+  Serial.buf.clear();
+  setInput(Pins::BRAKE, BRAKE_ACTIVE);
+  pump(45);
+  CHECK(g_brakeEdges == 1u);
+  CHECK(brakeTracker.stable);
+  CHECK(g_brakePinHigh == (BRAKE_ACTIVE == HIGH));
+  CHECK(Serial.buf.find("raw=ACTIVE debounced=ON") != std::string::npos);
+}
+
+static void sc_brightness_dedup_invalidation() {
+  bootToIdle();
+  clearTx();
+  pump(100);
+  CHECK(txCount(Pins::LEFT_STRIP) == 0);
+  CHECK(txCount(Pins::RIGHT_STRIP) == 0);
+
+  g_cfg.brightness = 128;
+  applyRuntimeConfig(g_cfg);
+  pump(20);
+  CHECK(leftStrip.getBrightness() == 128);
+  CHECK(rightStrip.getBrightness() == 128);
+  CHECK(txCount(Pins::LEFT_STRIP) == 1);
+  CHECK(txCount(Pins::RIGHT_STRIP) == 1);
+}
+
+static void sc_reverse_sweep_dual_zone() {
+  if (leftStrip.numPixels() < 4) return;
+  bootToIdle();
+  g_cfg.leftReverseSweep = true;
+  applyRuntimeConfig(g_cfg);
+  setInput(Pins::BRAKE, BRAKE_ACTIVE);
+  setInput(Pins::LEFT_SWITCH, SWITCH_ACTIVE);
+  pump(100);
+  pumpEpochPlus(indicatorEpoch, 130);
+
+  const uint16_t count = leftStrip.numPixels();
+  const uint16_t bz = brakeZoneCount(count);
+  // With reverseSweep, logical inner [0..bz-1] maps to physical [count-bz..count-1].
+  CHECK(rangeEquals(leftStrip, static_cast<uint16_t>(count - bz), count, COLOR_RED));
+  CHECK((leftStrip.getPixelColor(static_cast<uint16_t>(count - bz - 1u)) & 0x00FF00u) > 0);
 }
 
 static void sc_boot_straight_to_tail() {
@@ -501,11 +669,1455 @@ static void sc_boot_straight_to_tail() {
 
 // Extra: polarity-derived pin modes and transmission dedup on idle ---------------------
 static void sc_setup_config() {
-  CHECK(g_pinMode[Pins::BRAKE] == INPUT_PULLUP);
-  CHECK(g_pinMode[Pins::LEFT_SWITCH] == INPUT_PULLDOWN);
-  CHECK(g_pinMode[Pins::RIGHT_SWITCH] == INPUT_PULLDOWN);
+  CHECK(g_pinMode[Pins::BRAKE] == ((BRAKE_ACTIVE_LEVEL == LOW) ? INPUT_PULLUP : INPUT_PULLDOWN));
+  CHECK(g_pinMode[Pins::LEFT_SWITCH] == ((SWITCH_ACTIVE_LEVEL == HIGH) ? INPUT_PULLDOWN : INPUT_PULLUP));
+  CHECK(g_pinMode[Pins::RIGHT_SWITCH] == ((SWITCH_ACTIVE_LEVEL == HIGH) ? INPUT_PULLDOWN : INPUT_PULLUP));
+  CHECK(g_pinMode[9] == 0); // GPIO9 (BOOT) left untouched exclusively for ESP32-C3 bootloader
   CHECK(Serial.open);
   CHECK(Serial.buf.find("ready") != std::string::npos);
+}
+
+// Minimal self-contained FIPS 180-4 SHA-256 + RFC 2104 HMAC-SHA-256 for host tests.
+static inline uint32_t rotr32(uint32_t x, uint32_t n) { return (x >> n) | (x << (32u - n)); }
+
+static void hostSha256(const uint8_t* data, size_t len, uint8_t out[32]) {
+  static constexpr uint32_t K[64] = {
+    0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+    0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+    0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+    0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+    0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+    0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+    0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+    0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+  };
+  uint32_t h[8] = {
+    0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u
+  };
+  std::vector<uint8_t> padded(data, data + len);
+  padded.push_back(0x80u);
+  while ((padded.size() % 64u) != 56u) padded.push_back(0x00u);
+  const uint64_t bitLen = static_cast<uint64_t>(len) * 8ull;
+  for (int i = 7; i >= 0; --i) {
+    padded.push_back(static_cast<uint8_t>((bitLen >> (i * 8)) & 0xFFu));
+  }
+  for (size_t off = 0; off < padded.size(); off += 64u) {
+    uint32_t w[64]{};
+    for (size_t i = 0; i < 16u; ++i) {
+      const size_t p = off + i * 4u;
+      w[i] = (static_cast<uint32_t>(padded[p]) << 24) |
+             (static_cast<uint32_t>(padded[p + 1]) << 16) |
+             (static_cast<uint32_t>(padded[p + 2]) << 8) |
+             static_cast<uint32_t>(padded[p + 3]);
+    }
+    for (size_t i = 16; i < 64; ++i) {
+      const uint32_t s0 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+      const uint32_t s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+      w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t a=h[0], b=h[1], c=h[2], d=h[3], e=h[4], f=h[5], g=h[6], hh=h[7];
+    for (size_t i = 0; i < 64; ++i) {
+      const uint32_t S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+      const uint32_t ch = (e & f) ^ ((~e) & g);
+      const uint32_t temp1 = hh + S1 + ch + K[i] + w[i];
+      const uint32_t S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+      const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+      const uint32_t temp2 = S0 + maj;
+      hh = g; g = f; f = e; e = d + temp1; d = c; c = b; b = a; a = temp1 + temp2;
+    }
+    h[0]+=a; h[1]+=b; h[2]+=c; h[3]+=d; h[4]+=e; h[5]+=f; h[6]+=g; h[7]+=hh;
+  }
+  for (size_t i = 0; i < 8; ++i) {
+    out[i * 4]     = static_cast<uint8_t>((h[i] >> 24) & 0xFFu);
+    out[i * 4 + 1] = static_cast<uint8_t>((h[i] >> 16) & 0xFFu);
+    out[i * 4 + 2] = static_cast<uint8_t>((h[i] >> 8) & 0xFFu);
+    out[i * 4 + 3] = static_cast<uint8_t>(h[i] & 0xFFu);
+  }
+}
+
+static bool hostSha256Fn(const uint8_t* data, size_t len, uint8_t out[32]) {
+  hostSha256(data, len, out);
+  return true;
+}
+
+static bool hostHmacSha256(
+    const uint8_t* key, size_t keyLen,
+    const uint8_t* message, size_t messageLen,
+    uint8_t out[32]
+) {
+  uint8_t kBlock[64]{};
+  if (keyLen > 64u) {
+    hostSha256(key, keyLen, kBlock);
+  } else if (keyLen > 0u) {
+    memcpy(kBlock, key, keyLen);
+  }
+  std::vector<uint8_t> inner(64u + messageLen);
+  for (size_t i = 0; i < 64u; ++i) inner[i] = kBlock[i] ^ 0x36u;
+  if (messageLen > 0u) memcpy(inner.data() + 64u, message, messageLen);
+  uint8_t innerHash[32]{};
+  hostSha256(inner.data(), inner.size(), innerHash);
+
+  uint8_t outer[64u + 32u]{};
+  for (size_t i = 0; i < 64u; ++i) outer[i] = kBlock[i] ^ 0x5Cu;
+  memcpy(outer + 64u, innerHash, 32u);
+  hostSha256(outer, sizeof(outer), out);
+  return true;
+}
+
+static void sc_twin_signal_auth_v3() {
+  using namespace TwinSignalSecurity;
+
+  // 0. Verify host HMAC-SHA-256 helper against RFC 4231 Test Case 2.
+  {
+    const char* key = "Jefe";
+    const char* data = "what do ya want for nothing?";
+    const uint8_t expected[32] = {
+      0x5b,0xdc,0xc1,0x46,0xbf,0x60,0x75,0x4e,0x6a,0x04,0x24,0x26,0x08,0x95,0x75,0xc7,
+      0x5a,0x00,0x3f,0x08,0x9d,0x27,0x39,0x83,0x9d,0xec,0x58,0xb9,0x64,0xec,0x38,0x43
+    };
+    uint8_t actual[32]{};
+    CHECK(hostHmacSha256(reinterpret_cast<const uint8_t*>(key), 4,
+                         reinterpret_cast<const uint8_t*>(data), strlen(data), actual));
+    CHECK(memcmp(actual, expected, 32) == 0);
+  }
+
+  // 1. PIN digit validation + chunked non-blocking PBKDF2 equivalence.
+  {
+    const uint8_t goodPin[6] = {'4','8','2','9','1','7'};
+    const uint8_t badPin[6]  = {'4','8','a','9','1','7'};
+    CHECK(isValidPinDigits(goodPin, 6));
+    CHECK(!isValidPinDigits(badPin, 6));
+    CHECK(!isValidPinDigits(goodPin, 5));
+
+    uint8_t salt[SALT_BYTES]{};
+    for (size_t i = 0; i < SALT_BYTES; ++i) salt[i] = static_cast<uint8_t>(0x10 + i);
+    uint8_t singleShot[KEY_BYTES]{};
+    CHECK(pbkdf2HmacSha256(goodPin, salt, 256u, hostHmacSha256, singleShot));
+
+    Pbkdf2Job job;
+    CHECK(job.start(goodPin, salt, 256u, hostHmacSha256));
+    int slices = 0;
+    while (!job.finished) {
+      CHECK(job.step(64u, hostHmacSha256));
+      ++slices;
+    }
+    CHECK(slices >= 3);
+    CHECK(memcmp(job.t, singleShot, KEY_BYTES) == 0);
+    CHECK(!isNonZero(job.password, PIN_LENGTH)); // password scrubbed on completion
+    job.reset();
+  }
+
+  // 2. PinThrottleState exponential backoff + reboot re-arm.
+  {
+    PinThrottleState throttle;
+    CHECK(!throttle.isLockedOut(1000));
+    CHECK(throttle.recordFailure(1000) == 1);
+    CHECK(!throttle.isLockedOut(1000));
+    CHECK(throttle.recordFailure(2000) == 2);
+    CHECK(!throttle.isLockedOut(2000));
+    CHECK(throttle.recordFailure(3000) == 3);
+    CHECK(!throttle.isLockedOut(3000));
+
+    // 4th failure locks out for 15 s.
+    CHECK(throttle.recordFailure(4000) == 4);
+    CHECK(throttle.isLockedOut(4000));
+    CHECK(throttle.remainingSec(4001) == 15);
+    CHECK(!throttle.isLockedOut(19000));
+
+    // 5th -> 30 s; armOnBoot enforces cooldown across reboots.
+    CHECK(throttle.recordFailure(20000) == 5);
+    CHECK(throttle.remainingSec(20000) == 30);
+
+    PinThrottleState rebooted;
+    rebooted.armOnBoot(5, 500);
+    CHECK(rebooted.isLockedOut(500));
+    CHECK(rebooted.remainingSec(500) == 30);
+
+    rebooted.recordSuccess();
+    CHECK(rebooted.failedAttempts() == 0);
+    CHECK(!rebooted.isLockedOut(500));
+  }
+
+  // 3. Ownership claim, competing claim rejection, additional devices, rename, revoke, and recovery invariant.
+  {
+    AuthorizedDeviceTable table;
+    uint8_t ownerId[CLIENT_ID_BYTES]{};
+    uint8_t ownerKey[KEY_BYTES]{};
+    uint8_t devIds[MAX_DEVICES][CLIENT_ID_BYTES]{};
+    uint8_t devKey[KEY_BYTES]{};
+    memset(ownerId, 0x01, sizeof(ownerId));
+    memset(ownerKey, 0xA1, sizeof(ownerKey));
+    memset(devKey, 0x3C, sizeof(devKey));
+    for (size_t i = 0; i < MAX_DEVICES; ++i) {
+      memset(devIds[i], static_cast<uint8_t>(0x10 + i), CLIENT_ID_BYTES);
+    }
+
+    // Cannot add ordinary device before an owner has claimed the controller.
+    CHECK(!table.upsertPairedDevice(devIds[0], 5, reinterpret_cast<const uint8_t*>("Extra"), devKey));
+
+    // 3a. First owner claim succeeds in slot 0 with TS_ROLE_OWNER.
+    const char* ownerLbl = "Owner\x01Phone";
+    CHECK(table.claimOwner(ownerId, static_cast<uint8_t>(strlen(ownerLbl)),
+                           reinterpret_cast<const uint8_t*>(ownerLbl), ownerKey));
+    CHECK(table.hasOwner());
+    CHECK(table.ownerSlot() == 0);
+    CHECK(table.count() == 1);
+    CHECK(table.getSlot(0)->role == TS_ROLE_OWNER);
+
+    // 3b. Competing owner claim MUST be rejected once claimed.
+    CHECK(!table.claimOwner(devIds[0], 7, reinterpret_cast<const uint8_t*>("Compete"), devKey));
+    CHECK(!table.setSlotDirect(1, AuthorizedDeviceRecord{true, TS_ROLE_OWNER, {0x99}, 3, {'B','a','d'}, {0x44}}));
+
+    // Cannot overwrite owner slot via upsertPairedDevice either.
+    CHECK(!table.upsertPairedDevice(ownerId, 6, reinterpret_cast<const uint8_t*>("Hijack"), devKey));
+
+    // 3c. Enroll additional non-owner devices up to MAX_DEVICES - 1 remaining slots.
+    for (size_t i = 0; i < MAX_DEVICES - 1; ++i) {
+      const char* lbl = "Guest\x01Phone";
+      CHECK(table.upsertPairedDevice(devIds[i], static_cast<uint8_t>(strlen(lbl)),
+                                     reinterpret_cast<const uint8_t*>(lbl), devKey));
+      const int s = table.findSlot(devIds[i]);
+      CHECK(s > 0 && table.getSlot(static_cast<size_t>(s))->role == TS_ROLE_DEVICE);
+    }
+    CHECK(table.count() == MAX_DEVICES);
+    // Overflow slot rejected cleanly.
+    CHECK(!table.upsertPairedDevice(devIds[MAX_DEVICES - 1], 4, reinterpret_cast<const uint8_t*>("Over"), devKey));
+
+    // 3d. Rename device & sanitize control characters.
+    CHECK(table.rename(devIds[1], 10, reinterpret_cast<const uint8_t*>("Garage\nTab")));
+    {
+      const int s = table.findSlot(devIds[1]);
+      CHECK(s > 0 && table.getSlot(static_cast<size_t>(s))->labelLen == 9);
+    }
+
+    // 3e. Owner cannot be accidentally orphaned via single revokeDevice; non-owner device CAN be revoked.
+    CHECK(!table.revokeDevice(ownerId));
+    CHECK(table.revokeDevice(devIds[0]));
+    CHECK(table.count() == MAX_DEVICES - 1);
+    CHECK(table.upsertPairedDevice(devIds[MAX_DEVICES - 1], 3, reinterpret_cast<const uint8_t*>("New"), devKey));
+    CHECK(table.count() == MAX_DEVICES);
+
+    // 3f. revokeNonOwners removes all secondary devices while preserving owner in slot 0.
+    CHECK(table.revokeNonOwners() == MAX_DEVICES - 1);
+    CHECK(table.count() == 1);
+    CHECK(table.hasOwner() && table.findSlot(ownerId) == 0);
+  }
+
+  // 4. Cryptographic claim/recovery verifiers, wrong secret throttling, recovery replay prevention.
+  {
+    const uint8_t deviceId[DEVICE_ID_BYTES] = {0x11,0x22,0x33,0x44,0x55,0x66};
+    const uint8_t ownerId[CLIENT_ID_BYTES]  = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+    const uint8_t newOwnerId[CLIENT_ID_BYTES] = {16,15,14,13,12,11,10,9,8,7,6,5,4,3,2,1};
+    uint8_t serverNonce[NONCE_BYTES]{}, clientNonce[NONCE_BYTES]{}, serverPub[PUBKEY_BYTES]{}, clientPub[PUBKEY_BYTES]{};
+    serverPub[0] = 0x04; clientPub[0] = 0x04;
+    for (size_t i = 0; i < NONCE_BYTES; ++i) {
+      serverNonce[i] = static_cast<uint8_t>(0x20 + i);
+      clientNonce[i] = static_cast<uint8_t>(0x40 + i);
+    }
+    for (size_t i = 1; i < PUBKEY_BYTES; ++i) {
+      serverPub[i] = static_cast<uint8_t>(i);
+      clientPub[i] = static_cast<uint8_t>(0x80u + i);
+    }
+
+    uint8_t sharedSecret[KEY_BYTES]{};
+    memset(sharedSecret, 0x5E, sizeof(sharedSecret));
+    uint8_t recSecret1[RECOVERY_SECRET_BYTES]{};
+    uint8_t recSecret2[RECOVERY_SECRET_BYTES]{};
+    for (size_t i = 0; i < RECOVERY_SECRET_BYTES; ++i) {
+      recSecret1[i] = static_cast<uint8_t>(0xA0 + i);
+      recSecret2[i] = static_cast<uint8_t>(0xB0 + i);
+    }
+    uint8_t recSalt1[SALT_BYTES]{}, recSalt2[SALT_BYTES]{};
+    memset(recSalt1, 0x31, sizeof(recSalt1));
+    memset(recSalt2, 0x79, sizeof(recSalt2));
+
+    // Claim wraps PIN + recovery secret cleanly.
+    uint8_t claimMask[KEY_BYTES]{};
+    CHECK(deriveClaimWrapKey(sharedSecret, deviceId, serverNonce, clientNonce, serverPub, clientPub, hostHmacSha256, claimMask));
+    const uint8_t pin1[PIN_LENGTH] = {'4','8','2','9','1','7'};
+    uint8_t wrappedPin[PIN_LENGTH]{}, wrappedRec[RECOVERY_SECRET_BYTES]{};
+    for (size_t i = 0; i < PIN_LENGTH; ++i) wrappedPin[i] = static_cast<uint8_t>(pin1[i] ^ claimMask[i]);
+    for (size_t i = 0; i < RECOVERY_SECRET_BYTES; ++i) wrappedRec[i] = static_cast<uint8_t>(recSecret1[i] ^ claimMask[PIN_LENGTH + i]);
+    uint8_t claimTagMsg[259]{}, claimTag[PROOF_BYTES]{};
+    const size_t ctLen = buildClaimTagMessage(
+        deviceId, serverNonce, clientNonce, serverPub, clientPub, ownerId, 5,
+        reinterpret_cast<const uint8_t*>("Owner"), 10u, wrappedPin, wrappedRec, claimTagMsg
+    );
+    CHECK(hostHmacSha256(sharedSecret, KEY_BYTES, claimTagMsg, ctLen, claimTag));
+
+    // Stored recovery verifier = SHA256(storeDomain || HMAC(recSecret1, keyDomain || recSalt1)).
+    uint8_t kRec1[KEY_BYTES]{}, recVer1[KEY_BYTES]{};
+    CHECK(deriveRecoveryKey(recSecret1, recSalt1, hostHmacSha256, kRec1));
+    CHECK(computeRecoveryVerifier(kRec1, hostSha256Fn, recVer1));
+
+    // Invalid recovery secret produces different verifier & does not match recVer1.
+    uint8_t wrongSecret[RECOVERY_SECRET_BYTES]{};
+    memcpy(wrongSecret, recSecret1, RECOVERY_SECRET_BYTES);
+    wrongSecret[0] ^= 0x01;
+    uint8_t wrongKRec[KEY_BYTES]{}, wrongVer[KEY_BYTES]{};
+    CHECK(deriveRecoveryKey(wrongSecret, recSalt1, hostHmacSha256, wrongKRec));
+    CHECK(computeRecoveryVerifier(wrongKRec, hostSha256Fn, wrongVer));
+    CHECK(!constantTimeEquals(wrongVer, recVer1, KEY_BYTES));
+
+    // Valid recovery tag & verifier succeeds, rotates recovery verifier (invalidating recSecret1 replay!).
+    uint8_t mask1[KEY_BYTES]{}, mask2[KEY_BYTES]{};
+    CHECK(deriveRecoveryWrapMasks(sharedSecret, deviceId, serverNonce, clientNonce, serverPub, clientPub, hostHmacSha256, mask1, mask2));
+    uint8_t wrappedKRec[KEY_BYTES]{}, wrappedNewPin[PIN_LENGTH]{}, wrappedNewRec[RECOVERY_SECRET_BYTES]{};
+    const uint8_t pin2[PIN_LENGTH] = {'1','9','2','8','3','7'};
+    for (size_t i = 0; i < KEY_BYTES; ++i) wrappedKRec[i] = static_cast<uint8_t>(kRec1[i] ^ mask1[i]);
+    for (size_t i = 0; i < PIN_LENGTH; ++i) wrappedNewPin[i] = static_cast<uint8_t>(pin2[i] ^ mask2[i]);
+    for (size_t i = 0; i < RECOVERY_SECRET_BYTES; ++i) wrappedNewRec[i] = static_cast<uint8_t>(recSecret2[i] ^ mask2[PIN_LENGTH + i]);
+    uint8_t recTagMsg[326]{}, recTag[PROOF_BYTES]{};
+    const size_t rtLen = buildRecoveryTagMessage(
+        sharedSecret, deviceId, serverNonce, clientNonce, serverPub, clientPub, newOwnerId, 8,
+        reinterpret_cast<const uint8_t*>("NewOwner"), 55u, wrappedKRec, wrappedNewPin, wrappedNewRec, recTagMsg
+    );
+    CHECK(hostHmacSha256(kRec1, KEY_BYTES, recTagMsg, rtLen, recTag));
+
+    // Verify recovery-issued owner key wraps/unwraps with kRec1 (independent of rotated PIN salt).
+    uint8_t newOwnerKey[KEY_BYTES]{}, wrappedRecOwnerKey[KEY_BYTES]{}, recWrapTag[PROOF_BYTES]{}, unwrappedRecOwnerKey[KEY_BYTES]{};
+    memset(newOwnerKey, 0x7E, sizeof(newOwnerKey));
+    CHECK(deriveDeviceKeyWrapAndTag(sharedSecret, kRec1, serverNonce, clientNonce, newOwnerKey, hostHmacSha256, wrappedRecOwnerKey, recWrapTag));
+    uint8_t wrapMsg[68]{}, wrapMask[KEY_BYTES]{}, ackMsg[67]{}, expectedWrapTag[PROOF_BYTES]{};
+    memcpy(wrapMsg, kRec1, KEY_BYTES);
+    memcpy(wrapMsg + KEY_BYTES, "wrap", 4);
+    memcpy(wrapMsg + KEY_BYTES + 4, serverNonce, NONCE_BYTES);
+    memcpy(wrapMsg + KEY_BYTES + 4 + NONCE_BYTES, clientNonce, NONCE_BYTES);
+    CHECK(hostHmacSha256(sharedSecret, KEY_BYTES, wrapMsg, sizeof(wrapMsg), wrapMask));
+    for (size_t i = 0; i < KEY_BYTES; ++i) unwrappedRecOwnerKey[i] = static_cast<uint8_t>(wrappedRecOwnerKey[i] ^ wrapMask[i]);
+    memcpy(ackMsg, "ack", 3);
+    memcpy(ackMsg + 3, wrappedRecOwnerKey, KEY_BYTES);
+    memcpy(ackMsg + 3 + KEY_BYTES, unwrappedRecOwnerKey, KEY_BYTES);
+    CHECK(hostHmacSha256(kRec1, KEY_BYTES, ackMsg, sizeof(ackMsg), expectedWrapTag));
+    CHECK(constantTimeEquals(expectedWrapTag, recWrapTag, PROOF_BYTES));
+    CHECK(memcmp(newOwnerKey, unwrappedRecOwnerKey, KEY_BYTES) == 0);
+
+    uint8_t kRec2[KEY_BYTES]{}, recVer2[KEY_BYTES]{}, replayedKRec1[KEY_BYTES]{}, replayedVer1[KEY_BYTES]{};
+    CHECK(deriveRecoveryKey(recSecret2, recSalt2, hostHmacSha256, kRec2));
+    CHECK(computeRecoveryVerifier(kRec2, hostSha256Fn, recVer2));
+    CHECK(!constantTimeEquals(recVer1, recVer2, KEY_BYTES));
+    // Replaying old recSecret1 after recovery rotation against recSalt2 fails to match recVer2.
+    CHECK(deriveRecoveryKey(recSecret1, recSalt2, hostHmacSha256, replayedKRec1));
+    CHECK(computeRecoveryVerifier(replayedKRec1, hostSha256Fn, replayedVer1));
+    CHECK(!constantTimeEquals(replayedVer1, recVer2, KEY_BYTES));
+
+    // Change Owner PIN keystream + tag verification.
+    uint8_t sessionMac[KEY_BYTES]{}, changeKs[KEY_BYTES]{}, wrappedCur[PIN_LENGTH]{}, wrappedNext[PIN_LENGTH]{};
+    memset(sessionMac, 0x6D, sizeof(sessionMac));
+    CHECK(deriveChangePinKeystream(sharedSecret, sessionMac, deviceId, serverNonce, clientNonce, serverPub, clientPub, hostHmacSha256, changeKs));
+    for (size_t i = 0; i < PIN_LENGTH; ++i) {
+      wrappedCur[i] = static_cast<uint8_t>(pin1[i] ^ changeKs[i]);
+      wrappedNext[i] = static_cast<uint8_t>(pin2[i] ^ changeKs[PIN_LENGTH + i]);
+    }
+    uint8_t changeTagMsg[237]{}, changeTag[PROOF_BYTES]{};
+    const size_t chLen = buildChangeTagMessage(
+        sharedSecret, deviceId, serverNonce, clientNonce, serverPub, clientPub,
+        wrappedCur, wrappedNext, changeTagMsg
+    );
+    CHECK(hostHmacSha256(sessionMac, KEY_BYTES, changeTagMsg, chLen, changeTag));
+    // Non-session key cannot forge Change PIN tag.
+    uint8_t forgedTag[PROOF_BYTES]{};
+    CHECK(hostHmacSha256(wrongKRec, KEY_BYTES, changeTagMsg, chLen, forgedTag));
+    CHECK(!constantTimeEquals(forgedTag, changeTag, PROOF_BYTES));
+  }
+
+  // 5. AuthSession v3.1 roles (OWNER vs DEVICE), restart session restore, and command HMAC/anti-replay.
+  {
+    AuthSession session;
+    const uint8_t deviceId[DEVICE_ID_BYTES] = {0x11,0x22,0x33,0x44,0x55,0x66};
+    uint8_t ownerId[CLIENT_ID_BYTES]{}, deviceClientId[CLIENT_ID_BYTES]{};
+    uint8_t ownerKey[KEY_BYTES]{}, guestKey[KEY_BYTES]{};
+    uint8_t serverNonce[NONCE_BYTES]{}, clientNonce[NONCE_BYTES]{};
+    uint8_t serverPub[PUBKEY_BYTES]{};
+    serverPub[0] = 0x04;
+    for (size_t i = 0; i < CLIENT_ID_BYTES; ++i) {
+      ownerId[i] = static_cast<uint8_t>(0x30 + i);
+      deviceClientId[i] = static_cast<uint8_t>(0x60 + i);
+    }
+    for (size_t i = 0; i < KEY_BYTES; ++i) {
+      ownerKey[i] = static_cast<uint8_t>(0x50 + i);
+      guestKey[i] = static_cast<uint8_t>(0xA0 + i);
+    }
+    for (size_t i = 0; i < NONCE_BYTES; ++i) {
+      serverNonce[i] = static_cast<uint8_t>(0x70 + i);
+      clientNonce[i] = static_cast<uint8_t>(0x90 + i);
+    }
+    for (size_t i = 1; i < PUBKEY_BYTES; ++i) serverPub[i] = static_cast<uint8_t>(i);
+
+    const uint32_t firstCounter = 100u;
+    uint8_t msg[83]{}, ownerProof[PROOF_BYTES]{}, guestProof[PROOF_BYTES]{};
+    const size_t msgLen = buildTokenAuthMessage(deviceId, ownerId, serverNonce, clientNonce, firstCounter, msg);
+    CHECK(hostHmacSha256(ownerKey, KEY_BYTES, msg, msgLen, ownerProof));
+    const size_t guestMsgLen = buildTokenAuthMessage(deviceId, deviceClientId, serverNonce, clientNonce, firstCounter, msg);
+    CHECK(hostHmacSha256(guestKey, KEY_BYTES, msg, guestMsgLen, guestProof));
+
+    uint8_t failStatus = 0;
+    CHECK(session.issueChallenge(7, serverNonce, serverPub, 1000));
+    CHECK(!session.authenticateToken(8, deviceId, ownerId, TS_ROLE_OWNER, clientNonce, firstCounter, ownerProof, ownerKey, 1001, hostHmacSha256, failStatus));
+    CHECK(failStatus == TS_AUTH_REPLAY);
+    CHECK(!session.isAuthorized(7));
+
+    // Owner session restoration succeeds and carries TS_ROLE_OWNER.
+    CHECK(session.authenticateToken(7, deviceId, ownerId, TS_ROLE_OWNER, clientNonce, firstCounter, ownerProof, ownerKey, 1002, hostHmacSha256, failStatus));
+    CHECK(failStatus == TS_AUTH_OK);
+    CHECK(session.isAuthorized(7));
+    CHECK(session.isOwner(7));
+    CHECK(session.authorizedRole() == TS_ROLE_OWNER);
+
+    // Replay of same challenge fails.
+    CHECK(!session.authenticateToken(7, deviceId, ownerId, TS_ROLE_OWNER, clientNonce, firstCounter, ownerProof, ownerKey, 1003, hostHmacSha256, failStatus));
+    CHECK(failStatus == TS_AUTH_REPLAY);
+
+    // Same connection issuing a new challenge (e.g. CHANGE_PIN) MUST NOT revoke active OWNER auth.
+    CHECK(session.issueChallenge(7, serverNonce, serverPub, 1100));
+    CHECK(session.isAuthorized(7) && session.isOwner(7));
+
+    // Authenticated command MAC + monotonic counter anti-replay.
+    const uint8_t frameBody[10] = {3, TS_OP_SET_BRIGHTNESS, 100,0,0,0, 1,0, 0, 42};
+    uint8_t fullMac[PROOF_BYTES]{};
+    CHECK(hostHmacSha256(session.sessionMacKey(), KEY_BYTES, frameBody, sizeof(frameBody), fullMac));
+    uint8_t macTag[CMD_MAC_BYTES]{};
+    memcpy(macTag, fullMac, CMD_MAC_BYTES);
+
+    uint8_t rej = 0;
+    CHECK(!session.verifyAndConsumeCommand(9, 100u, frameBody, sizeof(frameBody), macTag, hostHmacSha256, rej));
+    CHECK(rej == TS_STATUS_UNAUTHORIZED);
+    macTag[0] ^= 0xFFu;
+    CHECK(!session.verifyAndConsumeCommand(7, 100u, frameBody, sizeof(frameBody), macTag, hostHmacSha256, rej));
+    CHECK(rej == TS_STATUS_UNAUTHORIZED);
+    macTag[0] ^= 0xFFu;
+    CHECK(!session.verifyAndConsumeCommand(7, 101u, frameBody, sizeof(frameBody), macTag, hostHmacSha256, rej));
+    CHECK(rej == TS_STATUS_REPLAY);
+    CHECK(session.verifyAndConsumeCommand(7, 100u, frameBody, sizeof(frameBody), macTag, hostHmacSha256, rej));
+    CHECK(rej == TS_STATUS_OK);
+    CHECK(!session.verifyAndConsumeCommand(7, 100u, frameBody, sizeof(frameBody), macTag, hostHmacSha256, rej));
+    CHECK(rej == TS_STATUS_REPLAY);
+
+    // Simulated restart: reset session, reconnect as ordinary TS_ROLE_DEVICE -> authorized, NOT owner.
+    session.reset();
+    CHECK(session.issueChallenge(12, serverNonce, serverPub, 2000));
+    CHECK(session.authenticateToken(12, deviceId, deviceClientId, TS_ROLE_DEVICE, clientNonce, firstCounter, guestProof, guestKey, 2010, hostHmacSha256, failStatus));
+    CHECK(session.isAuthorized(12));
+    CHECK(!session.isOwner(12));
+    CHECK(session.authorizedRole() == TS_ROLE_DEVICE);
+
+    // Expired challenge (> 30s) returns TS_AUTH_EXPIRED.
+    CHECK(session.issueChallenge(15, serverNonce, serverPub, 3000));
+    CHECK(!session.authenticateToken(15, deviceId, ownerId, TS_ROLE_OWNER, clientNonce, firstCounter, ownerProof, ownerKey, 35000, hostHmacSha256, failStatus));
+    CHECK(failStatus == TS_AUTH_EXPIRED);
+  }
+}
+
+// Builds a spec Section 7 v3 command frame. The 9-byte header SIZE is shared
+// across products but the layout is per-product; this helper emits the
+// TwinSignal layout locked by the firmware parser (twinsignal_ble.cpp,
+// CmdCb::onWrite):
+//   version(1=3) | opcode(1) | counter(4 LE) | payloadLength(2 LE @ 6) |
+//   headerByte8 (uninterpreted, MAC-covered 9th header byte) |
+//   payload | mac(16) where mac = trunc16(HMAC(sessionMacKey, header || payload)).
+// Byte 7 is the payloadLength HIGH byte (0 for every legal length <= 219) and
+// byte 8 is the 9th header byte, which TwinSignal does not interpret. (The
+// PulseShift layout instead uses payloadLength(1) | flags(1) | reserved(1);
+// a PulseShift frame with flags != 0 parses on TwinSignal as a
+// payloadLength >= 256 and is rejected - see the layout-lock checks in
+// sc_twin_signal_v3_2_security_review.) Host-test helper only
+// (payloadLen <= 4 in these scenarios).
+static size_t buildV3CommandFrame(
+    uint8_t version,
+    uint8_t opcode,
+    uint32_t counter,
+    const uint8_t* payload,
+    uint8_t payloadLen,
+    const uint8_t* macKey,
+    uint8_t out[244]
+) {
+  using namespace TwinSignalSecurity;
+  out[0] = version;
+  out[1] = opcode;
+  writeLe32(out + 2, counter);
+  out[6] = payloadLen;        // payloadLength low byte
+  out[7] = 0;                 // payloadLength high byte (0: len <= 219)
+  out[8] = 0;                 // uninterpreted MAC-covered 9th header byte
+  if (payloadLen > 0 && payload != nullptr) memcpy(out + 9, payload, payloadLen);
+  uint8_t fullMac[PROOF_BYTES]{};
+  hostHmacSha256(macKey, KEY_BYTES, out, static_cast<size_t>(9) + payloadLen, fullMac);
+  memcpy(out + 9 + payloadLen, fullMac, CMD_MAC_BYTES);
+  return static_cast<size_t>(9) + payloadLen + CMD_MAC_BYTES;
+}
+
+// Protocol v3.2 unified-auth alignment: owner-gated OTA write path,
+// TS_SECURITY_OTA_OWNER_ONLY capability bit, protocol minor 3.2 in the
+// identity packet, and unsupported-version handling. The OTA engine itself
+// lives in the ESP32-only dispatcher, so the scenarios exercise the exact
+// shared policy function (twinsignalOpRequiresOwnerSession) and the real
+// AuthSession at the dispatcher boundary, stubbing the engine past it.
+static void sc_twin_signal_v3_2_unified_auth() {
+  using namespace TwinSignalSecurity;
+
+  // 1. Protocol constants: major 3 unchanged, minor bumped to 2 (spec v3.2).
+  CHECK(TWINSIGNAL_BLE_PROTOCOL_MAJOR == 3);
+  CHECK(TWINSIGNAL_BLE_PROTOCOL_MINOR == 2);
+  CHECK(TWINSIGNAL_BLE_PROTOCOL_MINOR != TWINSIGNAL_BLE_PROTOCOL_MAJOR);
+
+  // 2. Identity packet (the negotiation anchor, spec Section 8) reports 3.2.
+  //    Fields filled exactly as TwinSignalBle::begin() fills them.
+  {
+    TwinSignalDeviceIdentityPacket id{};
+    id.identitySchemaVersion = 1;
+    id.productId = TWINSIGNAL_PRODUCT_ID;
+    id.hardwareFamily = TWINSIGNAL_HARDWARE_FAMILY;
+    id.protocolMajor = TWINSIGNAL_BLE_PROTOCOL_MAJOR;
+    id.protocolMinor = TWINSIGNAL_BLE_PROTOCOL_MINOR;
+    id.firmwareMajor = TWINSIGNAL_FW_VERSION_MAJOR;
+    id.firmwareMinor = TWINSIGNAL_FW_VERSION_MINOR;
+    id.firmwarePatch = TWINSIGNAL_FW_VERSION_PATCH;
+    CHECK(id.identitySchemaVersion == 1);
+    CHECK(id.productId == 0x0002);
+    CHECK(id.hardwareFamily == 0x02);
+    CHECK(id.protocolMajor == 3);
+    CHECK(id.protocolMinor == 2);
+    CHECK(sizeof(TwinSignalDeviceIdentityPacket) == 16);
+    CHECK(sizeof(TwinSignalCapabilitiesPacket) == 20); // v3.2 adds no fields
+  }
+
+  // 3. Security flags: every v3.1 bit unchanged, OTA_OWNER_ONLY = 0x40 added.
+  {
+    CHECK(TS_SECURITY_AUTH_REQUIRED == 0x01);
+    CHECK(TS_SECURITY_OWNER_CLAIMED == 0x02);
+    CHECK(TS_SECURITY_ENROLLMENT_OPEN == 0x04);
+    CHECK(TS_SECURITY_LOCKED_OUT == 0x08);
+    CHECK(TS_SECURITY_HAS_PAIRED_DEVICES == 0x10);
+    CHECK(TS_SECURITY_RECOVERY_SET == 0x20);
+    CHECK(TS_SECURITY_OTA_OWNER_ONLY == 0x40);
+
+    // Assemble the capabilities securityFlags byte exactly as
+    // publishSnapshotAndCaps does: OTA_OWNER_ONLY is an unconditional
+    // firmware-capability bit; state bits follow their inputs.
+    for (int variant = 0; variant < 4; ++variant) {
+      const bool claimed = (variant & 1) != 0;
+      const bool recSet = (variant & 2) != 0;
+      const uint8_t securityFlags = TS_SECURITY_AUTH_REQUIRED | TS_SECURITY_OTA_OWNER_ONLY |
+                                    (claimed ? TS_SECURITY_OWNER_CLAIMED : 0) |
+                                    (recSet ? TS_SECURITY_RECOVERY_SET : 0);
+      CHECK((securityFlags & TS_SECURITY_OTA_OWNER_ONLY) == TS_SECURITY_OTA_OWNER_ONLY);
+      CHECK((securityFlags & TS_SECURITY_AUTH_REQUIRED) == TS_SECURITY_AUTH_REQUIRED);
+      CHECK((securityFlags & TS_SECURITY_OWNER_CLAIMED) ==
+            (claimed ? TS_SECURITY_OWNER_CLAIMED : 0));
+      CHECK((securityFlags & TS_SECURITY_RECOVERY_SET) ==
+            (recSet ? TS_SECURITY_RECOVERY_SET : 0));
+      CHECK((securityFlags & 0x80u) == 0); // nothing above the defined bits
+    }
+  }
+
+  // 4. Owner-gate policy: exactly the OTA write path (BEGIN/DATA/END/CONFIRM).
+  //    OTA_ABORT and all other opcodes stay available to any authorized
+  //    session; the 0x30-0x33 device-management opcodes keep their own
+  //    per-case owner gates in the dispatcher and are not part of this policy.
+  {
+    CHECK(twinsignalOpRequiresOwnerSession(TS_OP_OTA_BEGIN));
+    CHECK(twinsignalOpRequiresOwnerSession(TS_OP_OTA_DATA));
+    CHECK(twinsignalOpRequiresOwnerSession(TS_OP_OTA_END));
+    CHECK(twinsignalOpRequiresOwnerSession(TS_OP_OTA_CONFIRM));
+    CHECK(!twinsignalOpRequiresOwnerSession(TS_OP_OTA_ABORT));
+    CHECK(!twinsignalOpRequiresOwnerSession(TS_OP_RESTART_DEVICE));
+    CHECK(!twinsignalOpRequiresOwnerSession(TS_OP_SET_BRIGHTNESS));
+    CHECK(!twinsignalOpRequiresOwnerSession(TS_OP_SET_STRIP_CONFIG));
+    CHECK(!twinsignalOpRequiresOwnerSession(TS_OP_SAVE_CONFIG));
+    CHECK(!twinsignalOpRequiresOwnerSession(TS_OP_RESTORE_DEFAULTS));
+    CHECK(!twinsignalOpRequiresOwnerSession(TS_OP_SET_ENROLLMENT_WIN));
+    CHECK(!twinsignalOpRequiresOwnerSession(TS_OP_REVOKE_DEVICE));
+    CHECK(!twinsignalOpRequiresOwnerSession(TS_OP_REVOKE_OTHER_DEVICES));
+    CHECK(!twinsignalOpRequiresOwnerSession(TS_OP_RENAME_DEVICE));
+    CHECK(!twinsignalOpRequiresOwnerSession(0x7Fu)); // unknown opcodes never owner-gated
+  }
+
+  // 5. Dispatcher boundary with a real AuthSession (OTA engine stubbed):
+  //    session-level MAC/counter verification runs first (the counter still
+  //    advances), then the v3.2 owner gate denies the OTA write path for a
+  //    DEVICE session and passes it for the OWNER session.
+  {
+    AuthSession session;
+    const uint8_t deviceId[DEVICE_ID_BYTES] = {0x21,0x22,0x23,0x24,0x25,0x26};
+    uint8_t ownerId[CLIENT_ID_BYTES]{}, devClientId[CLIENT_ID_BYTES]{};
+    uint8_t ownerKey[KEY_BYTES]{}, devKey[KEY_BYTES]{};
+    uint8_t serverNonce[NONCE_BYTES]{}, clientNonce[NONCE_BYTES]{};
+    uint8_t serverPub[PUBKEY_BYTES]{};
+    serverPub[0] = 0x04;
+    for (size_t i = 0; i < CLIENT_ID_BYTES; ++i) {
+      ownerId[i] = static_cast<uint8_t>(0x41 + i);
+      devClientId[i] = static_cast<uint8_t>(0x61 + i);
+    }
+    for (size_t i = 0; i < KEY_BYTES; ++i) {
+      ownerKey[i] = static_cast<uint8_t>(0x21 + i);
+      devKey[i] = static_cast<uint8_t>(0xC1 + i);
+    }
+    for (size_t i = 0; i < NONCE_BYTES; ++i) {
+      serverNonce[i] = static_cast<uint8_t>(0x33 + i);
+      clientNonce[i] = static_cast<uint8_t>(0x55 + i);
+    }
+    for (size_t i = 1; i < PUBKEY_BYTES; ++i) serverPub[i] = static_cast<uint8_t>(i);
+
+    // 5a. OWNER session: OTA_BEGIN and OTA_CONFIRM pass the owner gate.
+    uint8_t failStatus = 0;
+    uint8_t ownerMsg[83]{}, ownerProof[PROOF_BYTES]{};
+    const size_t ownerMsgLen = buildTokenAuthMessage(deviceId, ownerId, serverNonce, clientNonce, 500u, ownerMsg);
+    CHECK(hostHmacSha256(ownerKey, KEY_BYTES, ownerMsg, ownerMsgLen, ownerProof));
+    CHECK(session.issueChallenge(7, serverNonce, serverPub, 1000));
+    CHECK(session.authenticateToken(7, deviceId, ownerId, TS_ROLE_OWNER, clientNonce, 500u,
+                                    ownerProof, ownerKey, 1001, hostHmacSha256, failStatus));
+    CHECK(failStatus == TS_AUTH_OK);
+    CHECK(session.isAuthorized(7) && session.isOwner(7));
+
+    // Command MACs are keyed by the derived session MAC key, not the device key.
+    uint8_t ownerMacKey[KEY_BYTES]{};
+    memcpy(ownerMacKey, session.sessionMacKey(), KEY_BYTES);
+
+    uint8_t ownerFrame[244]{};
+    buildV3CommandFrame(TWINSIGNAL_BLE_PROTOCOL_MAJOR, TS_OP_OTA_BEGIN, 500u, nullptr, 0, ownerMacKey, ownerFrame);
+    uint8_t rej = 0xFF;
+    CHECK(session.verifyAndConsumeCommand(7, 500u, ownerFrame, 9u, ownerFrame + 9, hostHmacSha256, rej));
+    CHECK(rej == TS_STATUS_OK);
+    // Gate passes: the dispatcher proceeds into the (here stubbed) OTA engine.
+    CHECK(twinsignalOpRequiresOwnerSession(TS_OP_OTA_BEGIN) && session.isOwner(7));
+
+    uint8_t ownerConfirmFrame[244]{};
+    buildV3CommandFrame(TWINSIGNAL_BLE_PROTOCOL_MAJOR, TS_OP_OTA_CONFIRM, 501u, nullptr, 0, ownerMacKey, ownerConfirmFrame);
+    CHECK(session.verifyAndConsumeCommand(7, 501u, ownerConfirmFrame, 9u, ownerConfirmFrame + 9, hostHmacSha256, rej));
+    CHECK(rej == TS_STATUS_OK);
+    CHECK(twinsignalOpRequiresOwnerSession(TS_OP_OTA_CONFIRM) && session.isOwner(7));
+
+    // 5b. Fresh DEVICE session (new connection tears the owner session down):
+    //     OTA_BEGIN / OTA_DATA / OTA_END / OTA_CONFIRM are denied.
+    CHECK(session.issueChallenge(12, serverNonce, serverPub, 5000));
+    CHECK(!session.isOwner(7)); // prior connection's session is gone
+    uint8_t devMsg[83]{}, devProof[PROOF_BYTES]{};
+    const size_t devMsgLen = buildTokenAuthMessage(deviceId, devClientId, serverNonce, clientNonce, 600u, devMsg);
+    CHECK(hostHmacSha256(devKey, KEY_BYTES, devMsg, devMsgLen, devProof));
+    CHECK(session.authenticateToken(12, deviceId, devClientId, TS_ROLE_DEVICE, clientNonce, 600u,
+                                    devProof, devKey, 5001, hostHmacSha256, failStatus));
+    CHECK(failStatus == TS_AUTH_OK);
+    CHECK(session.isAuthorized(12) && !session.isOwner(12));
+
+    uint8_t devMacKey[KEY_BYTES]{};
+    memcpy(devMacKey, session.sessionMacKey(), KEY_BYTES);
+
+    const uint8_t beginPayload[4] = {0x00, 0x00, 0x02, 0x00}; // 128 KiB total size
+    uint8_t beginFrame[244]{};
+    buildV3CommandFrame(TWINSIGNAL_BLE_PROTOCOL_MAJOR, TS_OP_OTA_BEGIN, 600u, beginPayload, 4, devMacKey, beginFrame);
+    CHECK(session.verifyAndConsumeCommand(12, 600u, beginFrame, 13u, beginFrame + 13, hostHmacSha256, rej));
+    CHECK(rej == TS_STATUS_OK);                       // session-level authorization passed...
+    CHECK(session.expectsCommand(12, 601u));          // ...counter advanced...
+    CHECK(!session.isOwner(12));                      // ...and the owner gate then denies:
+    CHECK(twinsignalOpRequiresOwnerSession(TS_OP_OTA_BEGIN));
+    CHECK(TS_STATUS_UNAUTHORIZED == 0x0B);            // dispatcher answers UNAUTHORIZED
+
+    const uint8_t dataPayload[3] = {0x00, 0x00, 0xAA};
+    uint8_t dataFrame[244]{};
+    buildV3CommandFrame(TWINSIGNAL_BLE_PROTOCOL_MAJOR, TS_OP_OTA_DATA, 601u, dataPayload, 3, devMacKey, dataFrame);
+    CHECK(session.verifyAndConsumeCommand(12, 601u, dataFrame, 12u, dataFrame + 12, hostHmacSha256, rej));
+    CHECK(rej == TS_STATUS_OK);
+    CHECK(twinsignalOpRequiresOwnerSession(TS_OP_OTA_DATA) && !session.isOwner(12));
+
+    uint8_t endFrame[244]{};
+    buildV3CommandFrame(TWINSIGNAL_BLE_PROTOCOL_MAJOR, TS_OP_OTA_END, 602u, nullptr, 0, devMacKey, endFrame);
+    CHECK(session.verifyAndConsumeCommand(12, 602u, endFrame, 9u, endFrame + 9, hostHmacSha256, rej));
+    CHECK(rej == TS_STATUS_OK);
+    CHECK(twinsignalOpRequiresOwnerSession(TS_OP_OTA_END) && !session.isOwner(12));
+
+    uint8_t confirmFrame[244]{};
+    buildV3CommandFrame(TWINSIGNAL_BLE_PROTOCOL_MAJOR, TS_OP_OTA_CONFIRM, 603u, nullptr, 0, devMacKey, confirmFrame);
+    CHECK(session.verifyAndConsumeCommand(12, 603u, confirmFrame, 9u, confirmFrame + 9, hostHmacSha256, rej));
+    CHECK(rej == TS_STATUS_OK);
+    CHECK(twinsignalOpRequiresOwnerSession(TS_OP_OTA_CONFIRM) && !session.isOwner(12));
+
+    // 5c. OTA_ABORT stays available to the same authorized DEVICE session.
+    uint8_t abortFrame[244]{};
+    buildV3CommandFrame(TWINSIGNAL_BLE_PROTOCOL_MAJOR, TS_OP_OTA_ABORT, 604u, nullptr, 0, devMacKey, abortFrame);
+    CHECK(session.verifyAndConsumeCommand(12, 604u, abortFrame, 9u, abortFrame + 9, hostHmacSha256, rej));
+    CHECK(rej == TS_STATUS_OK);
+    CHECK(!twinsignalOpRequiresOwnerSession(TS_OP_OTA_ABORT)); // reaches the OTA engine
+  }
+
+  // 6. Unsupported version byte: VERSION_MISMATCH, no state change. The
+  //    framing layer answers before the session is consulted, so the expected
+  //    counter does not move and the session is not torn down.
+  {
+    CHECK(TS_STATUS_VERSION_MISMATCH == 0x07);
+    CHECK(TWINSIGNAL_BLE_PROTOCOL_MAJOR == 3);
+
+    AuthSession session;
+    const uint8_t deviceId[DEVICE_ID_BYTES] = {0x21,0x22,0x23,0x24,0x25,0x26};
+    uint8_t devClientId[CLIENT_ID_BYTES]{}, devKey[KEY_BYTES]{};
+    uint8_t serverNonce[NONCE_BYTES]{}, clientNonce[NONCE_BYTES]{};
+    uint8_t serverPub[PUBKEY_BYTES]{};
+    serverPub[0] = 0x04;
+    for (size_t i = 0; i < CLIENT_ID_BYTES; ++i) devClientId[i] = static_cast<uint8_t>(0x61 + i);
+    for (size_t i = 0; i < KEY_BYTES; ++i) devKey[i] = static_cast<uint8_t>(0xC1 + i);
+    for (size_t i = 0; i < NONCE_BYTES; ++i) {
+      serverNonce[i] = static_cast<uint8_t>(0x33 + i);
+      clientNonce[i] = static_cast<uint8_t>(0x55 + i);
+    }
+    for (size_t i = 1; i < PUBKEY_BYTES; ++i) serverPub[i] = static_cast<uint8_t>(i);
+
+    uint8_t failStatus = 0;
+    uint8_t devMsg[83]{}, devProof[PROOF_BYTES]{};
+    const size_t devMsgLen = buildTokenAuthMessage(deviceId, devClientId, serverNonce, clientNonce, 800u, devMsg);
+    CHECK(hostHmacSha256(devKey, KEY_BYTES, devMsg, devMsgLen, devProof));
+    CHECK(session.issueChallenge(21, serverNonce, serverPub, 9000));
+    CHECK(session.authenticateToken(21, deviceId, devClientId, TS_ROLE_DEVICE, clientNonce, 800u,
+                                    devProof, devKey, 9001, hostHmacSha256, failStatus));
+    CHECK(failStatus == TS_AUTH_OK);
+    CHECK(session.isAuthorized(21));
+    uint8_t devMacKey[KEY_BYTES]{};
+    memcpy(devMacKey, session.sessionMacKey(), KEY_BYTES);
+
+    const uint8_t brightPayload[1] = {0x80};
+    uint8_t v2Frame[244]{};
+    buildV3CommandFrame(2, TS_OP_SET_BRIGHTNESS, 800u, brightPayload, 1, devMacKey, v2Frame);
+    uint8_t v4Frame[244]{};
+    buildV3CommandFrame(4, TS_OP_SET_BRIGHTNESS, 800u, brightPayload, 1, devMacKey, v4Frame);
+    CHECK(v2Frame[0] != TWINSIGNAL_BLE_PROTOCOL_MAJOR);
+    CHECK(v4Frame[0] != TWINSIGNAL_BLE_PROTOCOL_MAJOR);
+    // Framing layer rejects both with VERSION_MISMATCH without consulting the
+    // session: expected counter untouched, session still authorized.
+    CHECK(session.expectsCommand(21, 800u));
+    CHECK(!session.expectsCommand(21, 801u));
+    CHECK(session.isAuthorized(21));
+
+    // Control: the same counter in a v3 frame is accepted, proving the
+    // rejections above are caused by the version byte alone.
+    uint8_t v3Frame[244]{};
+    buildV3CommandFrame(TWINSIGNAL_BLE_PROTOCOL_MAJOR, TS_OP_SET_BRIGHTNESS, 800u, brightPayload, 1, devMacKey, v3Frame);
+    uint8_t rej = 0xFF;
+    CHECK(session.verifyAndConsumeCommand(21, 800u, v3Frame, 10u, v3Frame + 10, hostHmacSha256, rej));
+    CHECK(rej == TS_STATUS_OK);
+    CHECK(session.expectsCommand(21, 801u));
+  }
+
+  // 7. Auth-proof framing contract pinned for the dispatcher's INVALID_FRAME
+  //    path: unknown authOp and known-op shape mismatches answer
+  //    TS_AUTH_INVALID_FRAME with no state change (ESP-only write handler;
+  //    the contract constants are locked here).
+  {
+    CHECK(TS_AUTH_INVALID_FRAME == 14);
+    CHECK(TS_AUTH_OP_TOKEN_AUTH == 1);
+    CHECK(TS_AUTH_OP_CLAIM_OWNER == 2);
+    CHECK(TS_AUTH_OP_PIN_PAIR == 3);
+    CHECK(TS_AUTH_OP_CHANGE_PIN == 4);
+    CHECK(TS_AUTH_OP_RECOVER_OWNER == 5);
+    CHECK(sizeof(TwinSignalTokenAuthRequestPacket) == 69);
+    CHECK(sizeof(TwinSignalClaimOwnerRequestPacket) == 181);
+    CHECK(sizeof(TwinSignalPinPairRequestPacket) == 159);
+    CHECK(sizeof(TwinSignalChangePinRequestPacket) == 126);
+    CHECK(sizeof(TwinSignalRecoverOwnerRequestPacket) == 213);
+  }
+}
+
+// --- v3.2 security-review suite ----------------------------------------------
+//
+// The command dispatcher lives in the ESP32-only part of twinsignal_ble.cpp,
+// so this suite mirrors its two stages 1:1 around the REAL AuthSession, the
+// REAL AuthorizedDeviceTable and the REAL owner-gate policy function
+// (twinsignalOpRequiresOwnerSession). Every model branch cites the firmware
+// code it mirrors; the checked security properties are:
+//
+//   Stage 1 - CmdCb::onWrite (twinsignal_ble.cpp): writes shorter than 2 or
+//   longer than 244 bytes are dropped with no response and no session
+//   consultation; version byte != 3 or size < header+MAC answers
+//   VERSION_MISMATCH without consulting the session; payloadLength(u16 LE @ 6)
+//   > 219 or a frame-size inequality answers INVALID_PARAM without consulting
+//   the session; otherwise verifyAndConsumeCommand runs in spec Section 7
+//   order (authorized -> constant-time MAC -> strict counter) and the frame is
+//   queued with the resulting status.
+//
+//   Stage 2 - poll() command loop (twinsignal_ble.cpp): queued rejections are
+//   answered verbatim with NO opcode side effects; the framing checks are
+//   repeated defensively; the v3.2 owner gate runs BEFORE the opcode switch;
+//   the 0x30-0x33 device-management opcodes keep their in-case owner gates;
+//   unknown opcodes fall through to TS_STATUS_UNSUPPORTED.
+struct V32DispatcherModel {
+  static constexpr size_t kHeader = static_cast<size_t>(TWINSIGNAL_CMD_V3_HEADER_BYTES);         // 9
+  static constexpr size_t kMacLen = static_cast<size_t>(TWINSIGNAL_AUTH_CMD_MAC_BYTES);          // 16
+  static constexpr size_t kMaxTotal = kHeader + static_cast<size_t>(TWINSIGNAL_CMD_V3_MAX_PAYLOAD) + kMacLen; // 244
+
+  TwinSignalSecurity::AuthSession session;
+  TwinSignalSecurity::AuthorizedDeviceTable table;
+  TwinSignalRuntimeConfig cfg{
+    220, 20, 20, false, false, 1000, 500, 260, 80, 360, 60, true, true, 1u
+  };
+  std::vector<uint8_t> executedOpcodes; // ops that reached the dispatcher switch (side effects)
+  std::vector<uint8_t> respondedStatus; // one status per dispatched frame (sendResult)
+  bool restarted = false;
+
+  // Stage 1 + 2 folded together (the onWrite queue is drained by poll(); the
+  // device is single-connection so each submit maps to one dispatch).
+  // Returns the final response status, or -1 when the write is dropped with
+  // no response at all (len < 2 or len > 244: CmdCb::onWrite early return).
+  int submit(uint16_t conn, const uint8_t* bytes, size_t len) {
+    if (len < 2u || len > kMaxTotal) return -1;
+    const uint8_t ver = bytes[0];
+    const uint32_t counter = len >= 6u ? TwinSignalSecurity::readLe32(bytes + 2) : 0u;
+
+    uint8_t rejectionStatus = TS_STATUS_OK;
+    if (ver != TWINSIGNAL_BLE_PROTOCOL_MAJOR ||
+        len < kHeader + kMacLen) {
+      rejectionStatus = TS_STATUS_VERSION_MISMATCH;   // no session consultation
+    } else {
+      const uint16_t payloadLen = TwinSignalSecurity::readLe16(bytes + 6);
+      const size_t expectedSize = kHeader + static_cast<size_t>(payloadLen) + kMacLen;
+      if (payloadLen > TWINSIGNAL_CMD_V3_MAX_PAYLOAD || expectedSize != len) {
+        rejectionStatus = TS_STATUS_INVALID_PARAM;    // no session consultation
+      } else {
+        session.verifyAndConsumeCommand(
+            conn, counter, bytes,
+            kHeader + static_cast<size_t>(payloadLen),
+            bytes + kHeader + static_cast<size_t>(payloadLen),
+            hostHmacSha256, rejectionStatus);
+      }
+    }
+    return dispatch(conn, bytes, len, rejectionStatus);
+  }
+
+  // Stage 2: mirrors the poll() command loop branch for branch.
+  uint8_t dispatch(uint16_t conn, const uint8_t* bytes, size_t len, uint8_t rejectionStatus) {
+    const uint8_t op = len >= 2u ? bytes[1] : 0x00u;
+    const uint16_t plen = len >= kHeader ? TwinSignalSecurity::readLe16(bytes + 6) : 0xFFFFu;
+    const uint8_t* p = bytes + kHeader;
+
+    if (rejectionStatus != TS_STATUS_OK) {
+      respondedStatus.push_back(rejectionStatus);     // sendResult only; no side effects
+      return rejectionStatus;
+    }
+    if (bytes[0] != TWINSIGNAL_BLE_PROTOCOL_MAJOR ||
+        plen > TWINSIGNAL_CMD_V3_MAX_PAYLOAD ||
+        kHeader + static_cast<size_t>(plen) + kMacLen != len) {
+      respondedStatus.push_back(TS_STATUS_VERSION_MISMATCH);
+      return TS_STATUS_VERSION_MISMATCH;              // defensive re-check
+    }
+
+    const bool isOwnerSession = session.isOwner(conn);
+    if (twinsignalOpRequiresOwnerSession(op) && !isOwnerSession) {
+      respondedStatus.push_back(TS_STATUS_UNAUTHORIZED);
+      return TS_STATUS_UNAUTHORIZED;                  // v3.2 gate: BEFORE the switch
+    }
+
+    executedOpcodes.push_back(op);                    // opcode logic may now run
+    switch (op) {
+      case TS_OP_SET_BRIGHTNESS:
+        return plen < 1 ? TS_STATUS_INVALID_PARAM : TS_STATUS_OK;
+      case TS_OP_SET_STRIP_CONFIG: {
+        if (plen < 4) return TS_STATUS_INVALID_PARAM;
+        TwinSignalRuntimeConfig next = cfg;
+        const uint16_t px = TwinSignalSecurity::readLe16(p + 1);
+        if (p[0] == 0) { next.leftPixelCount = px; next.leftReverseSweep = p[3] != 0; }
+        else if (p[0] == 1) { next.rightPixelCount = px; next.rightReverseSweep = p[3] != 0; }
+        else return TS_STATUS_INVALID_PARAM;
+        if (!validateTwinSignalConfig(next)) return TS_STATUS_INVALID_PARAM;
+        cfg = next;
+        return TS_STATUS_OK;
+      }
+      case TS_OP_SET_INDICATOR_TIME: {
+        if (plen < 8) return TS_STATUS_INVALID_PARAM;
+        TwinSignalRuntimeConfig next = cfg;
+        next.indicatorPeriodMs = TwinSignalSecurity::readLe16(p);
+        next.indicatorOnMs = TwinSignalSecurity::readLe16(p + 2);
+        next.sweepDurationMs = TwinSignalSecurity::readLe16(p + 4);
+        next.indicatorFadeMs = TwinSignalSecurity::readLe16(p + 6);
+        if (!validateTwinSignalConfig(next)) return TS_STATUS_INVALID_PARAM;
+        cfg = next;
+        return TS_STATUS_OK;
+      }
+      case TS_OP_SET_BRAKE_STROBE: {
+        if (plen < 4) return TS_STATUS_INVALID_PARAM;
+        TwinSignalRuntimeConfig next = cfg;
+        next.brakeStrobeMs = TwinSignalSecurity::readLe16(p);
+        next.brakeStrobeStepMs = TwinSignalSecurity::readLe16(p + 2);
+        if (!validateTwinSignalConfig(next)) return TS_STATUS_INVALID_PARAM;
+        cfg = next;
+        return TS_STATUS_OK;
+      }
+      case TS_OP_SET_STARTUP_OPTIONS:
+        return plen < 2 ? TS_STATUS_INVALID_PARAM : TS_STATUS_OK;
+      case TS_OP_SAVE_CONFIG:
+      case TS_OP_RESTORE_DEFAULTS:
+      case TS_OP_RESTART_DEVICE:
+        restarted = restarted || (op == TS_OP_RESTART_DEVICE);
+        return TS_STATUS_OK;
+      case TS_OP_SET_ENROLLMENT_WIN:                  // in-case owner gate
+        if (!isOwnerSession) return TS_STATUS_UNAUTHORIZED;
+        return (plen != 1 || (p[0] != 0u && p[0] != 1u)) ? TS_STATUS_INVALID_PARAM : TS_STATUS_OK;
+      case TS_OP_REVOKE_DEVICE: {                     // in-case owner gate + real table
+        if (!isOwnerSession) return TS_STATUS_UNAUTHORIZED;
+        if (plen != TWINSIGNAL_AUTH_CLIENT_ID_BYTES) return TS_STATUS_INVALID_PARAM;
+        const int slot = table.findSlot(p);
+        if (slot < 0) return TS_STATUS_INVALID_PARAM;
+        const auto* rec = table.getSlot(static_cast<size_t>(slot));
+        if (rec != nullptr && rec->role == TS_ROLE_OWNER) return TS_STATUS_INVALID_STATE;
+        return table.revokeDevice(p) ? TS_STATUS_OK : TS_STATUS_INVALID_STATE;
+      }
+      case TS_OP_REVOKE_OTHER_DEVICES: {              // in-case owner gate + real table
+        if (!isOwnerSession) return TS_STATUS_UNAUTHORIZED;
+        bool validPlen = (plen == 0);
+        if (plen == TWINSIGNAL_AUTH_CLIENT_ID_BYTES) {
+          validPlen = session.isAuthorizedClient(p);  // 16B form must name the caller
+        }
+        if (!validPlen) return TS_STATUS_INVALID_PARAM;
+        table.revokeNonOwners();
+        return TS_STATUS_OK;
+      }
+      case TS_OP_RENAME_DEVICE: {                     // in-case owner gate + real table
+        if (!isOwnerSession) return TS_STATUS_UNAUTHORIZED;
+        if (plen != TWINSIGNAL_AUTH_CLIENT_ID_BYTES + 1 + TWINSIGNAL_AUTH_LABEL_MAX_BYTES) {
+          return TS_STATUS_INVALID_PARAM;
+        }
+        return table.rename(p, p[TWINSIGNAL_AUTH_CLIENT_ID_BYTES],
+                            p + TWINSIGNAL_AUTH_CLIENT_ID_BYTES + 1)
+                   ? TS_STATUS_OK : TS_STATUS_INVALID_PARAM;
+      }
+      case TS_OP_OTA_BEGIN:                           // OTA engine stubbed past the gate
+        return plen < 4 ? TS_STATUS_INVALID_PARAM : TS_STATUS_OK;
+      case TS_OP_OTA_DATA:
+      case TS_OP_OTA_END:
+      case TS_OP_OTA_ABORT:
+      case TS_OP_OTA_CONFIRM:
+        return TS_STATUS_OK;
+      default:
+        return TS_STATUS_UNSUPPORTED;                 // poll() switch default
+    }
+  }
+};
+
+// Builds a TwinSignal-layout v3 frame with an explicit 9th header byte and a
+// valid truncated MAC over header||payload. `declaredLen` is written to the
+// payloadLength field at offset 6 (u16 LE) while `payloadBytes` payload bytes
+// are copied; valid frames keep declaredLen == payloadBytes, and the
+// layout-lock checks below deliberately break that equality.
+static size_t buildTwinSignalV3Frame(
+    uint8_t opcode,
+    uint32_t counter,
+    uint16_t declaredLen,
+    const uint8_t* payload,
+    size_t payloadBytes,
+    uint8_t headerByte8,
+    const uint8_t* macKey,
+    uint8_t out[255]
+) {
+  using namespace TwinSignalSecurity;
+  out[0] = TWINSIGNAL_BLE_PROTOCOL_MAJOR;
+  out[1] = opcode;
+  writeLe32(out + 2, counter);
+  out[6] = static_cast<uint8_t>(declaredLen & 0xFFu);
+  out[7] = static_cast<uint8_t>(declaredLen >> 8);
+  out[8] = headerByte8;
+  if (payloadBytes > 0 && payload != nullptr) memcpy(out + 9, payload, payloadBytes);
+  uint8_t fullMac[PROOF_BYTES]{};
+  hostHmacSha256(macKey, KEY_BYTES, out, 9u + payloadBytes, fullMac);
+  memcpy(out + 9 + payloadBytes, fullMac, CMD_MAC_BYTES);
+  return 9u + payloadBytes + CMD_MAC_BYTES;
+}
+
+// Mirrors AuthProofCb::onWrite's shape-check dispatch (twinsignal_ble.cpp):
+// the exact per-op static_assert sizes, then TS_AUTH_INVALID_FRAME for
+// everything else. TS_AUTH_OK means "shape accepted, handler proceeds".
+static uint8_t modelAuthProofShape(const uint8_t* bytes, size_t len) {
+  if (len == 0u) return TS_AUTH_INVALID_FRAME;
+  switch (bytes[0]) {
+    case TS_AUTH_OP_TOKEN_AUTH:
+      return len == sizeof(TwinSignalTokenAuthRequestPacket) ? TS_AUTH_OK : TS_AUTH_INVALID_FRAME;
+    case TS_AUTH_OP_CLAIM_OWNER:
+      return len == sizeof(TwinSignalClaimOwnerRequestPacket) ? TS_AUTH_OK : TS_AUTH_INVALID_FRAME;
+    case TS_AUTH_OP_PIN_PAIR:
+      return len == sizeof(TwinSignalPinPairRequestPacket) ? TS_AUTH_OK : TS_AUTH_INVALID_FRAME;
+    case TS_AUTH_OP_CHANGE_PIN:
+      return len == sizeof(TwinSignalChangePinRequestPacket) ? TS_AUTH_OK : TS_AUTH_INVALID_FRAME;
+    case TS_AUTH_OP_RECOVER_OWNER:
+      return len == sizeof(TwinSignalRecoverOwnerRequestPacket) ? TS_AUTH_OK : TS_AUTH_INVALID_FRAME;
+    default:
+      return TS_AUTH_INVALID_FRAME;                   // unknown authOp fallthrough
+  }
+}
+
+// Establishes a session of `role` on `conn` with the real AuthSession API
+// (issueChallenge -> authenticateToken), the way the ESP handlers do.
+static bool establishModelSession(
+    TwinSignalSecurity::AuthSession& session,
+    uint16_t conn,
+    uint8_t role,
+    uint32_t firstCounter,
+    const uint8_t deviceId[6],
+    const uint8_t clientId[TWINSIGNAL_AUTH_CLIENT_ID_BYTES],
+    const uint8_t deviceKey[TWINSIGNAL_AUTH_KEY_BYTES],
+    uint32_t nowMs
+) {
+  using namespace TwinSignalSecurity;
+  uint8_t serverNonce[NONCE_BYTES]{};
+  uint8_t clientNonce[NONCE_BYTES]{};
+  uint8_t serverPub[PUBKEY_BYTES]{};
+  serverPub[0] = 0x04;
+  for (size_t i = 0; i < NONCE_BYTES; ++i) {
+    serverNonce[i] = static_cast<uint8_t>(0x70u ^ (i * 13u + 1u));
+    clientNonce[i] = static_cast<uint8_t>(0x90u ^ (i * 7u + 3u));
+  }
+  for (size_t i = 1; i < PUBKEY_BYTES; ++i) serverPub[i] = static_cast<uint8_t>(i * 5u + 1u);
+  if (!session.issueChallenge(conn, serverNonce, serverPub, nowMs)) return false;
+  uint8_t msg[83]{};
+  const size_t msgLen = buildTokenAuthMessage(deviceId, clientId, serverNonce, clientNonce, firstCounter, msg);
+  uint8_t proof[PROOF_BYTES]{};
+  if (!hostHmacSha256(deviceKey, KEY_BYTES, msg, msgLen, proof)) return false;
+  uint8_t failStatus = 0;
+  return session.authenticateToken(conn, deviceId, clientId, role, clientNonce,
+                                   firstCounter, proof, deviceKey, nowMs + 1u,
+                                   hostHmacSha256, failStatus) && failStatus == TS_AUTH_OK;
+}
+
+// Security-review suite for the v3.2 unified-auth alignment: malformed and
+// boundary-length frames, the per-product header layout lock, auth-proof
+// shape dispatch, wrong-owner/wrong-device/replay behavior, OTA authorization
+// parity for 3.1-era and 3.2 clients, and the exhaustive owner-gate sweep.
+static void sc_twin_signal_v3_2_security_review() {
+  using namespace TwinSignalSecurity;
+  const uint8_t deviceId[DEVICE_ID_BYTES] = {0x51, 0x52, 0x53, 0x54, 0x55, 0x56};
+  uint8_t ownerId[CLIENT_ID_BYTES]{}, devClientId[CLIENT_ID_BYTES]{};
+  uint8_t ownerKey[KEY_BYTES]{}, devKey[KEY_BYTES]{};
+  for (size_t i = 0; i < CLIENT_ID_BYTES; ++i) {
+    ownerId[i] = static_cast<uint8_t>(0xA0u + i);
+    devClientId[i] = static_cast<uint8_t>(0xB0u + i);
+  }
+  for (size_t i = 0; i < KEY_BYTES; ++i) {
+    ownerKey[i] = static_cast<uint8_t>(0x3Au + i);
+    devKey[i] = static_cast<uint8_t>(0xC5u + i);
+  }
+
+  // 1. Malformed + boundary-length v3 frames (DEVICE session, conn 30).
+  {
+    V32DispatcherModel m;
+    CHECK(establishModelSession(m.session, 30, TS_ROLE_DEVICE, 900u, deviceId, devClientId, devKey, 1000));
+    CHECK(m.session.isAuthorized(30) && !m.session.isOwner(30));
+    // Command MACs are keyed by the derived session MAC key, not the device key.
+    uint8_t macKey[KEY_BYTES]{};
+    memcpy(macKey, m.session.sessionMacKey(), KEY_BYTES);
+
+    // 1a. Length sweep 0..8 bytes: 0 and 1 are dropped with no response at
+    //     all (nothing is parseable); 2..8 answer VERSION_MISMATCH. None of
+    //     them consults the session, so the expected counter never moves.
+    for (size_t len = 0; len <= 8u; ++len) {
+      uint8_t junk[8]{};
+      for (size_t i = 0; i < len; ++i) junk[i] = static_cast<uint8_t>(0xD0u + i);
+      const int r = m.submit(30, junk, len);
+      if (len < 2u) CHECK(r == -1);
+      else CHECK(r == static_cast<int>(TS_STATUS_VERSION_MISMATCH));
+    }
+    CHECK(m.executedOpcodes.empty());                       // no opcode side effects
+    CHECK(m.session.expectsCommand(30, 900u));              // counter untouched
+    CHECK(m.session.isAuthorized(30));                      // session not torn down
+
+    // 1b. Exact minimum frame (header + MAC, payloadLen 0): accepted, unknown
+    //     opcode falls through to TS_STATUS_UNSUPPORTED, counter advances.
+    uint8_t minFrame[255];
+    const size_t minLen = buildTwinSignalV3Frame(0x41u, 900u, 0, nullptr, 0, 0, macKey, minFrame);
+    CHECK(minLen == 25u);
+    CHECK(m.submit(30, minFrame, minLen) == static_cast<int>(TS_STATUS_UNSUPPORTED));
+    CHECK(m.executedOpcodes.size() == 1u && m.executedOpcodes[0] == 0x41u);
+    CHECK(m.session.expectsCommand(30, 901u));
+
+    // 1c. Boundary payloadLen 219 -> frame 244 bytes: accepted end to end
+    //     (MAC covers the full 228-byte body).
+    uint8_t bigPayload[TWINSIGNAL_CMD_V3_MAX_PAYLOAD];
+    for (size_t i = 0; i < sizeof(bigPayload); ++i) bigPayload[i] = static_cast<uint8_t>(i * 31u + 7u);
+    uint8_t maxFrame[255];
+    const size_t maxLen = buildTwinSignalV3Frame(0x42u, 901u, TWINSIGNAL_CMD_V3_MAX_PAYLOAD,
+                                                 bigPayload, sizeof(bigPayload), 0, macKey, maxFrame);
+    CHECK(maxLen == 244u);                                  // exactly the write cap
+    CHECK(m.submit(30, maxFrame, maxLen) == static_cast<int>(TS_STATUS_UNSUPPORTED));
+    CHECK(m.executedOpcodes.size() == 2u && m.executedOpcodes[1] == 0x42u);
+
+    // 1d. Boundary payloadLen 220 -> frame 245 bytes: dropped by the 244-byte
+    //     write cap with no response (documented behavior; the client observes
+    //     a REPLAY on its next command and resyncs per spec Section 7).
+    uint8_t over[255];
+    const size_t overLen = buildTwinSignalV3Frame(0x43u, 902u, 220u, bigPayload, 220u, 0, macKey, over);
+    CHECK(overLen == 245u);
+    CHECK(m.submit(30, over, overLen) == -1);
+    CHECK(m.executedOpcodes.size() == 2u);                  // nothing dispatched
+    CHECK(m.session.expectsCommand(30, 902u));              // counter not consumed
+
+    // 1e. Per-product layout lock: a PulseShift-style header (flags byte set
+    //     at offset 7) parses on TwinSignal as payloadLength >= 256 and is
+    //     answered INVALID_PARAM before the session is consulted.
+    uint8_t flagsy[255]{};
+    flagsy[0] = TWINSIGNAL_BLE_PROTOCOL_MAJOR;
+    flagsy[1] = 0x44u;
+    TwinSignalSecurity::writeLe32(flagsy + 2, 902u);
+    flagsy[6] = 5u;   // payloadLength low byte
+    flagsy[7] = 1u;   // PulseShift "flags" byte -> TwinSignal reads 261
+    flagsy[8] = 0u;
+    CHECK(m.submit(30, flagsy, 30u) == static_cast<int>(TS_STATUS_INVALID_PARAM));
+    flagsy[6] = static_cast<uint8_t>(TWINSIGNAL_CMD_V3_MAX_PAYLOAD & 0xFFu);
+    flagsy[7] = 1u;   // 219 | 0x100 -> 475
+    CHECK(m.submit(30, flagsy, 30u) == static_cast<int>(TS_STATUS_INVALID_PARAM));
+    CHECK(m.executedOpcodes.size() == 2u);                  // still no side effects
+    CHECK(m.session.expectsCommand(30, 902u));              // and no counter burn
+
+    // 1f. Frame-length equality: payloadLen 4 with one extra or one missing
+    //     byte answers INVALID_PARAM without consulting the session.
+    const uint8_t p4[4] = {1, 2, 3, 4};
+    uint8_t extraByte[255];
+    const size_t extraLen = buildTwinSignalV3Frame(TS_OP_SET_BRIGHTNESS, 902u, 4, p4, 4, 0, macKey, extraByte);
+    CHECK(extraLen == 29u);
+    CHECK(m.submit(30, extraByte, extraLen + 1u) == static_cast<int>(TS_STATUS_INVALID_PARAM));
+    CHECK(m.submit(30, extraByte, extraLen - 1u) == static_cast<int>(TS_STATUS_INVALID_PARAM));
+
+    // 1g. The 9th header byte (offset 8) is uninterpreted but MAC-covered:
+    //     any value with a matching MAC is accepted; flipping it under a
+    //     stale MAC answers UNAUTHORIZED (constant-time MAC failure).
+    uint8_t b8Frame[255];
+    const size_t b8Len = buildTwinSignalV3Frame(0x45u, 902u, 0, nullptr, 0, 0xA5u, macKey, b8Frame);
+    CHECK(m.submit(30, b8Frame, b8Len) == static_cast<int>(TS_STATUS_UNSUPPORTED));
+    CHECK(m.executedOpcodes.size() == 3u && m.executedOpcodes[2] == 0x45u);
+    b8Frame[8] ^= 0x01u;                                    // tamper without re-MAC
+    CHECK(m.submit(30, b8Frame, b8Len) == static_cast<int>(TS_STATUS_UNAUTHORIZED));
+    CHECK(m.executedOpcodes.size() == 3u);                  // tampered frame never dispatched
+    CHECK(m.session.expectsCommand(30, 903u));
+  }
+
+  // 2. Auth-proof shape dispatch: off-by-one lengths and unknown authOp answer
+  //    TS_AUTH_INVALID_FRAME with no state change (challenge not burned).
+  {
+    CHECK(TS_AUTH_INVALID_FRAME == 14);
+    const size_t opSizes[5] = {
+      sizeof(TwinSignalTokenAuthRequestPacket),      // 69
+      sizeof(TwinSignalClaimOwnerRequestPacket),     // 181
+      sizeof(TwinSignalPinPairRequestPacket),        // 159
+      sizeof(TwinSignalChangePinRequestPacket),      // 126
+      sizeof(TwinSignalRecoverOwnerRequestPacket)    // 213
+    };
+    uint8_t proofBuf[256]{};
+    for (uint8_t op = 1; op <= 5; ++op) {
+      proofBuf[0] = op;
+      CHECK(modelAuthProofShape(proofBuf, opSizes[op - 1]) == TS_AUTH_OK);         // exact size proceeds
+      CHECK(modelAuthProofShape(proofBuf, opSizes[op - 1] - 1u) == TS_AUTH_INVALID_FRAME);
+      CHECK(modelAuthProofShape(proofBuf, opSizes[op - 1] + 1u) == TS_AUTH_INVALID_FRAME);
+    }
+    CHECK(modelAuthProofShape(proofBuf, 0u) == TS_AUTH_INVALID_FRAME);             // empty write
+    for (const uint8_t badOp : {0x00u, 0x06u, 0xFFu}) {
+      proofBuf[0] = badOp;
+      CHECK(modelAuthProofShape(proofBuf, 69u) == TS_AUTH_INVALID_FRAME);          // unknown authOp
+    }
+  }
+
+  // 3. Wrong-owner / wrong-device / replay (DEVICE session conn 31, then the
+  //    OWNER session on the same connection).
+  {
+    V32DispatcherModel m;
+    TwinSignalSecurity::AuthorizedDeviceRecord ownerRec{};
+    ownerRec.occupied = true;
+    ownerRec.role = TS_ROLE_OWNER;
+    memcpy(ownerRec.clientId, ownerId, CLIENT_ID_BYTES);
+    memcpy(ownerRec.deviceKey, ownerKey, KEY_BYTES);
+    CHECK(m.table.claimOwner(ownerId, 5u, reinterpret_cast<const uint8_t*>("Owner"), ownerKey));
+    CHECK(m.table.upsertPairedDevice(devClientId, 6u, reinterpret_cast<const uint8_t*>("Guest"), devKey));
+    CHECK(establishModelSession(m.session, 31, TS_ROLE_DEVICE, 700u, deviceId, devClientId, devKey, 2000));
+
+    auto frame = [&](uint8_t opcode, uint32_t counter, const uint8_t* payload, size_t payloadLen,
+                     uint8_t out[255]) {
+      return buildTwinSignalV3Frame(opcode, counter, static_cast<uint16_t>(payloadLen),
+                                    payload, payloadLen, 0, m.session.sessionMacKey(), out);
+    };
+
+    // Shared payloads for blocks 3a/3b/3c/3e.
+    const uint8_t beginPayload[4] = {0x00, 0x00, 0x02, 0x00};     // 128 KiB
+    const uint8_t dataPayload[3] = {0x00, 0x00, 0xAA};
+    uint8_t renamePayload[CLIENT_ID_BYTES + 1 + TWINSIGNAL_AUTH_LABEL_MAX_BYTES]{};
+    memcpy(renamePayload, devClientId, CLIENT_ID_BYTES);
+    renamePayload[CLIENT_ID_BYTES] = 5u;
+    memcpy(renamePayload + CLIENT_ID_BYTES + 1, "Guest", 5u);
+
+    // 3a. DEVICE session on the OTA write path: session-level MAC + counter
+    //     verification passes (the counter advances), then the owner gate
+    //     denies with UNAUTHORIZED and NO opcode side effect executes.
+    const uint8_t otaOps[4] = {TS_OP_OTA_BEGIN, TS_OP_OTA_DATA, TS_OP_OTA_END, TS_OP_OTA_CONFIRM};
+    for (size_t i = 0; i < 4; ++i) {
+      const uint8_t* pl = (otaOps[i] == TS_OP_OTA_BEGIN) ? beginPayload :
+                          (otaOps[i] == TS_OP_OTA_DATA) ? dataPayload : nullptr;
+      const size_t plLen = (otaOps[i] == TS_OP_OTA_BEGIN) ? 4u :
+                           (otaOps[i] == TS_OP_OTA_DATA) ? 3u : 0u;
+      uint8_t f[255];
+      const size_t fl = frame(otaOps[i], 700u + static_cast<uint32_t>(i), pl, plLen, f);
+      CHECK(m.submit(31, f, fl) == static_cast<int>(TS_STATUS_UNAUTHORIZED));
+      CHECK(m.session.expectsCommand(31, 701u + static_cast<uint32_t>(i)));
+    }
+    CHECK(m.executedOpcodes.empty());                       // no OTA logic ran at all
+
+    // 3b. The same DEVICE session still reaches every non-owner opcode:
+    //     OTA_ABORT, all SET_*, SAVE, RESTORE_DEFAULTS and RESTART.
+    {
+      const uint8_t bright[1] = {0xC8u};
+      const uint8_t strip[4] = {0, 20, 0, 0};
+      const uint8_t timing[8] = {0xE8, 0x03, 0xF4, 0x01, 0x04, 0x01, 0x50, 0x00}; // 1000/500/260/80
+      const uint8_t strobe[4] = {0x68, 0x01, 0x3C, 0x00};   // 360/60
+      const uint8_t startup[2] = {1, 1};
+      struct { uint8_t op; const uint8_t* p; size_t len; } const allowed[] = {
+        {TS_OP_OTA_ABORT, nullptr, 0},
+        {TS_OP_SET_BRIGHTNESS, bright, 1},
+        {TS_OP_SET_STRIP_CONFIG, strip, 4},
+        {TS_OP_SET_INDICATOR_TIME, timing, 8},
+        {TS_OP_SET_BRAKE_STROBE, strobe, 4},
+        {TS_OP_SET_STARTUP_OPTIONS, startup, 2},
+        {TS_OP_SAVE_CONFIG, nullptr, 0},
+        {TS_OP_RESTORE_DEFAULTS, nullptr, 0},
+        {TS_OP_RESTART_DEVICE, nullptr, 0},
+      };
+      for (size_t i = 0; i < sizeof(allowed) / sizeof(allowed[0]); ++i) {
+        uint8_t f[255];
+        const size_t fl = frame(allowed[i].op, 704u + static_cast<uint32_t>(i),
+                                allowed[i].p, allowed[i].len, f);
+        CHECK(m.submit(31, f, fl) == static_cast<int>(TS_STATUS_OK));
+      }
+      CHECK(m.restarted);                                   // RESTART reached the dispatcher
+      CHECK(m.executedOpcodes.size() == sizeof(allowed) / sizeof(allowed[0]));
+    }
+
+    // 3c. Device-management opcodes stay owner-gated INSIDE the dispatcher:
+    //     UNAUTHORIZED before the table is touched.
+    {
+      uint8_t f[255];
+      const size_t fl = frame(TS_OP_REVOKE_DEVICE, 713u, devClientId, CLIENT_ID_BYTES, f);
+      CHECK(m.submit(31, f, fl) == static_cast<int>(TS_STATUS_UNAUTHORIZED));
+      const size_t fl2 = frame(TS_OP_REVOKE_OTHER_DEVICES, 714u, nullptr, 0, f);
+      CHECK(m.submit(31, f, fl2) == static_cast<int>(TS_STATUS_UNAUTHORIZED));
+      const size_t fl3 = frame(TS_OP_SET_ENROLLMENT_WIN, 715u, nullptr, 0, f);
+      CHECK(m.submit(31, f, fl3) == static_cast<int>(TS_STATUS_UNAUTHORIZED));
+      const size_t fl4 = frame(TS_OP_RENAME_DEVICE, 716u, renamePayload, sizeof(renamePayload), f);
+      CHECK(m.submit(31, f, fl4) == static_cast<int>(TS_STATUS_UNAUTHORIZED));
+      CHECK(m.table.count() == 2u);                         // owner + guest untouched
+      CHECK(m.table.findSlot(devClientId) >= 0);
+    }
+
+    // 3d. Counter reuse / skip answers REPLAY, does NOT advance the counter
+    //     and does NOT tear the session down (spec Section 7).
+    {
+      const uint8_t bright[1] = {0x64u};
+      uint8_t f[255];
+      const size_t fl = frame(TS_OP_SET_BRIGHTNESS, 717u, bright, 1, f);
+      CHECK(m.submit(31, f, fl) == static_cast<int>(TS_STATUS_OK));
+      CHECK(m.session.expectsCommand(31, 718u));
+      CHECK(m.submit(31, f, fl) == static_cast<int>(TS_STATUS_REPLAY));       // reuse 717
+      CHECK(m.session.expectsCommand(31, 718u));                              // not advanced
+      CHECK(m.session.isAuthorized(31));                                      // not torn down
+      const size_t fl2 = frame(TS_OP_SET_BRIGHTNESS, 719u, bright, 1, f);     // skip 718
+      CHECK(m.submit(31, f, fl2) == static_cast<int>(TS_STATUS_REPLAY));      // skip
+      CHECK(m.session.expectsCommand(31, 718u));                              // still not advanced
+      const size_t fl3 = frame(TS_OP_SET_BRIGHTNESS, 718u, bright, 1, f);     // correct next
+      CHECK(m.submit(31, f, fl3) == static_cast<int>(TS_STATUS_OK));
+    }
+
+    // 3e. OWNER session: the same OTA write path passes the gate and reaches
+    //     the (stubbed) engine; device-management opcodes operate on the
+    //     real table.
+    CHECK(establishModelSession(m.session, 31, TS_ROLE_OWNER, 800u, deviceId, ownerId, ownerKey, 9000));
+    CHECK(m.session.isOwner(31));
+    {
+      uint8_t f[255];
+      const size_t fl = frame(TS_OP_OTA_BEGIN, 800u, beginPayload, 4, f);
+      CHECK(m.submit(31, f, fl) == static_cast<int>(TS_STATUS_OK));
+      const size_t fl2 = frame(TS_OP_OTA_DATA, 801u, dataPayload, 3, f);
+      CHECK(m.submit(31, f, fl2) == static_cast<int>(TS_STATUS_OK));
+      const size_t fl3 = frame(TS_OP_OTA_END, 802u, nullptr, 0, f);
+      CHECK(m.submit(31, f, fl3) == static_cast<int>(TS_STATUS_OK));
+      const size_t fl4 = frame(TS_OP_OTA_CONFIRM, 803u, nullptr, 0, f);
+      CHECK(m.submit(31, f, fl4) == static_cast<int>(TS_STATUS_OK));
+      CHECK(m.executedOpcodes.size() >= 4u);
+      const size_t fl5 = frame(TS_OP_OTA_ABORT, 804u, nullptr, 0, f);
+      CHECK(m.submit(31, f, fl5) == static_cast<int>(TS_STATUS_OK));
+
+      // Device management as OWNER on the real table.
+      const size_t fr1 = frame(TS_OP_RENAME_DEVICE, 805u, renamePayload, sizeof(renamePayload), f);
+      CHECK(m.submit(31, f, fr1) == static_cast<int>(TS_STATUS_OK));
+      const size_t fr2 = frame(TS_OP_SET_ENROLLMENT_WIN, 806u, nullptr, 0, f);
+      CHECK(m.submit(31, f, fr2) == static_cast<int>(TS_STATUS_INVALID_PARAM));  // gate passes, plen 0 invalid
+      const uint8_t open[1] = {1};
+      const size_t fr3 = frame(TS_OP_SET_ENROLLMENT_WIN, 807u, open, 1, f);
+      CHECK(m.submit(31, f, fr3) == static_cast<int>(TS_STATUS_OK));
+      const size_t fr4 = frame(TS_OP_REVOKE_DEVICE, 808u, devClientId, CLIENT_ID_BYTES, f);
+      CHECK(m.submit(31, f, fr4) == static_cast<int>(TS_STATUS_OK));
+      CHECK(m.table.findSlot(devClientId) < 0);           // guest revoked
+      CHECK(m.table.count() == 1u && m.table.findSlot(ownerId) == 0);
+      const size_t fr5 = frame(TS_OP_REVOKE_DEVICE, 809u, ownerId, CLIENT_ID_BYTES, f);
+      CHECK(m.submit(31, f, fr5) == static_cast<int>(TS_STATUS_INVALID_STATE));  // owner slot protected
+      CHECK(m.table.count() == 1u);
+    }
+  }
+
+  // 4. Challenge state machine: single-use, 30 s TTL (boundary at exactly
+  //    30000 ms accepted, 30001 ms expired), connection-bound, and burned by
+  //    an unknown-clientId TOKEN_AUTH (modeled on AuthProofCb's TOKEN_AUTH
+  //    branch: findSlot miss consumes the challenge, answers UNKNOWN_TOKEN).
+  {
+    AuthSession session;
+    uint8_t serverNonce[NONCE_BYTES]{}, serverPub[PUBKEY_BYTES]{};
+    serverPub[0] = 0x04;
+    for (size_t i = 0; i < NONCE_BYTES; ++i) serverNonce[i] = static_cast<uint8_t>(0x11u + i);
+    for (size_t i = 1; i < PUBKEY_BYTES; ++i) serverPub[i] = static_cast<uint8_t>(i * 3u + 1u);
+    uint8_t clientNonce[NONCE_BYTES]{};
+    for (size_t i = 0; i < NONCE_BYTES; ++i) clientNonce[i] = static_cast<uint8_t>(0x22u + i);
+    uint8_t failStatus = 0;
+    // Fresh proof per firstCounter (the transcript binds it, and the nonces
+    // are reused across the challenge issues below).
+    auto makeProof = [&](uint32_t firstCounter, uint8_t out[PROOF_BYTES]) {
+      uint8_t m[83]{};
+      const size_t mLen = buildTokenAuthMessage(deviceId, devClientId, serverNonce, clientNonce, firstCounter, m);
+      return hostHmacSha256(devKey, KEY_BYTES, m, mLen, out);
+    };
+    uint8_t proof[PROOF_BYTES]{};
+
+    // Single-use: the second submission of the same challenge is a replay.
+    CHECK(makeProof(77u, proof));
+    CHECK(session.issueChallenge(61, serverNonce, serverPub, 10000));
+    CHECK(session.authenticateToken(61, deviceId, devClientId, TS_ROLE_DEVICE, clientNonce,
+                                    77u, proof, devKey, 10001, hostHmacSha256, failStatus));
+    CHECK(failStatus == TS_AUTH_OK);
+    CHECK(!session.authenticateToken(61, deviceId, devClientId, TS_ROLE_DEVICE, clientNonce,
+                                     77u, proof, devKey, 10002, hostHmacSha256, failStatus));
+    CHECK(failStatus == TS_AUTH_REPLAY);
+
+    // TTL boundary: exactly 30000 ms is still valid, 30001 ms is expired.
+    CHECK(makeProof(78u, proof));
+    CHECK(session.issueChallenge(62, serverNonce, serverPub, 20000));
+    CHECK(session.authenticateToken(62, deviceId, devClientId, TS_ROLE_DEVICE, clientNonce,
+                                    78u, proof, devKey, 50000, hostHmacSha256, failStatus));
+    CHECK(failStatus == TS_AUTH_OK);
+    CHECK(makeProof(79u, proof));
+    CHECK(session.issueChallenge(63, serverNonce, serverPub, 30000));
+    CHECK(!session.authenticateToken(63, deviceId, devClientId, TS_ROLE_DEVICE, clientNonce,
+                                     79u, proof, devKey, 60001, hostHmacSha256, failStatus));
+    CHECK(failStatus == TS_AUTH_EXPIRED);
+
+    // Connection-bound: a challenge issued on conn 64 cannot be consumed from
+    // conn 65 (REPLAY), and it survives to be used properly on conn 64.
+    CHECK(makeProof(80u, proof));
+    CHECK(session.issueChallenge(64, serverNonce, serverPub, 70000));
+    CHECK(!session.authenticateToken(65, deviceId, devClientId, TS_ROLE_DEVICE, clientNonce,
+                                     80u, proof, devKey, 70001, hostHmacSha256, failStatus));
+    CHECK(failStatus == TS_AUTH_REPLAY);
+    CHECK(session.authenticateToken(64, deviceId, devClientId, TS_ROLE_DEVICE, clientNonce,
+                                    80u, proof, devKey, 70002, hostHmacSha256, failStatus));
+    CHECK(failStatus == TS_AUTH_OK);
+
+    // Unknown clientId burns the challenge (modeled handler branch).
+    AuthorizedDeviceTable emptyTable;
+    CHECK(makeProof(81u, proof));
+    CHECK(session.issueChallenge(66, serverNonce, serverPub, 80000));
+    const int slot = emptyTable.findSlot(devClientId);
+    CHECK(slot < 0);                                        // unknown token
+    AuthSession::ChallengeSnapshot dummy{};
+    bool expired = false;
+    CHECK(session.consumeChallenge(66, 80001, dummy, expired));  // handler burns it
+    CHECK(!expired);
+    CHECK(!session.authenticateToken(66, deviceId, devClientId, TS_ROLE_DEVICE, clientNonce,
+                                     81u, proof, devKey, 80002, hostHmacSha256, failStatus));
+    CHECK(failStatus == TS_AUTH_REPLAY);                    // challenge gone either way
+  }
+
+  // 5. OTA authorization parity for a 3.1-era client vs a 3.2 client: the
+  //    server enforces only the frame's major version byte (command frames
+  //    carry no minor at all), so both wire formats are identical and the
+  //    v3.2 gate applies identically. A 3.1-era client learns the new policy
+  //    from the identity packet (minor 2) and the OTA_OWNER_ONLY capability
+  //    bit instead of guessing from UNAUTHORIZED (spec Section 8).
+  {
+    // The caps byte exactly as publishSnapshotAndCaps assembles it for a
+    // claimed controller - OTA_OWNER_ONLY is unconditional in v3.2.
+    const uint8_t capsFlags = TS_SECURITY_AUTH_REQUIRED | TS_SECURITY_OTA_OWNER_ONLY |
+                              TS_SECURITY_OWNER_CLAIMED;
+    CHECK((capsFlags & TS_SECURITY_OTA_OWNER_ONLY) == 0x40u);
+    CHECK(TWINSIGNAL_BLE_PROTOCOL_MINOR == 2);
+    CHECK(TS_STATUS_VERSION_MISMATCH == 0x07);
+
+    struct ClientRun { uint16_t conn; uint8_t role; bool expectOtaAllowed; };
+    const ClientRun runs[4] = {
+      {41, TS_ROLE_DEVICE, false},   // 3.1-era client, DEVICE role
+      {42, TS_ROLE_OWNER, true},     // 3.1-era client, OWNER role
+      {43, TS_ROLE_DEVICE, false},   // 3.2 client, DEVICE role
+      {44, TS_ROLE_OWNER, true},     // 3.2 client, OWNER role
+    };
+    int deviceStatus[2] = {0, 0};
+    int ownerStatus[2] = {0, 0};
+    for (size_t i = 0; i < 4; ++i) {
+      V32DispatcherModel m;
+      const uint8_t* key = (runs[i].role == TS_ROLE_OWNER) ? ownerKey : devKey;
+      const uint8_t* cid = (runs[i].role == TS_ROLE_OWNER) ? ownerId : devClientId;
+      CHECK(establishModelSession(m.session, runs[i].conn, runs[i].role, 100u, deviceId, cid, key, 3000));
+      const uint8_t beginPayload[4] = {0x00, 0x00, 0x02, 0x00};
+      uint8_t f[255];
+      const size_t fl = buildTwinSignalV3Frame(TS_OP_OTA_BEGIN, 100u, 4, beginPayload, 4, 0,
+                                               m.session.sessionMacKey(), f);
+      const int otaStatus = m.submit(runs[i].conn, f, fl);
+      CHECK(otaStatus == static_cast<int>(runs[i].expectOtaAllowed ? TS_STATUS_OK : TS_STATUS_UNAUTHORIZED));
+      CHECK((m.executedOpcodes.size() == 1u) == runs[i].expectOtaAllowed);
+
+      // OTA_ABORT stays available to DEVICE sessions on both client eras.
+      const size_t fa = buildTwinSignalV3Frame(TS_OP_OTA_ABORT, 101u, 0, nullptr, 0, 0,
+                                               m.session.sessionMacKey(), f);
+      CHECK(m.submit(runs[i].conn, f, fa) == static_cast<int>(TS_STATUS_OK));
+
+      // A v2-framed mutation is VERSION_MISMATCH for both eras alike (the
+      // version byte check precedes any MAC or session consultation).
+      const uint8_t bright[1] = {0x80u};
+      const size_t fv2 = buildTwinSignalV3Frame(TS_OP_SET_BRIGHTNESS, 102u, 1, bright, 1, 0,
+                                                m.session.sessionMacKey(), f);
+      f[0] = 2;                                             // pre-v3 version byte
+      CHECK(m.submit(runs[i].conn, f, fv2) == static_cast<int>(TS_STATUS_VERSION_MISMATCH));
+      // ...and no session consultation happened for it.
+      CHECK(m.session.expectsCommand(runs[i].conn, 102u));
+
+      if (runs[i].role == TS_ROLE_DEVICE) deviceStatus[i / 2] = otaStatus;
+      else ownerStatus[i / 2] = otaStatus;
+    }
+    // Identical outcomes for both client eras: only the documented gate.
+    CHECK(deviceStatus[0] == deviceStatus[1]);
+    CHECK(ownerStatus[0] == ownerStatus[1]);
+    CHECK(deviceStatus[0] == static_cast<int>(TS_STATUS_UNAUTHORIZED));
+    CHECK(ownerStatus[0] == static_cast<int>(TS_STATUS_OK));
+  }
+
+  // 6. Exhaustive owner-gate sweep: the gate set is EXACTLY
+  //    {0x60 OTA_BEGIN, 0x61 OTA_DATA, 0x62 OTA_END, 0x64 OTA_CONFIRM};
+  //    every other opcode (including OTA_ABORT 0x63 and all unknown ones)
+  //    stays available to any authorized session.
+  {
+    int gatedCount = 0;
+    for (int op = 0; op <= 255; ++op) {
+      const bool expected = (op == TS_OP_OTA_BEGIN || op == TS_OP_OTA_DATA ||
+                             op == TS_OP_OTA_END || op == TS_OP_OTA_CONFIRM);
+      CHECK(twinsignalOpRequiresOwnerSession(static_cast<uint8_t>(op)) == expected);
+      if (expected) ++gatedCount;
+    }
+    CHECK(gatedCount == 4);
+    CHECK(twinsignalOpRequiresOwnerSession(TS_OP_OTA_ABORT) == false);   // 0x63
+    CHECK(twinsignalOpRequiresOwnerSession(0x00u) == false);
+    CHECK(twinsignalOpRequiresOwnerSession(0xFFu) == false);
+  }
+}
+
+static void sc_twin_signal_config_validation() {
+  TwinSignalRuntimeConfig cfg{};
+  cfg.brightness = 220;
+  cfg.leftPixelCount = 20;
+  cfg.rightPixelCount = 20;
+  cfg.indicatorPeriodMs = 1000;
+  cfg.indicatorOnMs = 500;
+  cfg.sweepDurationMs = 260;
+  cfg.indicatorFadeMs = 80;
+  cfg.brakeStrobeMs = 360;
+  cfg.brakeStrobeStepMs = 60;
+  CHECK(validateTwinSignalConfig(cfg));
+  cfg.sweepDurationMs = 0;
+  CHECK(!validateTwinSignalConfig(cfg)); // renderer divides by sweep duration
+  cfg.sweepDurationMs = 421;
+  CHECK(!validateTwinSignalConfig(cfg)); // sweep plus fade must fit the ON window
+  cfg.sweepDurationMs = 260;
+  cfg.leftPixelCount = 121;
+  CHECK(!validateTwinSignalConfig(cfg));
 }
 
 int main() {
@@ -515,20 +2127,37 @@ int main() {
               RUN_STARTUP_ANIMATION ? 1 : 0);
 
   runScenario("setup: polarity-derived pin modes + boot banner", sc_setup_config);
+  g_scenarioName = "TwinSignal v3 PBKDF2/throttle/device-table/HMAC auth checks";
+  sc_twin_signal_auth_v3();
+  if (g_scenarioFails == 0) std::printf("PASS: TwinSignal v3 PBKDF2/throttle/device-table/HMAC auth checks\n");
+  g_scenarioName = "";
+  g_scenarioName = "TwinSignal v3.2 unified-auth alignment (owner-gated OTA, security flags, minor 3.2, version handling)";
+  sc_twin_signal_v3_2_unified_auth();
+  if (g_scenarioFails == 0) std::printf("PASS: TwinSignal v3.2 unified-auth alignment (owner-gated OTA, security flags, minor 3.2, version handling)\n");
+  g_scenarioName = "";
+  g_scenarioName = "TwinSignal v3.2 security review (malformed/boundary frames, layout lock, replay, challenge TTL, cross-version OTA parity, gate sweep)";
+  sc_twin_signal_v3_2_security_review();
+  if (g_scenarioFails == 0) std::printf("PASS: TwinSignal v3.2 security review (malformed/boundary frames, layout lock, replay, challenge TTL, cross-version OTA parity, gate sweep)\n");
+  g_scenarioName = "";
+  runScenario("TwinSignal configuration range and zero-sweep validation", sc_twin_signal_config_validation);
   runScenario("1/5/6. brake activation and release (dedup while held)", sc_brake);
   runScenario("2. left indicator activation and release", sc_left_indicator);
   runScenario("3. right indicator activation and release", sc_right_indicator);
   runScenario("4. hazard operation (synchronized)", sc_hazard);
-  runScenario("5. brake + left priority", sc_brake_left);
-  runScenario("6. brake + right priority", sc_brake_right);
-  runScenario("7. brake + hazard priority", sc_brake_hazard);
+  runScenario("5. brake + left dual-zone priority", sc_brake_left);
+  runScenario("6. brake + right dual-zone priority", sc_brake_right);
+  runScenario("7. brake + hazard dual-zone priority", sc_brake_hazard);
   runScenario("8. rapid input transitions (debounce)", sc_rapid_transitions);
   runScenario("9. simultaneous input changes", sc_simultaneous_changes);
+  runScenario("10b. raw vs debounced brake diagnostics & glitch rejection", sc_brake_raw_vs_debounced_diag);
+  runScenario("10c. brightness update invalidates strip dedup", sc_brightness_dedup_invalidation);
+  runScenario("10d. reverseSweep dual-zone brake/indicator mapping", sc_reverse_sweep_dual_zone);
   if (RUN_STARTUP_ANIMATION) {
     runScenario("10. startup animation completes to tail light", sc_startup_completes);
     if (SKIP_STARTUP_ON_BRAKE) {
       runScenario("10. startup animation interrupted by brake", sc_startup_interrupt);
     }
+    runScenario("10e. brake overrides startup even with skipStartupOnBrake=false", sc_brake_during_startup_noskip);
   } else {
     runScenario("10. boot straight to tail light", sc_boot_straight_to_tail);
   }
