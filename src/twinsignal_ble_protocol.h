@@ -10,7 +10,7 @@
 #define TWINSIGNAL_FW_VERSION_PATCH 0
 
 #define TWINSIGNAL_BLE_PROTOCOL_MAJOR 3
-#define TWINSIGNAL_BLE_PROTOCOL_MINOR 1
+#define TWINSIGNAL_BLE_PROTOCOL_MINOR 2
 
 #define TWINSIGNAL_PRODUCT_ID       0x0002
 #define TWINSIGNAL_HARDWARE_FAMILY  0x02 // ESP32-C3
@@ -93,7 +93,8 @@ enum TwinSignalSecurityFlag : uint8_t {
   TS_SECURITY_ENROLLMENT_OPEN    = 0x04,
   TS_SECURITY_LOCKED_OUT         = 0x08,
   TS_SECURITY_HAS_PAIRED_DEVICES = 0x10,
-  TS_SECURITY_RECOVERY_SET       = 0x20
+  TS_SECURITY_RECOVERY_SET       = 0x20,
+  TS_SECURITY_OTA_OWNER_ONLY     = 0x40 // new in v3.2: OTA write path is owner-gated
 };
 
 enum TwinSignalAuthorizedDeviceFlag : uint8_t {
@@ -150,6 +151,24 @@ enum TwinSignalConfigOpcode : uint8_t {
   TS_OP_OTA_ABORT            = 0x63,
   TS_OP_OTA_CONFIRM          = 0x64
 };
+
+// Unified BLE auth spec v3.2 (Section 11): the OTA write path (BEGIN, DATA,
+// END, CONFIRM) requires an OWNER session. OTA_ABORT and every non-owner
+// opcode stay available to any authorized session; the device-management
+// opcodes (0x30-0x33) keep their own per-case owner gates. The firmware
+// dispatcher and the host test suite evaluate this exact function so the
+// gate cannot drift between them.
+inline bool twinsignalOpRequiresOwnerSession(uint8_t opcode) {
+  switch (opcode) {
+    case TS_OP_OTA_BEGIN:
+    case TS_OP_OTA_DATA:
+    case TS_OP_OTA_END:
+    case TS_OP_OTA_CONFIRM:
+      return true;
+    default:
+      return false;
+  }
+}
 
 enum TwinSignalStatusCode : uint8_t {
   TS_STATUS_OK               = 0x00,

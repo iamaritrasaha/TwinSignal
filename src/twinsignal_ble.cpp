@@ -783,7 +783,7 @@ static void publishSnapshotAndCaps(const TwinSignalRuntimeConfig& cfg) {
     if (s_authMux) xSemaphoreGive(s_authMux);
 
     TwinSignalCapabilitiesPacket caps{};
-    caps.version = 3;
+    caps.version = TWINSIGNAL_BLE_PROTOCOL_MAJOR;
     caps.hardwareFamily = TWINSIGNAL_HARDWARE_FAMILY;
     caps.featureMask = 0x000003FFu;
     caps.configRevision = cfg.configRevision;
@@ -793,7 +793,7 @@ static void publishSnapshotAndCaps(const TwinSignalRuntimeConfig& cfg) {
     caps.otaActiveSlot = activeOtaSlot();
     caps.otaFlags = computeOtaFlags();
     caps.maxPixelsPerStrip = 120;
-    caps.securityFlags = TS_SECURITY_AUTH_REQUIRED |
+    caps.securityFlags = TS_SECURITY_AUTH_REQUIRED | TS_SECURITY_OTA_OWNER_ONLY |
                          (claimed ? TS_SECURITY_OWNER_CLAIMED : 0) |
                          (enrollOpen ? TS_SECURITY_ENROLLMENT_OPEN : 0) |
                          (lockedOut ? TS_SECURITY_LOCKED_OUT : 0) |
@@ -1955,6 +1955,14 @@ void poll(
     if (s_authMux) xSemaphoreTake(s_authMux, portMAX_DELAY);
     isOwnerSession = s_authSession.isOwner(item.connHandle);
     if (s_authMux) xSemaphoreGive(s_authMux);
+
+    // Unified auth spec v3.2: OTA_BEGIN/DATA/END/CONFIRM require an OWNER
+    // session. OTA_ABORT and all other opcodes stay available to any
+    // authorized session. The TSOT trailer/integrity policy is unchanged.
+    if (twinsignalOpRequiresOwnerSession(op) && !isOwnerSession) {
+      sendResult(op, counter, TS_STATUS_UNAUTHORIZED, cfg.configRevision);
+      continue;
+    }
 
     uint8_t status = TS_STATUS_OK;
     bool changed = false;

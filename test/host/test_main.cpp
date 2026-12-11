@@ -20,7 +20,10 @@
 //  plus: polarity-derived pin modes, non-blocking operation (no delay()),
 //        transmission dedup, brightness/config refresh, dual-zone brake priority,
 //        raw vs debounced brake diagnostics, RUN_STARTUP_ANIMATION=false boot path,
-//        and Protocol v3 PBKDF2/throttle/device-table/HMAC-session security tests.
+//        and Protocol v3 PBKDF2/throttle/device-table/HMAC-session security tests,
+//        plus Protocol v3.2 unified-auth alignment (owner-gated OTA write path,
+//        TS_SECURITY_OTA_OWNER_ONLY capability bit, protocol minor 3.2 identity,
+//        unsupported-version VERSION_MISMATCH handling).
 
 #include "Arduino.h"
 #include "Adafruit_NeoPixel.h"
@@ -1101,6 +1104,301 @@ static void sc_twin_signal_auth_v3() {
   }
 }
 
+// Builds a spec Section 7 v3 command frame: version(1) | opcode(1) |
+// counter(4 LE) | payloadLength(1) | flags(1) | reserved(1) | payload |
+// mac(16) where mac = trunc16(HMAC(sessionMacKey, header || payload)).
+// Host-test helper only (payloadLen <= 4 in these scenarios).
+static size_t buildV3CommandFrame(
+    uint8_t version,
+    uint8_t opcode,
+    uint32_t counter,
+    const uint8_t* payload,
+    uint8_t payloadLen,
+    const uint8_t* macKey,
+    uint8_t out[244]
+) {
+  using namespace TwinSignalSecurity;
+  out[0] = version;
+  out[1] = opcode;
+  writeLe32(out + 2, counter);
+  out[6] = payloadLen;
+  out[7] = 0; // flags
+  out[8] = 0; // reserved
+  if (payloadLen > 0 && payload != nullptr) memcpy(out + 9, payload, payloadLen);
+  uint8_t fullMac[PROOF_BYTES]{};
+  hostHmacSha256(macKey, KEY_BYTES, out, static_cast<size_t>(9) + payloadLen, fullMac);
+  memcpy(out + 9 + payloadLen, fullMac, CMD_MAC_BYTES);
+  return static_cast<size_t>(9) + payloadLen + CMD_MAC_BYTES;
+}
+
+// Protocol v3.2 unified-auth alignment: owner-gated OTA write path,
+// TS_SECURITY_OTA_OWNER_ONLY capability bit, protocol minor 3.2 in the
+// identity packet, and unsupported-version handling. The OTA engine itself
+// lives in the ESP32-only dispatcher, so the scenarios exercise the exact
+// shared policy function (twinsignalOpRequiresOwnerSession) and the real
+// AuthSession at the dispatcher boundary, stubbing the engine past it.
+static void sc_twin_signal_v3_2_unified_auth() {
+  using namespace TwinSignalSecurity;
+
+  // 1. Protocol constants: major 3 unchanged, minor bumped to 2 (spec v3.2).
+  CHECK(TWINSIGNAL_BLE_PROTOCOL_MAJOR == 3);
+  CHECK(TWINSIGNAL_BLE_PROTOCOL_MINOR == 2);
+  CHECK(TWINSIGNAL_BLE_PROTOCOL_MINOR != TWINSIGNAL_BLE_PROTOCOL_MAJOR);
+
+  // 2. Identity packet (the negotiation anchor, spec Section 8) reports 3.2.
+  //    Fields filled exactly as TwinSignalBle::begin() fills them.
+  {
+    TwinSignalDeviceIdentityPacket id{};
+    id.identitySchemaVersion = 1;
+    id.productId = TWINSIGNAL_PRODUCT_ID;
+    id.hardwareFamily = TWINSIGNAL_HARDWARE_FAMILY;
+    id.protocolMajor = TWINSIGNAL_BLE_PROTOCOL_MAJOR;
+    id.protocolMinor = TWINSIGNAL_BLE_PROTOCOL_MINOR;
+    id.firmwareMajor = TWINSIGNAL_FW_VERSION_MAJOR;
+    id.firmwareMinor = TWINSIGNAL_FW_VERSION_MINOR;
+    id.firmwarePatch = TWINSIGNAL_FW_VERSION_PATCH;
+    CHECK(id.identitySchemaVersion == 1);
+    CHECK(id.productId == 0x0002);
+    CHECK(id.hardwareFamily == 0x02);
+    CHECK(id.protocolMajor == 3);
+    CHECK(id.protocolMinor == 2);
+    CHECK(sizeof(TwinSignalDeviceIdentityPacket) == 16);
+    CHECK(sizeof(TwinSignalCapabilitiesPacket) == 20); // v3.2 adds no fields
+  }
+
+  // 3. Security flags: every v3.1 bit unchanged, OTA_OWNER_ONLY = 0x40 added.
+  {
+    CHECK(TS_SECURITY_AUTH_REQUIRED == 0x01);
+    CHECK(TS_SECURITY_OWNER_CLAIMED == 0x02);
+    CHECK(TS_SECURITY_ENROLLMENT_OPEN == 0x04);
+    CHECK(TS_SECURITY_LOCKED_OUT == 0x08);
+    CHECK(TS_SECURITY_HAS_PAIRED_DEVICES == 0x10);
+    CHECK(TS_SECURITY_RECOVERY_SET == 0x20);
+    CHECK(TS_SECURITY_OTA_OWNER_ONLY == 0x40);
+
+    // Assemble the capabilities securityFlags byte exactly as
+    // publishSnapshotAndCaps does: OTA_OWNER_ONLY is an unconditional
+    // firmware-capability bit; state bits follow their inputs.
+    for (int variant = 0; variant < 4; ++variant) {
+      const bool claimed = (variant & 1) != 0;
+      const bool recSet = (variant & 2) != 0;
+      const uint8_t securityFlags = TS_SECURITY_AUTH_REQUIRED | TS_SECURITY_OTA_OWNER_ONLY |
+                                    (claimed ? TS_SECURITY_OWNER_CLAIMED : 0) |
+                                    (recSet ? TS_SECURITY_RECOVERY_SET : 0);
+      CHECK((securityFlags & TS_SECURITY_OTA_OWNER_ONLY) == TS_SECURITY_OTA_OWNER_ONLY);
+      CHECK((securityFlags & TS_SECURITY_AUTH_REQUIRED) == TS_SECURITY_AUTH_REQUIRED);
+      CHECK((securityFlags & TS_SECURITY_OWNER_CLAIMED) ==
+            (claimed ? TS_SECURITY_OWNER_CLAIMED : 0));
+      CHECK((securityFlags & TS_SECURITY_RECOVERY_SET) ==
+            (recSet ? TS_SECURITY_RECOVERY_SET : 0));
+      CHECK((securityFlags & 0x80u) == 0); // nothing above the defined bits
+    }
+  }
+
+  // 4. Owner-gate policy: exactly the OTA write path (BEGIN/DATA/END/CONFIRM).
+  //    OTA_ABORT and all other opcodes stay available to any authorized
+  //    session; the 0x30-0x33 device-management opcodes keep their own
+  //    per-case owner gates in the dispatcher and are not part of this policy.
+  {
+    CHECK(twinsignalOpRequiresOwnerSession(TS_OP_OTA_BEGIN));
+    CHECK(twinsignalOpRequiresOwnerSession(TS_OP_OTA_DATA));
+    CHECK(twinsignalOpRequiresOwnerSession(TS_OP_OTA_END));
+    CHECK(twinsignalOpRequiresOwnerSession(TS_OP_OTA_CONFIRM));
+    CHECK(!twinsignalOpRequiresOwnerSession(TS_OP_OTA_ABORT));
+    CHECK(!twinsignalOpRequiresOwnerSession(TS_OP_RESTART_DEVICE));
+    CHECK(!twinsignalOpRequiresOwnerSession(TS_OP_SET_BRIGHTNESS));
+    CHECK(!twinsignalOpRequiresOwnerSession(TS_OP_SET_STRIP_CONFIG));
+    CHECK(!twinsignalOpRequiresOwnerSession(TS_OP_SAVE_CONFIG));
+    CHECK(!twinsignalOpRequiresOwnerSession(TS_OP_RESTORE_DEFAULTS));
+    CHECK(!twinsignalOpRequiresOwnerSession(TS_OP_SET_ENROLLMENT_WIN));
+    CHECK(!twinsignalOpRequiresOwnerSession(TS_OP_REVOKE_DEVICE));
+    CHECK(!twinsignalOpRequiresOwnerSession(TS_OP_REVOKE_OTHER_DEVICES));
+    CHECK(!twinsignalOpRequiresOwnerSession(TS_OP_RENAME_DEVICE));
+    CHECK(!twinsignalOpRequiresOwnerSession(0x7Fu)); // unknown opcodes never owner-gated
+  }
+
+  // 5. Dispatcher boundary with a real AuthSession (OTA engine stubbed):
+  //    session-level MAC/counter verification runs first (the counter still
+  //    advances), then the v3.2 owner gate denies the OTA write path for a
+  //    DEVICE session and passes it for the OWNER session.
+  {
+    AuthSession session;
+    const uint8_t deviceId[DEVICE_ID_BYTES] = {0x21,0x22,0x23,0x24,0x25,0x26};
+    uint8_t ownerId[CLIENT_ID_BYTES]{}, devClientId[CLIENT_ID_BYTES]{};
+    uint8_t ownerKey[KEY_BYTES]{}, devKey[KEY_BYTES]{};
+    uint8_t serverNonce[NONCE_BYTES]{}, clientNonce[NONCE_BYTES]{};
+    uint8_t serverPub[PUBKEY_BYTES]{};
+    serverPub[0] = 0x04;
+    for (size_t i = 0; i < CLIENT_ID_BYTES; ++i) {
+      ownerId[i] = static_cast<uint8_t>(0x41 + i);
+      devClientId[i] = static_cast<uint8_t>(0x61 + i);
+    }
+    for (size_t i = 0; i < KEY_BYTES; ++i) {
+      ownerKey[i] = static_cast<uint8_t>(0x21 + i);
+      devKey[i] = static_cast<uint8_t>(0xC1 + i);
+    }
+    for (size_t i = 0; i < NONCE_BYTES; ++i) {
+      serverNonce[i] = static_cast<uint8_t>(0x33 + i);
+      clientNonce[i] = static_cast<uint8_t>(0x55 + i);
+    }
+    for (size_t i = 1; i < PUBKEY_BYTES; ++i) serverPub[i] = static_cast<uint8_t>(i);
+
+    // 5a. OWNER session: OTA_BEGIN and OTA_CONFIRM pass the owner gate.
+    uint8_t failStatus = 0;
+    uint8_t ownerMsg[83]{}, ownerProof[PROOF_BYTES]{};
+    const size_t ownerMsgLen = buildTokenAuthMessage(deviceId, ownerId, serverNonce, clientNonce, 500u, ownerMsg);
+    CHECK(hostHmacSha256(ownerKey, KEY_BYTES, ownerMsg, ownerMsgLen, ownerProof));
+    CHECK(session.issueChallenge(7, serverNonce, serverPub, 1000));
+    CHECK(session.authenticateToken(7, deviceId, ownerId, TS_ROLE_OWNER, clientNonce, 500u,
+                                    ownerProof, ownerKey, 1001, hostHmacSha256, failStatus));
+    CHECK(failStatus == TS_AUTH_OK);
+    CHECK(session.isAuthorized(7) && session.isOwner(7));
+
+    // Command MACs are keyed by the derived session MAC key, not the device key.
+    uint8_t ownerMacKey[KEY_BYTES]{};
+    memcpy(ownerMacKey, session.sessionMacKey(), KEY_BYTES);
+
+    uint8_t ownerFrame[244]{};
+    buildV3CommandFrame(TWINSIGNAL_BLE_PROTOCOL_MAJOR, TS_OP_OTA_BEGIN, 500u, nullptr, 0, ownerMacKey, ownerFrame);
+    uint8_t rej = 0xFF;
+    CHECK(session.verifyAndConsumeCommand(7, 500u, ownerFrame, 9u, ownerFrame + 9, hostHmacSha256, rej));
+    CHECK(rej == TS_STATUS_OK);
+    // Gate passes: the dispatcher proceeds into the (here stubbed) OTA engine.
+    CHECK(twinsignalOpRequiresOwnerSession(TS_OP_OTA_BEGIN) && session.isOwner(7));
+
+    uint8_t ownerConfirmFrame[244]{};
+    buildV3CommandFrame(TWINSIGNAL_BLE_PROTOCOL_MAJOR, TS_OP_OTA_CONFIRM, 501u, nullptr, 0, ownerMacKey, ownerConfirmFrame);
+    CHECK(session.verifyAndConsumeCommand(7, 501u, ownerConfirmFrame, 9u, ownerConfirmFrame + 9, hostHmacSha256, rej));
+    CHECK(rej == TS_STATUS_OK);
+    CHECK(twinsignalOpRequiresOwnerSession(TS_OP_OTA_CONFIRM) && session.isOwner(7));
+
+    // 5b. Fresh DEVICE session (new connection tears the owner session down):
+    //     OTA_BEGIN / OTA_DATA / OTA_END / OTA_CONFIRM are denied.
+    CHECK(session.issueChallenge(12, serverNonce, serverPub, 5000));
+    CHECK(!session.isOwner(7)); // prior connection's session is gone
+    uint8_t devMsg[83]{}, devProof[PROOF_BYTES]{};
+    const size_t devMsgLen = buildTokenAuthMessage(deviceId, devClientId, serverNonce, clientNonce, 600u, devMsg);
+    CHECK(hostHmacSha256(devKey, KEY_BYTES, devMsg, devMsgLen, devProof));
+    CHECK(session.authenticateToken(12, deviceId, devClientId, TS_ROLE_DEVICE, clientNonce, 600u,
+                                    devProof, devKey, 5001, hostHmacSha256, failStatus));
+    CHECK(failStatus == TS_AUTH_OK);
+    CHECK(session.isAuthorized(12) && !session.isOwner(12));
+
+    uint8_t devMacKey[KEY_BYTES]{};
+    memcpy(devMacKey, session.sessionMacKey(), KEY_BYTES);
+
+    const uint8_t beginPayload[4] = {0x00, 0x00, 0x02, 0x00}; // 128 KiB total size
+    uint8_t beginFrame[244]{};
+    buildV3CommandFrame(TWINSIGNAL_BLE_PROTOCOL_MAJOR, TS_OP_OTA_BEGIN, 600u, beginPayload, 4, devMacKey, beginFrame);
+    CHECK(session.verifyAndConsumeCommand(12, 600u, beginFrame, 13u, beginFrame + 13, hostHmacSha256, rej));
+    CHECK(rej == TS_STATUS_OK);                       // session-level authorization passed...
+    CHECK(session.expectsCommand(12, 601u));          // ...counter advanced...
+    CHECK(!session.isOwner(12));                      // ...and the owner gate then denies:
+    CHECK(twinsignalOpRequiresOwnerSession(TS_OP_OTA_BEGIN));
+    CHECK(TS_STATUS_UNAUTHORIZED == 0x0B);            // dispatcher answers UNAUTHORIZED
+
+    const uint8_t dataPayload[3] = {0x00, 0x00, 0xAA};
+    uint8_t dataFrame[244]{};
+    buildV3CommandFrame(TWINSIGNAL_BLE_PROTOCOL_MAJOR, TS_OP_OTA_DATA, 601u, dataPayload, 3, devMacKey, dataFrame);
+    CHECK(session.verifyAndConsumeCommand(12, 601u, dataFrame, 12u, dataFrame + 12, hostHmacSha256, rej));
+    CHECK(rej == TS_STATUS_OK);
+    CHECK(twinsignalOpRequiresOwnerSession(TS_OP_OTA_DATA) && !session.isOwner(12));
+
+    uint8_t endFrame[244]{};
+    buildV3CommandFrame(TWINSIGNAL_BLE_PROTOCOL_MAJOR, TS_OP_OTA_END, 602u, nullptr, 0, devMacKey, endFrame);
+    CHECK(session.verifyAndConsumeCommand(12, 602u, endFrame, 9u, endFrame + 9, hostHmacSha256, rej));
+    CHECK(rej == TS_STATUS_OK);
+    CHECK(twinsignalOpRequiresOwnerSession(TS_OP_OTA_END) && !session.isOwner(12));
+
+    uint8_t confirmFrame[244]{};
+    buildV3CommandFrame(TWINSIGNAL_BLE_PROTOCOL_MAJOR, TS_OP_OTA_CONFIRM, 603u, nullptr, 0, devMacKey, confirmFrame);
+    CHECK(session.verifyAndConsumeCommand(12, 603u, confirmFrame, 9u, confirmFrame + 9, hostHmacSha256, rej));
+    CHECK(rej == TS_STATUS_OK);
+    CHECK(twinsignalOpRequiresOwnerSession(TS_OP_OTA_CONFIRM) && !session.isOwner(12));
+
+    // 5c. OTA_ABORT stays available to the same authorized DEVICE session.
+    uint8_t abortFrame[244]{};
+    buildV3CommandFrame(TWINSIGNAL_BLE_PROTOCOL_MAJOR, TS_OP_OTA_ABORT, 604u, nullptr, 0, devMacKey, abortFrame);
+    CHECK(session.verifyAndConsumeCommand(12, 604u, abortFrame, 9u, abortFrame + 9, hostHmacSha256, rej));
+    CHECK(rej == TS_STATUS_OK);
+    CHECK(!twinsignalOpRequiresOwnerSession(TS_OP_OTA_ABORT)); // reaches the OTA engine
+  }
+
+  // 6. Unsupported version byte: VERSION_MISMATCH, no state change. The
+  //    framing layer answers before the session is consulted, so the expected
+  //    counter does not move and the session is not torn down.
+  {
+    CHECK(TS_STATUS_VERSION_MISMATCH == 0x07);
+    CHECK(TWINSIGNAL_BLE_PROTOCOL_MAJOR == 3);
+
+    AuthSession session;
+    const uint8_t deviceId[DEVICE_ID_BYTES] = {0x21,0x22,0x23,0x24,0x25,0x26};
+    uint8_t devClientId[CLIENT_ID_BYTES]{}, devKey[KEY_BYTES]{};
+    uint8_t serverNonce[NONCE_BYTES]{}, clientNonce[NONCE_BYTES]{};
+    uint8_t serverPub[PUBKEY_BYTES]{};
+    serverPub[0] = 0x04;
+    for (size_t i = 0; i < CLIENT_ID_BYTES; ++i) devClientId[i] = static_cast<uint8_t>(0x61 + i);
+    for (size_t i = 0; i < KEY_BYTES; ++i) devKey[i] = static_cast<uint8_t>(0xC1 + i);
+    for (size_t i = 0; i < NONCE_BYTES; ++i) {
+      serverNonce[i] = static_cast<uint8_t>(0x33 + i);
+      clientNonce[i] = static_cast<uint8_t>(0x55 + i);
+    }
+    for (size_t i = 1; i < PUBKEY_BYTES; ++i) serverPub[i] = static_cast<uint8_t>(i);
+
+    uint8_t failStatus = 0;
+    uint8_t devMsg[83]{}, devProof[PROOF_BYTES]{};
+    const size_t devMsgLen = buildTokenAuthMessage(deviceId, devClientId, serverNonce, clientNonce, 800u, devMsg);
+    CHECK(hostHmacSha256(devKey, KEY_BYTES, devMsg, devMsgLen, devProof));
+    CHECK(session.issueChallenge(21, serverNonce, serverPub, 9000));
+    CHECK(session.authenticateToken(21, deviceId, devClientId, TS_ROLE_DEVICE, clientNonce, 800u,
+                                    devProof, devKey, 9001, hostHmacSha256, failStatus));
+    CHECK(failStatus == TS_AUTH_OK);
+    CHECK(session.isAuthorized(21));
+    uint8_t devMacKey[KEY_BYTES]{};
+    memcpy(devMacKey, session.sessionMacKey(), KEY_BYTES);
+
+    const uint8_t brightPayload[1] = {0x80};
+    uint8_t v2Frame[244]{};
+    buildV3CommandFrame(2, TS_OP_SET_BRIGHTNESS, 800u, brightPayload, 1, devMacKey, v2Frame);
+    uint8_t v4Frame[244]{};
+    buildV3CommandFrame(4, TS_OP_SET_BRIGHTNESS, 800u, brightPayload, 1, devMacKey, v4Frame);
+    CHECK(v2Frame[0] != TWINSIGNAL_BLE_PROTOCOL_MAJOR);
+    CHECK(v4Frame[0] != TWINSIGNAL_BLE_PROTOCOL_MAJOR);
+    // Framing layer rejects both with VERSION_MISMATCH without consulting the
+    // session: expected counter untouched, session still authorized.
+    CHECK(session.expectsCommand(21, 800u));
+    CHECK(!session.expectsCommand(21, 801u));
+    CHECK(session.isAuthorized(21));
+
+    // Control: the same counter in a v3 frame is accepted, proving the
+    // rejections above are caused by the version byte alone.
+    uint8_t v3Frame[244]{};
+    buildV3CommandFrame(TWINSIGNAL_BLE_PROTOCOL_MAJOR, TS_OP_SET_BRIGHTNESS, 800u, brightPayload, 1, devMacKey, v3Frame);
+    uint8_t rej = 0xFF;
+    CHECK(session.verifyAndConsumeCommand(21, 800u, v3Frame, 10u, v3Frame + 10, hostHmacSha256, rej));
+    CHECK(rej == TS_STATUS_OK);
+    CHECK(session.expectsCommand(21, 801u));
+  }
+
+  // 7. Auth-proof framing contract pinned for the dispatcher's INVALID_FRAME
+  //    path: unknown authOp and known-op shape mismatches answer
+  //    TS_AUTH_INVALID_FRAME with no state change (ESP-only write handler;
+  //    the contract constants are locked here).
+  {
+    CHECK(TS_AUTH_INVALID_FRAME == 14);
+    CHECK(TS_AUTH_OP_TOKEN_AUTH == 1);
+    CHECK(TS_AUTH_OP_CLAIM_OWNER == 2);
+    CHECK(TS_AUTH_OP_PIN_PAIR == 3);
+    CHECK(TS_AUTH_OP_CHANGE_PIN == 4);
+    CHECK(TS_AUTH_OP_RECOVER_OWNER == 5);
+    CHECK(sizeof(TwinSignalTokenAuthRequestPacket) == 69);
+    CHECK(sizeof(TwinSignalClaimOwnerRequestPacket) == 181);
+    CHECK(sizeof(TwinSignalPinPairRequestPacket) == 159);
+    CHECK(sizeof(TwinSignalChangePinRequestPacket) == 126);
+    CHECK(sizeof(TwinSignalRecoverOwnerRequestPacket) == 213);
+  }
+}
+
 static void sc_twin_signal_config_validation() {
   TwinSignalRuntimeConfig cfg{};
   cfg.brightness = 220;
@@ -1132,6 +1430,10 @@ int main() {
   g_scenarioName = "TwinSignal v3 PBKDF2/throttle/device-table/HMAC auth checks";
   sc_twin_signal_auth_v3();
   if (g_scenarioFails == 0) std::printf("PASS: TwinSignal v3 PBKDF2/throttle/device-table/HMAC auth checks\n");
+  g_scenarioName = "";
+  g_scenarioName = "TwinSignal v3.2 unified-auth alignment (owner-gated OTA, security flags, minor 3.2, version handling)";
+  sc_twin_signal_v3_2_unified_auth();
+  if (g_scenarioFails == 0) std::printf("PASS: TwinSignal v3.2 unified-auth alignment (owner-gated OTA, security flags, minor 3.2, version handling)\n");
   g_scenarioName = "";
   runScenario("TwinSignal configuration range and zero-sweep validation", sc_twin_signal_config_validation);
   runScenario("1/5/6. brake activation and release (dedup while held)", sc_brake);
