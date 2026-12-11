@@ -246,22 +246,27 @@ secret. A brute-forcer faces 128 bits plus the persisted throttle.
 
 ## 7. Authenticated commands, counters, and replay protection
 
-On both products, mutating commands sent by a v3 session use a 9-byte header
-framing on the existing command characteristic:
+On both products, mutating commands sent by a v3 session use a 9-byte command
+header on the existing command characteristic, followed by the payload and a
+16-byte truncated MAC. The header SIZE is shared; the internal layout is
+per-product and locked by each product's parser:
 
 ```
-version(1=3) | opcode(1) | counter(4 LE) | payloadLength(1) | flags(1)
-reserved(1) | payload(0..219) | mac(16, truncated HMAC-SHA256)
+TwinSignal : version(1=3) | opcode(1) | counter(4 LE) | payloadLength(2 LE)
+PulseShift : version(1=3) | opcode(1) | counter(4 LE) | payloadLength(1) | flags(1) | reserved(1)
 ```
 
-Total frame ≤ 244 bytes. `mac = trunc16(HMAC(sessionMacKey, header ‖ payload))`
-— the MAC covers the versioned header (including counter) and payload.
+Total frame ≤ 244 bytes (`mac = trunc16(HMAC(sessionMacKey, header ‖ payload))`
+— the MAC covers the versioned header (including counter) and payload).
 
 Server verification order: session authorized for this connection → MAC
 constant-time compare → `counter == expectedCounter` (strictly sequential,
 starting at the session's `firstCounter`). `REPLAY` status on counter mismatch;
 the counter is not advanced; the session is not torn down, but a repeated
-mismatch MUST be surfaced to the user by the app as a lost-command error.
+mismatch MUST be surfaced to the user by the app as a lost-command error. A
+server that drops a command for any reason (e.g. full command queue) MUST log
+the drop; the client will observe a `REPLAY` on its next command and resync by
+re-establishing the session.
 
 Responses use the 20-byte result packet with `version = 3`:
 
@@ -271,8 +276,23 @@ activeRevision(4 LE) | payloadLength(1) | payload(7)
 ```
 
 Responses are not MACed (they are advisory; commands are the trust boundary).
-Read-only queries (capabilities, snapshot, arg ranges, diagnostics, telemetry
-characteristics) remain unauthenticated and use their existing v1/v2 framings.
+Read-only queries (capabilities, snapshot, arg ranges, diagnostics, OTA status,
+telemetry characteristics) remain unauthenticated, keep their existing v1/v2
+framings on BOTH products regardless of session state, and stay available to
+all clients. The running-image digest chunk queries of PulseShift
+(`OTA_STATUS` with a payload) are therefore issued v2-framed under v3 sessions;
+a v3-framed digest query is answered `INVALID_PARAM`.
+
+`OTA_STATUS` under v3 framing (PulseShift) uses a packed 7-byte payload so no
+state is lost to the shorter result payload:
+
+```
+[0] OtaEngine state
+[1] active running slot
+[2..4] bytesWritten (u24 LE; OTA packages are ≤ 1.25 MiB so 24 bits suffice)
+[5] ESP-IDF OTA image state (0xFF if unavailable)
+[6] rollback-candidate flag (1 = rollback possible)
+```
 
 Device-management opcodes are per-product (the auth op codes in Section 6 are
 the cross-product contract):

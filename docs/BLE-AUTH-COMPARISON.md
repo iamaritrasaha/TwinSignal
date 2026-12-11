@@ -28,7 +28,7 @@ one test matrix, and one Android experience.
 
 | Dimension | PulseShift (2.8.0) | TwinSignal (1.2.0, v3.1) | Unified decision |
 |---|---|---|---|
-| BLE stack | Bluedroid (`BLEDevice`) | NimBLE-Arduino | Keep per-product stack; spec is stack-agnostic |
+| BLE stack | NimBLE-Arduino | NimBLE-Arduino | Keep per-product stack; spec is stack-agnostic |
 | Service UUID | `fe12d210-…` | `fe13d210-…` | Keep; documented per product |
 | Identity concept | None (name + caps only) | Identity characteristic, product id 0x0002 | Both expose identity char; PulseShift product id 0x0001 |
 | Enrollment | `ENROLL_OWNER` (0x24), 12-byte raw secret, **requires physical BOOT window** | `CLAIM_OWNER` auth op, app-controlled, no button | Adopt v3 claim; BOOT-gated enrollment retired |
