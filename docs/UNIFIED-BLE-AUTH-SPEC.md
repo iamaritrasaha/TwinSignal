@@ -257,7 +257,7 @@ PulseShift : version(1=3) | opcode(1) | counter(4 LE) | payloadLength(1) | flags
 ```
 
 Total frame ≤ 244 bytes (`mac = trunc16(HMAC(sessionMacKey, header ‖ payload))`
-— the MAC covers the versioned header (including counter) and payload).
+- the MAC covers the versioned header (including counter) and payload).
 
 Server verification order: session authorized for this connection → MAC
 constant-time compare → `counter == expectedCounter` (strictly sequential,
@@ -303,17 +303,17 @@ the cross-product contract):
 | Revoke device | `0x31` | `0x35` |
 | Revoke other devices | `0x32` | `0x36` |
 | Rename device | `0x33` | `0x37` |
-| OTA begin/data/end/abort/confirm | `0x60`–`0x64` | `0x60`–`0x64` (0x65 status) |
+| OTA begin/data/end/abort/confirm | `0x60`-`0x64` | `0x60`-`0x64` (0x65 status) |
 | Restart device | `0x51` | `0x51` |
 
-(PulseShift `0x30`–`0x32` remain the existing staged-transaction opcodes.
+(PulseShift `0x30`-`0x32` remain the existing staged-transaction opcodes.
 PulseShift SET_*/SAVE/calibration opcodes keep their v2 numbers; only the frame
 version byte changes to 3 when the session is a v3 session.)
 
 Both products MUST accept v2-framed reads from old clients while unclaimed, and
 MUST reject v2-framed mutations from any client once v3-authentication is in
 force, with status `VERSION_MISMATCH` (PulseShift) / `VERSION_MISMATCH`
-(TwinSignal 0x07) — never a silent success and never a fallback to a weaker
+(TwinSignal 0x07) - never a silent success and never a fallback to a weaker
 path.
 
 ## 8. Version negotiation and unsupported-version handling
@@ -393,7 +393,7 @@ The first successful v3 `CLAIM_OWNER` / `PIN_PAIR` / `RECOVER_OWNER` wipes the
 legacy secret, sets `legacyDisabled = 1` in the `psauth` namespace, and the
 legacy ops (`0x24/0x25/0x26` and v2-framed mutations) then answer
 `VERSION_MISMATCH` permanently. `ENROLL_OWNER` (0x24) is rejected on v3.2
-firmware in all states — no new BOOT-gated enrollments are created. The BOOT
+firmware in all states - no new BOOT-gated enrollments are created. The BOOT
 button retains no security function on v3.2 firmware.
 
 ## 14. Test matrix (host suites + Android JVM tests, both products)

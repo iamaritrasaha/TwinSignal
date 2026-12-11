@@ -1179,7 +1179,7 @@ class AuthDevicesCb : public NimBLECharacteristicCallbacks {
 
     size_t totalLen = sizeof(TwinSignalAuthorizedDevicesHeader);
     if (s_authMux) xSemaphoreTake(s_authMux, portMAX_DELAY);
-    if (!s_authSession.isAuthorized(connInfo.getConnHandle())) {
+    if (!s_authSession.isOwner(connInfo.getConnHandle())) {
       hdr->status = TS_AUTH_UNAUTHORIZED;
       hdr->count = 0;
     } else {
