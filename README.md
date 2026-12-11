@@ -30,7 +30,6 @@ TwinSignal is intended to *read* a motorcycle's original brake and indicator sig
 | Brake input | **GPIO3** | input | HIGH, internal pull-up, active LOW | No reset-time role; idles at its inactive level (brake released) even unpowered-switch. |
 | Left indicator input | **GPIO0** | input | LOW, internal pull-down, active HIGH | Has **no strapping role on ESP32-C3** (unlike classic ESP32), so idling LOW at reset cannot affect boot. |
 | Right indicator input | **GPIO1** | input | LOW, internal pull-down, active HIGH | As GPIO0. |
-| Setup / recovery button | **GPIO9** | input | HIGH, internal pull-up, active LOW | Read-only sample of the onboard ESP32-C3 `BOOT` button after boot (`< 5 s` opens 60 s BLE PIN setup when unset; `>= 5 s` factory-resets PIN and paired device list). Never driven as output. |
 
 Reserved pins — do not use:
 
@@ -38,7 +37,7 @@ Reserved pins — do not use:
 |---|---|
 | GPIO2 | Strapping pin: must be HIGH at reset for SPI-flash boot. An active-HIGH indicator input idling LOW here could put the board into a bad boot mode. |
 | GPIO8 | Strapping pin; drives the onboard blue LED on Super Minis. |
-| GPIO9 | Strapping pin; wired to the BOOT button (internal pull-up). |
+| GPIO9 | Strapping pin wired to the onboard ESP32-C3 `BOOT` button; kept exclusively for ROM bootloader firmware flashing and never polled by TwinSignal runtime logic. |
 | GPIO6, GPIO7 | Broken out on some revisions but constrained (wired JTAG / flash-adjacent); treated as reserved. |
 | GPIO20, GPIO21 | UART0 (`TX`=GPIO21, `RX`=GPIO20) — the serial console and the Wokwi serial monitor. |
 | GPIO10 | Free and safe; deliberately left as spare for expansion (status LED, buzzer, future inputs). |
@@ -181,16 +180,19 @@ Serial output notes:
 
 ## BLE control & OTA updates
 
-The firmware runs a BLE GATT server (NimBLE-Arduino, protocol v3) alongside the lighting engine. **Autonomous tail, brake, and indicator lighting operates completely independently of Bluetooth and phone authentication** — if no phone is paired or BLE is disconnected, all lighting works identically.
+The firmware runs a BLE GATT server (NimBLE-Arduino, protocol v3.1) alongside the lighting engine. **Autonomous tail, brake, and indicator lighting operates completely independently of Bluetooth and phone authentication** — if no phone is paired or BLE is disconnected, all lighting works identically.
 
 Advertised device name: **TwinSignal**.
 
-### 6-digit PIN pairing & recovery
+### Ownership, 6-digit Owner PIN & zero-button recovery
 
-1. **First-time PIN setup:** On a factory/reset controller (`PIN_SET = 0`), press the ESP32-C3 `BOOT` button (`GPIO9`) briefly (`60 ms .. 5 s`) — or run `TSAUTH OPEN_SETUP` / `python tools/provision_pin.py --port COM7` while BLE is disconnected — to open a 60 s setup window. Set a unique 6-digit numeric PIN (`000000`–`999999`) from the companion app (`ECDH P-256` ephemeral key exchange) and write the PIN on your controller label.
-2. **Storage & logging:** The firmware stores only a random 16-byte salt + 4096-iteration `PBKDF2-HMAC-SHA256` verifier (`NVS "tsauth"`) and up to 8 paired phone slots (`clientId[16]`, sanitized label, per-device 256-bit `deviceKey`). Plaintext PINs, keys, proofs, and session MAC keys are never logged over `Serial` or BLE.
-3. **Automatic reconnect & failed-attempt throttling:** Paired phones persist their `clientId + deviceKey` in Android Keystore AES-GCM and authenticate silently (`TS_AUTH_OP_TOKEN_AUTH`) on reconnect or after OTA reboots. New PIN pairing attempts allow 3 free tries, then enforce exponential cooldowns (`15s, 30s, 60s, 120s, 240s, 300s cap`) persisted in NVS across reboots. Already-paired phones can still reconnect using their stored device token even during a PIN lockout.
-4. **Device management & physical recovery:** From an authenticated phone you can list paired phones (`...001d`), revoke an individual phone (`0x31`), revoke all other phones (`0x32`), or change the 6-digit PIN (`TS_AUTH_OP_CHANGE_PIN`). To recover from a forgotten PIN, hold `BOOT` (`GPIO9`) for `>= 5 s` (or send `TSAUTH RESET` over USB serial while BLE is disconnected) to clear the PIN, lockout state, and paired device table without interrupting lighting.
+No onboard physical buttons are used for ownership setup, adding devices, or owner recovery (`GPIO9`/`BOOT` remains solely the ESP32-C3 ROM bootloader pin for flashing).
+
+1. **First-time Owner Claim (direct BLE, zero-button):** On an unclaimed controller (`OWNER_CLAIMED = 0`), the first phone initiates ownership enrollment directly over BLE using ephemeral `ECDH P-256` key exchange (`TS_AUTH_OP_CLAIM_OWNER`). The owner creates and confirms a 6-digit Owner PIN (`000000`–`999999`), while PulseShift generates a 128-bit high-entropy Recovery Key (`16` bytes), displays it **once** for offline backup, and sends both wrapped over the ECDH session. The controller atomically stores only a salted `PBKDF2-HMAC-SHA256` (4096 iterations) PIN verifier, a salted SHA-256 Recovery Key verifier (`NVS "tsauth"`), and slot 0 with `role = TS_ROLE_OWNER` + a 256-bit per-device token. Simultaneous competing claims from a second BLE client are rejected cleanly (`TS_AUTH_ALREADY_CLAIMED` / `CLAIM_IN_PROGRESS`).
+2. **Owner vs paired-device sessions & automatic restore:** Every phone stores its own `clientId + role + deviceKey` inside Android Keystore AES-GCM and silently authenticates on reconnect or after OTA/power cycles via `TS_AUTH_OP_TOKEN_AUTH` without re-entering a PIN. Slot 0 holds the single `OWNER` role; ordinary paired phones receive `DEVICE` role (`TS_ROLE_DEVICE`) with distinct revocable 256-bit keys and never receive the owner's credential. Plaintext PINs, Recovery Keys, device tokens, and session MAC keys are never logged or persisted in plaintext.
+3. **Additional device authorization:** Only an authenticated `OWNER` session can open the temporary 60-second Add-Device window (`TS_OP_SET_ENROLLMENT_WIN`, `0x30`). Once opened, a second phone verifies the 6-digit Owner PIN (`TS_AUTH_OP_PIN_PAIR`), receives its own `TS_ROLE_DEVICE` credential, and closes the window automatically. Unauthenticated or closed enrollment attempts are rejected (`TS_AUTH_PAIRING_CLOSED`).
+4. **Owner management:** Authenticated `OWNER` sessions can change the Owner PIN (`TS_AUTH_OP_CHANGE_PIN`), list paired phones (`…001d`, showing owner and current-session flags), rename devices (`0x33`), revoke any secondary device (`0x31`), or revoke all secondary devices at once (`0x32`). Secondary `DEVICE` sessions can read status/config and manage lighting/OTA settings but receive `TS_STATUS_UNAUTHORIZED` / `TS_AUTH_OWNER_REQUIRED` on owner-only actions. Failed PIN or Recovery Key attempts share NVS-persisted exponential cooldowns (`15s, 30s, 60s, 120s, 240s, 300s cap` after 3 free attempts), while already-paired phones can still restore sessions via token auth.
+5. **Owner recovery without physical buttons (and service recovery fallback):** If the Owner PIN is forgotten or the owner switches phones, the owner authenticates directly over BLE (`TS_AUTH_OP_RECOVER_OWNER`) using `ECDH P-256` plus a proof derived from the 128-bit Recovery Key, atomically rotating the Owner PIN, Recovery Key verifier, and slot 0 Owner token while invalidating **all** previous owner and paired-device credentials. An unauthenticated nearby BLE client without the Recovery Key cannot claim ownership or reset the controller. If **both** the Owner PIN and the 128-bit Recovery Key are lost, there is intentionally no insecure BLE factory reset — run the physical wired USB service command while BLE is disconnected (`TSAUTH SERVICE_RESET CONFIRM` or `python tools/provision_pin.py --port COM7 --service-reset --confirm`) or re-flash erasing NVS (`esptool erase_flash`).
 
 ### GATT layout
 
@@ -203,18 +205,18 @@ Service UUID: `fe13d210-3d4f-4b9d-a21c-92782ecb4000` (characteristic UUIDs share
 | Config command | `…0015` | write | Protocol v3 authenticated + 16-byte HMAC-SHA256 command frames |
 | Config result | `…0016` | read, notify | 20-byte command status/ack (version `3`) |
 | Config snapshot | `…0017` | read | 28 bytes: full effective runtime configuration |
-| Capabilities | `…0018` | read | 20 bytes (version `3`): hardware family, feature mask, revision, firmware version, OTA flags, max pixels, `securityFlags` (`AUTH_REQUIRED`, `PIN_SET`, `SETUP_WINDOW_OPEN`, `LOCKED_OUT`, `HAS_PAIRED_DEVICES`), `pairedDeviceCount`, `maxPairedDevices` |
-| Device identity | `…0019` | read | 16 bytes: schema, product id (`0x0002` = TwinSignal), hardware family (`0x02` = ESP32-C3), protocol `3.0` |
-| Auth challenge | `…001a` | read | 111 bytes: flags, lockout status, `deviceId[6]`, `serverNonce[16]`, `pinSalt[16]`, ephemeral P-256 `serverPub[65]` |
-| Auth proof | `…001b` | write | `TOKEN_AUTH` (69B), `PIN_PAIR` (159B), `SETUP_PIN` (165B), or `CHANGE_PIN` (126B) request frames |
-| Auth status | `…001c` | read, notify | 75 bytes: handshake status, throttle counters, and wrapped `deviceKey` confirmation |
-| Authorized devices | `…001d` | read | Authenticated-only list of up to 8 paired devices (`clientId`, current-session flag, label) |
+| Capabilities | `…0018` | read | 20 bytes (version `3`): hardware family, feature mask, revision, firmware version `1.2.0`, OTA flags, max pixels, `securityFlags` (`AUTH_REQUIRED`, `OWNER_CLAIMED`, `ENROLLMENT_OPEN`, `LOCKED_OUT`, `HAS_PAIRED_DEVICES`, `RECOVERY_SET`), `pairedDeviceCount`, `maxPairedDevices` |
+| Device identity | `…0019` | read | 16 bytes: schema, product id (`0x0002` = TwinSignal), hardware family (`0x02` = ESP32-C3), protocol `3.1` |
+| Auth challenge | `…001a` | read | 127 bytes: flags, lockout status, `deviceId[6]`, `serverNonce[16]`, `pinSalt[16]`, `recoverySalt[16]`, ephemeral P-256 `serverPub[65]` |
+| Auth proof | `…001b` | write | `TOKEN_AUTH` (69B), `CLAIM_OWNER` (181B), `PIN_PAIR` (159B), `CHANGE_PIN` (126B), or `RECOVER_OWNER` (213B) request frames |
+| Auth status | `…001c` | read, notify | 76 bytes: handshake status, `sessionRole`, throttle counters, and wrapped `deviceKey` confirmation |
+| Authorized devices | `…001d` | read | Authenticated-only list of up to 8 paired devices (`clientId`, flags `isCurrentSession`/`isOwner`, label; 42B per record after 4B header) |
 
 ### Command protocol
 
-Protocol v3 command frames (all little-endian): `version=3(1) · opcode(1) · counter(4) · payloadLen(2, <=219) · flags(1) · payload · hmacTag(16)`. Commands require an active authenticated session, monotonic `counter`, and valid truncated HMAC-SHA256 under the connection's `sessionMacKey`.
+Protocol v3.1 command frames (all little-endian): `version=3(1) · opcode(1) · counter(4) · payloadLen(2, <=219) · flags(1) · payload · hmacTag(16)`. Commands require an active authenticated session, monotonic `counter`, and valid truncated HMAC-SHA256 under the connection's `sessionMacKey`.
 
-Opcodes: `0x10` set brightness · `0x11` set strip config · `0x12` set indicator timing · `0x13` set brake strobe · `0x14` set startup options · `0x20` save config to NVS · `0x21` restore defaults · `0x31` revoke one paired device · `0x32` revoke all other paired devices · `0x51` restart device · `0x60`–`0x64` OTA begin/data/end/abort/confirm.
+Opcodes: `0x10` set brightness · `0x11` set strip config · `0x12` set indicator timing · `0x13` set brake strobe · `0x14` set startup options · `0x20` save config to NVS · `0x21` restore defaults · `0x30` open/close Add-Device enrollment window (owner-only) · `0x31` revoke one secondary paired device (owner-only) · `0x32` revoke all other secondary paired devices (owner-only) · `0x33` rename paired device (owner-only) · `0x51` restart device · `0x60`–`0x64` OTA begin/data/end/abort/confirm.
 
 Every command is answered on the result characteristic. Values are validated before being applied (brightness clamped to 0–255, timing invariants such as "sweep + fade must fit inside the indicator ON window" enforced) and malformed frames are rejected with a status code — the device never applies a partially valid command.
 

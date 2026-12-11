@@ -1,4 +1,4 @@
-// TwinSignal BLE, NVS Persistence, PIN Pairing, and TSOT Dual-Slot OTA Implementation
+// TwinSignal BLE, NVS Persistence, Owner Claim, Key Recovery, and TSOT OTA
 // SPDX-License-Identifier: Apache-2.0
 
 #if defined(ARDUINO_ARCH_ESP32)
@@ -32,7 +32,7 @@ namespace {
 static constexpr const char* NVS_NAMESPACE = "twinsignal";
 static constexpr const char* AUTH_NVS_NAMESPACE = "tsauth";
 static constexpr uint32_t NVS_MAGIC = 0x54534331u;      // "TSC1"
-static constexpr uint32_t AUTH_NVS_MAGIC = 0x54534133u; // "TSA3"
+static constexpr uint32_t AUTH_NVS_MAGIC = 0x54534134u; // "TSA4" (Owner Claim + Recovery)
 static constexpr size_t CMD_QUEUE_CAP = 16;
 static constexpr uint8_t DEFAULT_BRIGHTNESS = 220;
 
@@ -102,31 +102,32 @@ const esp_partition_t* s_otaPartition = nullptr;
 mbedtls_sha256_context s_shaCtx;
 bool s_shaActive = false;
 
-// --- PIN Auth & Device Management State -------------------------------------
+// --- Ownership, Recovery & Device Management State --------------------------
 TwinSignalSecurity::AuthSession s_authSession;
 TwinSignalSecurity::PinThrottleState s_throttle;
 TwinSignalSecurity::AuthorizedDeviceTable s_deviceTable;
-bool s_pinConfigured = false;
+
+bool s_ownerClaimed = false;
 uint8_t s_pinSalt[TWINSIGNAL_AUTH_SALT_BYTES] = {0};
 uint8_t s_pinVerifier[TWINSIGNAL_AUTH_KEY_BYTES] = {0};
-uint8_t s_pendingSetupSalt[TWINSIGNAL_AUTH_SALT_BYTES] = {0};
+
+bool s_recoveryConfigured = false;
+uint8_t s_recoverySalt[TWINSIGNAL_AUTH_SALT_BYTES] = {0};
+uint8_t s_recoveryVerifier[TWINSIGNAL_AUTH_KEY_BYTES] = {0};
+
+uint8_t s_pendingSetupPinSalt[TWINSIGNAL_AUTH_SALT_BYTES] = {0};
+uint8_t s_pendingSetupRecoverySalt[TWINSIGNAL_AUTH_SALT_BYTES] = {0};
 uint8_t s_deviceId[6] = {0};
 
-bool s_setupWindowOpen = false;
-uint32_t s_setupWindowUntilMs = 0;
+bool s_enrollmentWindowOpen = false;
+uint32_t s_enrollmentWindowUntilMs = 0;
 
 // Ephemeral ECDH server keypair for the active AUTH_CHALLENGE
 bool s_ecdhKeyValid = false;
 mbedtls_mpi s_ecdhPriv;
 uint8_t s_ecdhPub[TWINSIGNAL_AUTH_PUBKEY_BYTES] = {0};
 
-// Physical BOOT button (GPIO9) recovery/setup state
-bool s_bootSawIdle = false;
-bool s_bootWasPressed = false;
-bool s_bootLongHandled = false;
-uint32_t s_bootPressStartMs = 0;
-
-// Serial console command buffer
+// Serial console command buffer (non-secret status + wired service reset)
 static char s_serialLine[96] = {0};
 static size_t s_serialLineLen = 0;
 static bool s_authConfigChanged = false;
@@ -147,12 +148,17 @@ struct PendingAuthWork {
   uint8_t proofOrTag[TWINSIGNAL_AUTH_PROOF_BYTES]{};
   uint8_t wrappedPin1[TWINSIGNAL_AUTH_PIN_LENGTH]{};
   uint8_t wrappedPin2[TWINSIGNAL_AUTH_PIN_LENGTH]{};
+  uint8_t wrappedRecoveryKey[TWINSIGNAL_AUTH_KEY_BYTES]{};
+  uint8_t wrappedRecoverySecret[TWINSIGNAL_AUTH_RECOVERY_SECRET_BYTES]{};
   // Server-side context captured when job begins in poll()
   uint8_t sharedSecret[TWINSIGNAL_AUTH_KEY_BYTES]{};
   uint8_t serverNonce[TWINSIGNAL_AUTH_NONCE_BYTES]{};
   uint8_t serverPub[TWINSIGNAL_AUTH_PUBKEY_BYTES]{};
-  uint8_t newSalt[TWINSIGNAL_AUTH_SALT_BYTES]{};
+  uint8_t newPinSalt[TWINSIGNAL_AUTH_SALT_BYTES]{};
+  uint8_t newRecoverySalt[TWINSIGNAL_AUTH_SALT_BYTES]{};
   uint8_t newPinPlain[TWINSIGNAL_AUTH_PIN_LENGTH]{};
+  uint8_t newRecoverySecretPlain[TWINSIGNAL_AUTH_RECOVERY_SECRET_BYTES]{};
+  uint8_t recoveryWrapKey[TWINSIGNAL_AUTH_KEY_BYTES]{};
   TwinSignalSecurity::Pbkdf2Job pbkdf2Job;
 };
 
@@ -174,6 +180,11 @@ static inline uint32_t readU32(const uint8_t* p) {
 static int mbedtlsEspRng(void*, unsigned char* buf, size_t len) {
   esp_fill_random(buf, len);
   return 0;
+}
+
+static bool sha256Mbedtls(const uint8_t* data, size_t len, uint8_t out[TWINSIGNAL_AUTH_KEY_BYTES]) {
+  if (data == nullptr || out == nullptr) return false;
+  return mbedtls_sha256(data, len, out, 0) == 0;
 }
 
 static bool hmacSha256Mbedtls(
@@ -256,10 +267,15 @@ static void wipePendingAuthWork(PendingAuthWork& work) {
   memset(work.sharedSecret, 0, sizeof(work.sharedSecret));
   memset(work.serverNonce, 0, sizeof(work.serverNonce));
   memset(work.serverPub, 0, sizeof(work.serverPub));
-  memset(work.newSalt, 0, sizeof(work.newSalt));
+  memset(work.newPinSalt, 0, sizeof(work.newPinSalt));
+  memset(work.newRecoverySalt, 0, sizeof(work.newRecoverySalt));
   memset(work.newPinPlain, 0, sizeof(work.newPinPlain));
+  memset(work.newRecoverySecretPlain, 0, sizeof(work.newRecoverySecretPlain));
+  memset(work.recoveryWrapKey, 0, sizeof(work.recoveryWrapKey));
   memset(work.wrappedPin1, 0, sizeof(work.wrappedPin1));
   memset(work.wrappedPin2, 0, sizeof(work.wrappedPin2));
+  memset(work.wrappedRecoveryKey, 0, sizeof(work.wrappedRecoveryKey));
+  memset(work.wrappedRecoverySecret, 0, sizeof(work.wrappedRecoverySecret));
   memset(work.proofOrTag, 0, sizeof(work.proofOrTag));
   work.stage = PendingAuthStage::None;
 }
@@ -268,10 +284,35 @@ static void slotKeyName(char out[8], const char* prefix, size_t idx) {
   snprintf(out, 8, "%s%u", prefix, static_cast<unsigned>(idx));
 }
 
+static bool saveAuthSlotWithPrefs(
+    Preferences& authPrefs,
+    size_t idx,
+    const TwinSignalSecurity::AuthorizedDeviceRecord& rec
+) {
+  if (idx >= TWINSIGNAL_MAX_AUTHORIZED_DEVICES) return false;
+  char kOcc[8], kRol[8], kCid[8], kKey[8], kLbl[8];
+  slotKeyName(kOcc, "occ", idx);
+  slotKeyName(kRol, "rol", idx);
+  slotKeyName(kCid, "cid", idx);
+  slotKeyName(kKey, "key", idx);
+  slotKeyName(kLbl, "lbl", idx);
+  uint8_t lblBuf[1 + TWINSIGNAL_AUTH_LABEL_MAX_BYTES]{};
+  lblBuf[0] = rec.labelLen;
+  memcpy(lblBuf + 1, rec.label, TWINSIGNAL_AUTH_LABEL_MAX_BYTES);
+  return authPrefs.putBool(kOcc, true) == sizeof(bool) &&
+         authPrefs.putUChar(kRol, rec.role) == sizeof(uint8_t) &&
+         authPrefs.putBytes(kCid, rec.clientId, TWINSIGNAL_AUTH_CLIENT_ID_BYTES) == TWINSIGNAL_AUTH_CLIENT_ID_BYTES &&
+         authPrefs.putBytes(kKey, rec.deviceKey, TWINSIGNAL_AUTH_KEY_BYTES) == TWINSIGNAL_AUTH_KEY_BYTES &&
+         authPrefs.putBytes(kLbl, lblBuf, sizeof(lblBuf)) == sizeof(lblBuf);
+}
+
 static void loadAuthStateFromNvs(uint32_t nowMs) {
-  s_pinConfigured = false;
+  s_ownerClaimed = false;
+  s_recoveryConfigured = false;
   memset(s_pinSalt, 0, sizeof(s_pinSalt));
   memset(s_pinVerifier, 0, sizeof(s_pinVerifier));
+  memset(s_recoverySalt, 0, sizeof(s_recoverySalt));
+  memset(s_recoveryVerifier, 0, sizeof(s_recoveryVerifier));
   s_deviceTable.clear();
   s_throttle.reset();
 
@@ -283,31 +324,33 @@ static void loadAuthStateFromNvs(uint32_t nowMs) {
     return;
   }
 
-  const bool pinSet = authPrefs.getBool("pinset", false);
+  const bool claimed = authPrefs.getBool("claimed", false);
   const uint32_t fails = authPrefs.getUInt("fails", 0);
-  uint8_t salt[TWINSIGNAL_AUTH_SALT_BYTES]{};
-  uint8_t ver[TWINSIGNAL_AUTH_KEY_BYTES]{};
-  const bool saltOk = authPrefs.getBytesLength("salt") == sizeof(salt) &&
-                      authPrefs.getBytes("salt", salt, sizeof(salt)) == sizeof(salt);
-  const bool verOk = authPrefs.getBytesLength("ver") == sizeof(ver) &&
-                     authPrefs.getBytes("ver", ver, sizeof(ver)) == sizeof(ver);
-  if (pinSet && saltOk && verOk && TwinSignalSecurity::isNonZero(ver, sizeof(ver))) {
-    s_pinConfigured = true;
-    memcpy(s_pinSalt, salt, sizeof(s_pinSalt));
-    memcpy(s_pinVerifier, ver, sizeof(s_pinVerifier));
-  }
-  memset(salt, 0, sizeof(salt));
-  memset(ver, 0, sizeof(ver));
+  uint8_t pSalt[TWINSIGNAL_AUTH_SALT_BYTES]{};
+  uint8_t pVer[TWINSIGNAL_AUTH_KEY_BYTES]{};
+  uint8_t rSalt[TWINSIGNAL_AUTH_SALT_BYTES]{};
+  uint8_t rVer[TWINSIGNAL_AUTH_KEY_BYTES]{};
+
+  const bool pSaltOk = authPrefs.getBytesLength("salt") == sizeof(pSalt) &&
+                       authPrefs.getBytes("salt", pSalt, sizeof(pSalt)) == sizeof(pSalt);
+  const bool pVerOk = authPrefs.getBytesLength("ver") == sizeof(pVer) &&
+                      authPrefs.getBytes("ver", pVer, sizeof(pVer)) == sizeof(pVer);
+  const bool rSaltOk = authPrefs.getBytesLength("rsalt") == sizeof(rSalt) &&
+                       authPrefs.getBytes("rsalt", rSalt, sizeof(rSalt)) == sizeof(rSalt);
+  const bool rVerOk = authPrefs.getBytesLength("rver") == sizeof(rVer) &&
+                      authPrefs.getBytes("rver", rVer, sizeof(rVer)) == sizeof(rVer);
 
   for (size_t i = 0; i < TWINSIGNAL_MAX_AUTHORIZED_DEVICES; ++i) {
-    char kOcc[8], kCid[8], kKey[8], kLbl[8];
+    char kOcc[8], kRol[8], kCid[8], kKey[8], kLbl[8];
     slotKeyName(kOcc, "occ", i);
+    slotKeyName(kRol, "rol", i);
     slotKeyName(kCid, "cid", i);
     slotKeyName(kKey, "key", i);
     slotKeyName(kLbl, "lbl", i);
     if (!authPrefs.getBool(kOcc, false)) continue;
     TwinSignalSecurity::AuthorizedDeviceRecord rec{};
     rec.occupied = true;
+    rec.role = authPrefs.getUChar(kRol, TS_ROLE_DEVICE);
     uint8_t lblBuf[1 + TWINSIGNAL_AUTH_LABEL_MAX_BYTES]{};
     const bool okCid = authPrefs.getBytesLength(kCid) == sizeof(rec.clientId) &&
                        authPrefs.getBytes(kCid, rec.clientId, sizeof(rec.clientId)) == sizeof(rec.clientId);
@@ -325,7 +368,26 @@ static void loadAuthStateFromNvs(uint32_t nowMs) {
   }
   authPrefs.end();
 
-  s_throttle.armOnBoot(fails, nowMs);
+  if (claimed && pSaltOk && pVerOk &&
+      TwinSignalSecurity::isNonZero(pVer, sizeof(pVer)) &&
+      s_deviceTable.hasOwner()) {
+    s_ownerClaimed = true;
+    memcpy(s_pinSalt, pSalt, sizeof(s_pinSalt));
+    memcpy(s_pinVerifier, pVer, sizeof(s_pinVerifier));
+    if (rSaltOk && rVerOk && TwinSignalSecurity::isNonZero(rVer, sizeof(rVer))) {
+      s_recoveryConfigured = true;
+      memcpy(s_recoverySalt, rSalt, sizeof(s_recoverySalt));
+      memcpy(s_recoveryVerifier, rVer, sizeof(s_recoveryVerifier));
+    }
+    s_throttle.armOnBoot(fails, nowMs);
+  } else {
+    s_deviceTable.clear();
+  }
+
+  memset(pSalt, 0, sizeof(pSalt));
+  memset(pVer, 0, sizeof(pVer));
+  memset(rSalt, 0, sizeof(rSalt));
+  memset(rVer, 0, sizeof(rVer));
 }
 
 static bool savePinThrottleToNvs(uint32_t fails) {
@@ -343,15 +405,41 @@ static bool savePinVerifierToNvs(
 ) {
   Preferences authPrefs;
   if (!authPrefs.begin(AUTH_NVS_NAMESPACE, false)) return false;
-  // Remove legacy TSA2 keys if present
-  authPrefs.remove("key");
-  authPrefs.remove("pin");
   const bool ok =
       authPrefs.putUInt("magic", AUTH_NVS_MAGIC) == sizeof(uint32_t) &&
-      authPrefs.putBool("pinset", true) == sizeof(bool) &&
+      authPrefs.putBool("claimed", true) == sizeof(bool) &&
       authPrefs.putBytes("salt", salt, TWINSIGNAL_AUTH_SALT_BYTES) == TWINSIGNAL_AUTH_SALT_BYTES &&
       authPrefs.putBytes("ver", verifier, TWINSIGNAL_AUTH_KEY_BYTES) == TWINSIGNAL_AUTH_KEY_BYTES &&
       authPrefs.putUInt("fails", 0u) == sizeof(uint32_t);
+  authPrefs.end();
+  return ok;
+}
+
+static bool saveOwnerEnrollmentToNvs(
+    const uint8_t pinSalt[TWINSIGNAL_AUTH_SALT_BYTES],
+    const uint8_t pinVerifier[TWINSIGNAL_AUTH_KEY_BYTES],
+    const uint8_t recSalt[TWINSIGNAL_AUTH_SALT_BYTES],
+    const uint8_t recVerifier[TWINSIGNAL_AUTH_KEY_BYTES],
+    const TwinSignalSecurity::AuthorizedDeviceRecord& ownerRec
+) {
+  Preferences authPrefs;
+  if (!authPrefs.begin(AUTH_NVS_NAMESPACE, false)) return false;
+  if (!authPrefs.clear()) {
+    authPrefs.end();
+    return false;
+  }
+  const bool ok =
+      authPrefs.putUInt("magic", AUTH_NVS_MAGIC) == sizeof(uint32_t) &&
+      authPrefs.putBool("claimed", true) == sizeof(bool) &&
+      authPrefs.putBytes("salt", pinSalt, TWINSIGNAL_AUTH_SALT_BYTES) == TWINSIGNAL_AUTH_SALT_BYTES &&
+      authPrefs.putBytes("ver", pinVerifier, TWINSIGNAL_AUTH_KEY_BYTES) == TWINSIGNAL_AUTH_KEY_BYTES &&
+      authPrefs.putBytes("rsalt", recSalt, TWINSIGNAL_AUTH_SALT_BYTES) == TWINSIGNAL_AUTH_SALT_BYTES &&
+      authPrefs.putBytes("rver", recVerifier, TWINSIGNAL_AUTH_KEY_BYTES) == TWINSIGNAL_AUTH_KEY_BYTES &&
+      authPrefs.putUInt("fails", 0u) == sizeof(uint32_t) &&
+      saveAuthSlotWithPrefs(authPrefs, 0u, ownerRec);
+  if (!ok) {
+    authPrefs.clear();
+  }
   authPrefs.end();
   return ok;
 }
@@ -360,20 +448,8 @@ static bool saveAuthSlotToNvs(size_t idx, const TwinSignalSecurity::AuthorizedDe
   if (idx >= TWINSIGNAL_MAX_AUTHORIZED_DEVICES) return false;
   Preferences authPrefs;
   if (!authPrefs.begin(AUTH_NVS_NAMESPACE, false)) return false;
-  char kOcc[8], kCid[8], kKey[8], kLbl[8];
-  slotKeyName(kOcc, "occ", idx);
-  slotKeyName(kCid, "cid", idx);
-  slotKeyName(kKey, "key", idx);
-  slotKeyName(kLbl, "lbl", idx);
-  uint8_t lblBuf[1 + TWINSIGNAL_AUTH_LABEL_MAX_BYTES]{};
-  lblBuf[0] = rec.labelLen;
-  memcpy(lblBuf + 1, rec.label, TWINSIGNAL_AUTH_LABEL_MAX_BYTES);
-  const bool ok =
-      authPrefs.putUInt("magic", AUTH_NVS_MAGIC) == sizeof(uint32_t) &&
-      authPrefs.putBool(kOcc, true) == sizeof(bool) &&
-      authPrefs.putBytes(kCid, rec.clientId, TWINSIGNAL_AUTH_CLIENT_ID_BYTES) == TWINSIGNAL_AUTH_CLIENT_ID_BYTES &&
-      authPrefs.putBytes(kKey, rec.deviceKey, TWINSIGNAL_AUTH_KEY_BYTES) == TWINSIGNAL_AUTH_KEY_BYTES &&
-      authPrefs.putBytes(kLbl, lblBuf, sizeof(lblBuf)) == sizeof(lblBuf);
+  const bool ok = authPrefs.putUInt("magic", AUTH_NVS_MAGIC) == sizeof(uint32_t) &&
+                  saveAuthSlotWithPrefs(authPrefs, idx, rec);
   authPrefs.end();
   return ok;
 }
@@ -382,12 +458,14 @@ static bool clearAuthSlotInNvs(size_t idx) {
   if (idx >= TWINSIGNAL_MAX_AUTHORIZED_DEVICES) return false;
   Preferences authPrefs;
   if (!authPrefs.begin(AUTH_NVS_NAMESPACE, false)) return false;
-  char kOcc[8], kCid[8], kKey[8], kLbl[8];
+  char kOcc[8], kRol[8], kCid[8], kKey[8], kLbl[8];
   slotKeyName(kOcc, "occ", idx);
+  slotKeyName(kRol, "rol", idx);
   slotKeyName(kCid, "cid", idx);
   slotKeyName(kKey, "key", idx);
   slotKeyName(kLbl, "lbl", idx);
   authPrefs.remove(kOcc);
+  authPrefs.remove(kRol);
   authPrefs.remove(kCid);
   authPrefs.remove(kKey);
   authPrefs.remove(kLbl);
@@ -403,26 +481,29 @@ static bool clearAllAuthInNvs() {
   return ok;
 }
 
-static void refreshSetupWindow(uint32_t nowMs) {
-  if (s_setupWindowOpen && static_cast<int32_t>(nowMs - s_setupWindowUntilMs) >= 0) {
-    s_setupWindowOpen = false;
+static void refreshEnrollmentWindow(uint32_t nowMs) {
+  if (s_enrollmentWindowOpen && static_cast<int32_t>(nowMs - s_enrollmentWindowUntilMs) >= 0) {
+    s_enrollmentWindowOpen = false;
     s_authConfigChanged = true;
   }
 }
 
-static void resetAllAuthToFactory(uint32_t nowMs) {
+static void serviceResetAuthToUnclaimed() {
   clearAllAuthInNvs();
   if (s_authMux) xSemaphoreTake(s_authMux, portMAX_DELAY);
-  s_pinConfigured = false;
+  s_ownerClaimed = false;
+  s_recoveryConfigured = false;
+  s_enrollmentWindowOpen = false;
+  s_enrollmentWindowUntilMs = 0;
   memset(s_pinSalt, 0, sizeof(s_pinSalt));
   memset(s_pinVerifier, 0, sizeof(s_pinVerifier));
+  memset(s_recoverySalt, 0, sizeof(s_recoverySalt));
+  memset(s_recoveryVerifier, 0, sizeof(s_recoveryVerifier));
   s_deviceTable.clear();
   s_throttle.reset();
   s_authSession.reset();
   clearEphemeralKeyLocked();
   wipePendingAuthWork(s_pendingAuth);
-  s_setupWindowOpen = true;
-  s_setupWindowUntilMs = nowMs + TwinSignalSecurity::SETUP_WINDOW_MS;
   if (s_authMux) xSemaphoreGive(s_authMux);
   s_authConfigChanged = true;
 }
@@ -431,6 +512,7 @@ static void sendAuthStatus(
     uint16_t connHandle,
     uint8_t authOp,
     uint8_t status,
+    uint8_t sessionRole,
     uint8_t failedAttempts,
     uint16_t lockoutRemainingSec,
     uint32_t firstCounter,
@@ -442,6 +524,7 @@ static void sendAuthStatus(
   res.protocolMajor = TWINSIGNAL_BLE_PROTOCOL_MAJOR;
   res.authOp = authOp;
   res.status = status;
+  res.sessionRole = sessionRole;
   res.failedAttempts = failedAttempts;
   res.lockoutRemainingSec = lockoutRemainingSec;
   res.firstCounter = firstCounter;
@@ -457,84 +540,37 @@ static void sendAuthStatus(
   }
 }
 
+// Wired bench service interface only (BLE must be disconnected; never exposed over BLE).
 static void processSerialAuthLine(const char* line, uint32_t nowMs) {
   if (strcmp(line, "TSAUTH STATUS") == 0) {
-    refreshSetupWindow(nowMs);
+    refreshEnrollmentWindow(nowMs);
     if (s_authMux) xSemaphoreTake(s_authMux, portMAX_DELAY);
-    const bool pinSet = s_pinConfigured;
+    const bool claimed = s_ownerClaimed;
     const uint8_t paired = s_deviceTable.count();
-    const bool setupOpen = s_setupWindowOpen;
+    const bool enrollOpen = s_enrollmentWindowOpen;
+    const bool recSet = s_recoveryConfigured;
     const uint16_t lockSec = s_throttle.remainingSec(nowMs);
     if (s_authMux) xSemaphoreGive(s_authMux);
     Serial.printf(
-        "TSAUTH STATUS PIN_SET=%u PAIRED=%u SETUP_OPEN=%u LOCKOUT_S=%u\n",
-        pinSet ? 1u : 0u,
+        "TSAUTH STATUS CLAIMED=%u PAIRED=%u ENROLL_OPEN=%u RECOVERY_SET=%u LOCKOUT_S=%u\n",
+        claimed ? 1u : 0u,
         static_cast<unsigned>(paired),
-        setupOpen ? 1u : 0u,
+        enrollOpen ? 1u : 0u,
+        recSet ? 1u : 0u,
         static_cast<unsigned>(lockSec)
     );
     return;
   }
-  if (strcmp(line, "TSAUTH OPEN_SETUP") == 0) {
-    if (s_connected.load(std::memory_order_acquire) || s_pinConfigured) {
-      Serial.println("TSAUTH OPEN_SETUP DENIED");
-      return;
-    }
-    if (s_authMux) xSemaphoreTake(s_authMux, portMAX_DELAY);
-    s_setupWindowOpen = true;
-    s_setupWindowUntilMs = nowMs + TwinSignalSecurity::SETUP_WINDOW_MS;
-    if (s_authMux) xSemaphoreGive(s_authMux);
-    s_authConfigChanged = true;
-    Serial.println("TSAUTH SETUP WINDOW OPEN (60s)");
-    return;
-  }
-  if (strcmp(line, "TSAUTH RESET") == 0) {
+  if (strcmp(line, "TSAUTH SERVICE_RESET CONFIRM") == 0) {
     if (s_connected.load(std::memory_order_acquire)) {
-      Serial.println("TSAUTH RESET DENIED: disconnect BLE first");
+      Serial.println("TSAUTH SERVICE_RESET DENIED: disconnect BLE first");
       return;
     }
-    resetAllAuthToFactory(nowMs);
-    Serial.println("TSAUTH RESET OK");
+    serviceResetAuthToUnclaimed();
+    Serial.println("TSAUTH SERVICE_RESET OK");
     return;
   }
-  static constexpr const char* SET_PIN_PREFIX = "TSAUTH SET_PIN ";
-  if (strncmp(line, SET_PIN_PREFIX, strlen(SET_PIN_PREFIX)) == 0) {
-    if (s_connected.load(std::memory_order_acquire)) {
-      Serial.println("TSAUTH SET_PIN DENIED: disconnect BLE first");
-      return;
-    }
-    const char* pinStr = line + strlen(SET_PIN_PREFIX);
-    if (!TwinSignalSecurity::isValidPinDigits(reinterpret_cast<const uint8_t*>(pinStr), strlen(pinStr))) {
-      Serial.println("TSAUTH SET_PIN INVALID");
-      return;
-    }
-    uint8_t salt[TWINSIGNAL_AUTH_SALT_BYTES]{};
-    uint8_t ver[TWINSIGNAL_AUTH_KEY_BYTES]{};
-    esp_fill_random(salt, sizeof(salt));
-    const bool hashed = TwinSignalSecurity::pbkdf2HmacSha256(
-        reinterpret_cast<const uint8_t*>(pinStr),
-        salt,
-        TWINSIGNAL_AUTH_PBKDF2_ITERS,
-        hmacSha256Mbedtls,
-        ver
-    );
-    const bool saved = hashed && savePinVerifierToNvs(salt, ver);
-    if (saved) {
-      if (s_authMux) xSemaphoreTake(s_authMux, portMAX_DELAY);
-      memcpy(s_pinSalt, salt, sizeof(s_pinSalt));
-      memcpy(s_pinVerifier, ver, sizeof(s_pinVerifier));
-      s_pinConfigured = true;
-      s_setupWindowOpen = false;
-      s_throttle.recordSuccess();
-      if (s_authMux) xSemaphoreGive(s_authMux);
-      s_authConfigChanged = true;
-    }
-    memset(salt, 0, sizeof(salt));
-    memset(ver, 0, sizeof(ver));
-    Serial.println(saved ? "TSAUTH SET_PIN OK" : "TSAUTH SET_PIN STORAGE_ERROR");
-    return;
-  }
-  Serial.println("TSAUTH ERROR: unknown command");
+  Serial.println("TSAUTH ERROR: unsupported command (use TSAUTH STATUS or TSAUTH SERVICE_RESET CONFIRM)");
 }
 
 static void pollSerialAuth(uint32_t nowMs) {
@@ -605,6 +641,7 @@ static void abortOtaSession() {
   s_otaTotalSize = 0;
   s_otaBytesWritten = 0;
   s_otaExpectedChunk = 0;
+  s_otaRunningCrc32 = 0xFFFFFFFFu;
   s_otaTrailerLen = 0;
   s_otaHeaderLen = 0;
   s_otaHeaderChecked = false;
@@ -623,7 +660,7 @@ static uint8_t computeOtaFlags() {
   uint8_t flags = 0;
   const esp_partition_t* next = esp_ota_get_next_update_partition(nullptr);
   if (next != nullptr && next->size >= TWINSIGNAL_OTA_MAX_PACKAGE_BYTES) {
-    flags |= 0x03; // bit0: OTA available, bit1: dual-slot
+    flags |= 0x03;
   }
   esp_ota_img_states_t state = ESP_OTA_IMG_UNDEFINED;
   const esp_partition_t* running = esp_ota_get_running_partition();
@@ -738,9 +775,10 @@ static void publishSnapshotAndCaps(const TwinSignalRuntimeConfig& cfg) {
   if (s_capsChar) {
     const uint32_t nowMs = millis();
     if (s_authMux) xSemaphoreTake(s_authMux, portMAX_DELAY);
-    const bool pinSet = s_pinConfigured;
-    const bool setupOpen = s_setupWindowOpen && static_cast<int32_t>(nowMs - s_setupWindowUntilMs) < 0;
+    const bool claimed = s_ownerClaimed;
+    const bool enrollOpen = s_enrollmentWindowOpen && static_cast<int32_t>(nowMs - s_enrollmentWindowUntilMs) < 0;
     const bool lockedOut = s_throttle.isLockedOut(nowMs);
+    const bool recSet = s_recoveryConfigured;
     const uint8_t pairedCount = s_deviceTable.count();
     if (s_authMux) xSemaphoreGive(s_authMux);
 
@@ -756,10 +794,11 @@ static void publishSnapshotAndCaps(const TwinSignalRuntimeConfig& cfg) {
     caps.otaFlags = computeOtaFlags();
     caps.maxPixelsPerStrip = 120;
     caps.securityFlags = TS_SECURITY_AUTH_REQUIRED |
-                         (pinSet ? TS_SECURITY_PIN_SET : 0) |
-                         (setupOpen ? TS_SECURITY_SETUP_WINDOW_OPEN : 0) |
+                         (claimed ? TS_SECURITY_OWNER_CLAIMED : 0) |
+                         (enrollOpen ? TS_SECURITY_ENROLLMENT_OPEN : 0) |
                          (lockedOut ? TS_SECURITY_LOCKED_OUT : 0) |
-                         (pairedCount > 0 ? TS_SECURITY_HAS_PAIRED_DEVICES : 0);
+                         (pairedCount > 0 ? TS_SECURITY_HAS_PAIRED_DEVICES : 0) |
+                         (recSet ? TS_SECURITY_RECOVERY_SET : 0);
     caps.pairedDeviceCount = pairedCount;
     caps.maxPairedDevices = TWINSIGNAL_MAX_AUTHORIZED_DEVICES;
     s_capsChar->setValue(reinterpret_cast<const uint8_t*>(&caps), sizeof(caps));
@@ -790,7 +829,10 @@ class ServerCb : public NimBLEServerCallbacks {
     if (s_authMux) xSemaphoreTake(s_authMux, portMAX_DELAY);
     s_authSession.reset();
     clearEphemeralKeyLocked();
-    wipePendingAuthWork(s_pendingAuth);
+    if (s_pendingAuth.stage != PendingAuthStage::None &&
+        s_pendingAuth.connHandle != connInfo.getConnHandle()) {
+      // Do not disturb an active unclaimed PBKDF2 claim unless disconnected; new conn gets fresh challenge.
+    }
     if (s_authMux) xSemaphoreGive(s_authMux);
 
     s_authSub.store(false, std::memory_order_release);
@@ -891,39 +933,45 @@ class CmdCb : public NimBLECharacteristicCallbacks {
 class AuthChallengeCb : public NimBLECharacteristicCallbacks {
   void onRead(NimBLECharacteristic* pChar, NimBLEConnInfo& connInfo) override {
     const uint32_t nowMs = millis();
-    refreshSetupWindow(nowMs);
+    refreshEnrollmentWindow(nowMs);
     TwinSignalAuthChallengePacket packet{};
     packet.protocolMajor = TWINSIGNAL_BLE_PROTOCOL_MAJOR;
     packet.maxPairedDevices = TWINSIGNAL_MAX_AUTHORIZED_DEVICES;
     memcpy(packet.deviceId, s_deviceId, sizeof(packet.deviceId));
 
     if (s_authMux) xSemaphoreTake(s_authMux, portMAX_DELAY);
-    const bool pinSet = s_pinConfigured;
-    const bool setupOpen = s_setupWindowOpen;
+    const bool claimed = s_ownerClaimed;
+    const bool enrollOpen = s_enrollmentWindowOpen;
     const bool lockedOut = s_throttle.isLockedOut(nowMs);
+    const bool recSet = s_recoveryConfigured;
+    const bool claimBusy = (!claimed && s_pendingAuth.stage != PendingAuthStage::None);
     const uint16_t lockSec = s_throttle.remainingSec(nowMs);
     packet.failedAttempts = s_throttle.failedAttemptsClamped();
     packet.lockoutRemainingSec = lockSec;
     packet.pairedDeviceCount = s_deviceTable.count();
-    packet.flags = (pinSet ? TS_CHALLENGE_PIN_SET : 0) |
-                   (setupOpen ? TS_CHALLENGE_SETUP_WINDOW_OPEN : 0) |
-                   (lockedOut ? TS_CHALLENGE_LOCKED_OUT : 0);
+    packet.flags = (claimed ? TS_CHALLENGE_OWNER_CLAIMED : 0) |
+                   (enrollOpen ? TS_CHALLENGE_ENROLLMENT_OPEN : 0) |
+                   (lockedOut ? TS_CHALLENGE_LOCKED_OUT : 0) |
+                   (claimBusy ? TS_CHALLENGE_CLAIM_IN_PROGRESS : 0) |
+                   (recSet ? TS_CHALLENGE_RECOVERY_SET : 0);
 
-    const bool canIssueEcdh = pinSet || setupOpen;
-    if (!pinSet && !setupOpen) {
-      packet.status = TS_AUTH_PIN_NOT_SET;
-    } else if (canIssueEcdh) {
+    if (claimBusy) {
+      packet.status = TS_AUTH_PENDING;
+    } else {
       esp_fill_random(packet.serverNonce, sizeof(packet.serverNonce));
-      if (pinSet) {
+      if (claimed) {
         memcpy(packet.pinSalt, s_pinSalt, sizeof(packet.pinSalt));
+        memcpy(packet.recoverySalt, s_recoverySalt, sizeof(packet.recoverySalt));
       } else {
-        esp_fill_random(s_pendingSetupSalt, sizeof(s_pendingSetupSalt));
-        memcpy(packet.pinSalt, s_pendingSetupSalt, sizeof(packet.pinSalt));
+        esp_fill_random(s_pendingSetupPinSalt, sizeof(s_pendingSetupPinSalt));
+        esp_fill_random(s_pendingSetupRecoverySalt, sizeof(s_pendingSetupRecoverySalt));
+        memcpy(packet.pinSalt, s_pendingSetupPinSalt, sizeof(packet.pinSalt));
+        memcpy(packet.recoverySalt, s_pendingSetupRecoverySalt, sizeof(packet.recoverySalt));
       }
       if (generateEphemeralKeyLocked() &&
           s_authSession.issueChallenge(connInfo.getConnHandle(), packet.serverNonce, s_ecdhPub, nowMs)) {
         memcpy(packet.serverPub, s_ecdhPub, sizeof(packet.serverPub));
-        packet.status = lockedOut ? TS_AUTH_LOCKED_OUT : (pinSet ? TS_AUTH_OK : TS_AUTH_PIN_NOT_SET);
+        packet.status = !claimed ? TS_AUTH_UNCLAIMED : (lockedOut ? TS_AUTH_LOCKED_OUT : TS_AUTH_OK);
       } else {
         clearEphemeralKeyLocked();
         memset(packet.serverNonce, 0, sizeof(packet.serverNonce));
@@ -941,7 +989,7 @@ class AuthProofCb : public NimBLECharacteristicCallbacks {
   void onWrite(NimBLECharacteristic* pChar, NimBLEConnInfo& connInfo) override {
     const std::string value = pChar->getValue();
     if (value.empty()) {
-      sendAuthStatus(connInfo.getConnHandle(), 0, TS_AUTH_INVALID_FRAME, 0, 0, 0);
+      sendAuthStatus(connInfo.getConnHandle(), 0, TS_AUTH_INVALID_FRAME, TS_ROLE_NONE, 0, 0, 0);
       return;
     }
     const uint8_t* bytes = reinterpret_cast<const uint8_t*>(value.data());
@@ -951,46 +999,84 @@ class AuthProofCb : public NimBLECharacteristicCallbacks {
 
     if (authOp == TS_AUTH_OP_TOKEN_AUTH) {
       if (value.size() != sizeof(TwinSignalTokenAuthRequestPacket)) {
-        sendAuthStatus(conn, authOp, TS_AUTH_INVALID_FRAME, 0, 0, 0);
+        sendAuthStatus(conn, authOp, TS_AUTH_INVALID_FRAME, TS_ROLE_NONE, 0, 0, 0);
         return;
       }
       const auto* req = reinterpret_cast<const TwinSignalTokenAuthRequestPacket*>(bytes);
       const uint32_t firstCounter = readU32(bytes + 1);
       uint8_t status = TS_AUTH_BAD_PROOF;
+      uint8_t role = TS_ROLE_NONE;
       uint8_t fails = 0;
       uint16_t lockSec = 0;
 
       if (s_authMux) xSemaphoreTake(s_authMux, portMAX_DELAY);
       fails = s_throttle.failedAttemptsClamped();
       lockSec = s_throttle.remainingSec(nowMs);
-      if (!s_pinConfigured) {
-        s_authSession.clearChallenge();
-        clearEphemeralKeyLocked();
-        status = TS_AUTH_PIN_NOT_SET;
+      if (!s_ownerClaimed) {
+        status = TS_AUTH_UNCLAIMED;
       } else {
         const int slot = s_deviceTable.findSlot(req->clientId);
-        if (slot < 0) {
-          s_authSession.clearChallenge();
+        const TwinSignalSecurity::AuthorizedDeviceRecord* rec =
+            slot >= 0 ? s_deviceTable.getSlot(static_cast<size_t>(slot)) : nullptr;
+        if (rec == nullptr) {
+          TwinSignalSecurity::AuthSession::ChallengeSnapshot dummy{};
+          bool expired = false;
+          const bool chOk = s_authSession.consumeChallenge(conn, nowMs, dummy, expired);
           clearEphemeralKeyLocked();
-          status = TS_AUTH_UNKNOWN_TOKEN;
+          status = chOk ? TS_AUTH_UNKNOWN_TOKEN : (expired ? TS_AUTH_EXPIRED : TS_AUTH_REPLAY);
         } else {
-          const auto* rec = s_deviceTable.getSlot(static_cast<size_t>(slot));
-          s_authSession.authenticateToken(
-              conn, s_deviceId, req->clientId, req->clientNonce, firstCounter,
+          const bool ok = s_authSession.authenticateToken(
+              conn, s_deviceId, req->clientId, rec->role, req->clientNonce, firstCounter,
               req->proof, rec->deviceKey, nowMs, hmacSha256Mbedtls, status
           );
+          if (ok) role = rec->role;
           clearEphemeralKeyLocked();
         }
       }
       if (s_authMux) xSemaphoreGive(s_authMux);
 
-      sendAuthStatus(conn, authOp, status, fails, lockSec, firstCounter);
+      sendAuthStatus(conn, authOp, status, role, fails, lockSec, firstCounter);
+      return;
+    }
+
+    if (authOp == TS_AUTH_OP_CLAIM_OWNER) {
+      if (value.size() != sizeof(TwinSignalClaimOwnerRequestPacket)) {
+        sendAuthStatus(conn, authOp, TS_AUTH_INVALID_FRAME, TS_ROLE_NONE, 0, 0, 0);
+        return;
+      }
+      const auto* req = reinterpret_cast<const TwinSignalClaimOwnerRequestPacket*>(bytes);
+      const uint32_t firstCounter = readU32(bytes + 1);
+      if (s_authMux) xSemaphoreTake(s_authMux, portMAX_DELAY);
+      if (s_ownerClaimed) {
+        if (s_authMux) xSemaphoreGive(s_authMux);
+        sendAuthStatus(conn, authOp, TS_AUTH_ALREADY_CLAIMED, TS_ROLE_NONE, 0, 0, firstCounter);
+        return;
+      }
+      if (s_pendingAuth.stage != PendingAuthStage::None) {
+        if (s_authMux) xSemaphoreGive(s_authMux);
+        sendAuthStatus(conn, authOp, TS_AUTH_PENDING, TS_ROLE_NONE, 0, 0, firstCounter);
+        return;
+      }
+      s_pendingAuth.stage = PendingAuthStage::Queued;
+      s_pendingAuth.authOp = authOp;
+      s_pendingAuth.connHandle = conn;
+      s_pendingAuth.receivedMs = nowMs;
+      s_pendingAuth.firstCounter = firstCounter;
+      memcpy(s_pendingAuth.clientId, req->clientId, TWINSIGNAL_AUTH_CLIENT_ID_BYTES);
+      s_pendingAuth.labelLen = req->labelLen;
+      memcpy(s_pendingAuth.label, req->label, TWINSIGNAL_AUTH_LABEL_MAX_BYTES);
+      memcpy(s_pendingAuth.clientNonce, req->clientNonce, TWINSIGNAL_AUTH_NONCE_BYTES);
+      memcpy(s_pendingAuth.clientPub, req->clientPub, TWINSIGNAL_AUTH_PUBKEY_BYTES);
+      memcpy(s_pendingAuth.wrappedPin1, req->wrappedPin, TWINSIGNAL_AUTH_PIN_LENGTH);
+      memcpy(s_pendingAuth.wrappedRecoverySecret, req->wrappedRecoverySecret, TWINSIGNAL_AUTH_RECOVERY_SECRET_BYTES);
+      memcpy(s_pendingAuth.proofOrTag, req->claimTag, TWINSIGNAL_AUTH_PROOF_BYTES);
+      if (s_authMux) xSemaphoreGive(s_authMux);
       return;
     }
 
     if (authOp == TS_AUTH_OP_PIN_PAIR) {
       if (value.size() != sizeof(TwinSignalPinPairRequestPacket)) {
-        sendAuthStatus(conn, authOp, TS_AUTH_INVALID_FRAME, 0, 0, 0);
+        sendAuthStatus(conn, authOp, TS_AUTH_INVALID_FRAME, TS_ROLE_NONE, 0, 0, 0);
         return;
       }
       const auto* req = reinterpret_cast<const TwinSignalPinPairRequestPacket*>(bytes);
@@ -1000,7 +1086,7 @@ class AuthProofCb : public NimBLECharacteristicCallbacks {
         const uint8_t fails = s_throttle.failedAttemptsClamped();
         const uint16_t lockSec = s_throttle.remainingSec(nowMs);
         if (s_authMux) xSemaphoreGive(s_authMux);
-        sendAuthStatus(conn, authOp, TS_AUTH_PENDING, fails, lockSec, firstCounter);
+        sendAuthStatus(conn, authOp, TS_AUTH_PENDING, TS_ROLE_NONE, fails, lockSec, firstCounter);
         return;
       }
       s_pendingAuth.stage = PendingAuthStage::Queued;
@@ -1018,40 +1104,9 @@ class AuthProofCb : public NimBLECharacteristicCallbacks {
       return;
     }
 
-    if (authOp == TS_AUTH_OP_SETUP_PIN) {
-      if (value.size() != sizeof(TwinSignalSetupPinRequestPacket)) {
-        sendAuthStatus(conn, authOp, TS_AUTH_INVALID_FRAME, 0, 0, 0);
-        return;
-      }
-      const auto* req = reinterpret_cast<const TwinSignalSetupPinRequestPacket*>(bytes);
-      const uint32_t firstCounter = readU32(bytes + 1);
-      if (s_authMux) xSemaphoreTake(s_authMux, portMAX_DELAY);
-      if (s_pendingAuth.stage != PendingAuthStage::None) {
-        const uint8_t fails = s_throttle.failedAttemptsClamped();
-        const uint16_t lockSec = s_throttle.remainingSec(nowMs);
-        if (s_authMux) xSemaphoreGive(s_authMux);
-        sendAuthStatus(conn, authOp, TS_AUTH_PENDING, fails, lockSec, firstCounter);
-        return;
-      }
-      s_pendingAuth.stage = PendingAuthStage::Queued;
-      s_pendingAuth.authOp = authOp;
-      s_pendingAuth.connHandle = conn;
-      s_pendingAuth.receivedMs = nowMs;
-      s_pendingAuth.firstCounter = firstCounter;
-      memcpy(s_pendingAuth.clientId, req->clientId, TWINSIGNAL_AUTH_CLIENT_ID_BYTES);
-      s_pendingAuth.labelLen = req->labelLen;
-      memcpy(s_pendingAuth.label, req->label, TWINSIGNAL_AUTH_LABEL_MAX_BYTES);
-      memcpy(s_pendingAuth.clientNonce, req->clientNonce, TWINSIGNAL_AUTH_NONCE_BYTES);
-      memcpy(s_pendingAuth.clientPub, req->clientPub, TWINSIGNAL_AUTH_PUBKEY_BYTES);
-      memcpy(s_pendingAuth.wrappedPin1, req->wrappedPin, TWINSIGNAL_AUTH_PIN_LENGTH);
-      memcpy(s_pendingAuth.proofOrTag, req->setupTag, TWINSIGNAL_AUTH_PROOF_BYTES);
-      if (s_authMux) xSemaphoreGive(s_authMux);
-      return;
-    }
-
     if (authOp == TS_AUTH_OP_CHANGE_PIN) {
       if (value.size() != sizeof(TwinSignalChangePinRequestPacket)) {
-        sendAuthStatus(conn, authOp, TS_AUTH_INVALID_FRAME, 0, 0, 0);
+        sendAuthStatus(conn, authOp, TS_AUTH_INVALID_FRAME, TS_ROLE_NONE, 0, 0, 0);
         return;
       }
       const auto* req = reinterpret_cast<const TwinSignalChangePinRequestPacket*>(bytes);
@@ -1060,7 +1115,7 @@ class AuthProofCb : public NimBLECharacteristicCallbacks {
         const uint8_t fails = s_throttle.failedAttemptsClamped();
         const uint16_t lockSec = s_throttle.remainingSec(nowMs);
         if (s_authMux) xSemaphoreGive(s_authMux);
-        sendAuthStatus(conn, authOp, TS_AUTH_PENDING, fails, lockSec, 0);
+        sendAuthStatus(conn, authOp, TS_AUTH_PENDING, TS_ROLE_NONE, fails, lockSec, 0);
         return;
       }
       s_pendingAuth.stage = PendingAuthStage::Queued;
@@ -1077,7 +1132,40 @@ class AuthProofCb : public NimBLECharacteristicCallbacks {
       return;
     }
 
-    sendAuthStatus(conn, authOp, TS_AUTH_INVALID_FRAME, 0, 0, 0);
+    if (authOp == TS_AUTH_OP_RECOVER_OWNER) {
+      if (value.size() != sizeof(TwinSignalRecoverOwnerRequestPacket)) {
+        sendAuthStatus(conn, authOp, TS_AUTH_INVALID_FRAME, TS_ROLE_NONE, 0, 0, 0);
+        return;
+      }
+      const auto* req = reinterpret_cast<const TwinSignalRecoverOwnerRequestPacket*>(bytes);
+      const uint32_t firstCounter = readU32(bytes + 1);
+      if (s_authMux) xSemaphoreTake(s_authMux, portMAX_DELAY);
+      if (s_pendingAuth.stage != PendingAuthStage::None) {
+        const uint8_t fails = s_throttle.failedAttemptsClamped();
+        const uint16_t lockSec = s_throttle.remainingSec(nowMs);
+        if (s_authMux) xSemaphoreGive(s_authMux);
+        sendAuthStatus(conn, authOp, TS_AUTH_PENDING, TS_ROLE_NONE, fails, lockSec, firstCounter);
+        return;
+      }
+      s_pendingAuth.stage = PendingAuthStage::Queued;
+      s_pendingAuth.authOp = authOp;
+      s_pendingAuth.connHandle = conn;
+      s_pendingAuth.receivedMs = nowMs;
+      s_pendingAuth.firstCounter = firstCounter;
+      memcpy(s_pendingAuth.clientId, req->clientId, TWINSIGNAL_AUTH_CLIENT_ID_BYTES);
+      s_pendingAuth.labelLen = req->labelLen;
+      memcpy(s_pendingAuth.label, req->label, TWINSIGNAL_AUTH_LABEL_MAX_BYTES);
+      memcpy(s_pendingAuth.clientNonce, req->clientNonce, TWINSIGNAL_AUTH_NONCE_BYTES);
+      memcpy(s_pendingAuth.clientPub, req->clientPub, TWINSIGNAL_AUTH_PUBKEY_BYTES);
+      memcpy(s_pendingAuth.wrappedRecoveryKey, req->wrappedRecoveryKey, TWINSIGNAL_AUTH_KEY_BYTES);
+      memcpy(s_pendingAuth.wrappedPin1, req->wrappedNewPin, TWINSIGNAL_AUTH_PIN_LENGTH);
+      memcpy(s_pendingAuth.wrappedRecoverySecret, req->wrappedNewRecoverySecret, TWINSIGNAL_AUTH_RECOVERY_SECRET_BYTES);
+      memcpy(s_pendingAuth.proofOrTag, req->recoveryTag, TWINSIGNAL_AUTH_PROOF_BYTES);
+      if (s_authMux) xSemaphoreGive(s_authMux);
+      return;
+    }
+
+    sendAuthStatus(conn, authOp, TS_AUTH_INVALID_FRAME, TS_ROLE_NONE, 0, 0, 0);
   }
 };
 
@@ -1102,7 +1190,9 @@ class AuthDevicesCb : public NimBLECharacteristicCallbacks {
         const auto* rec = s_deviceTable.getSlot(i);
         if (!rec) continue;
         memcpy(entries[outCount].clientId, rec->clientId, TWINSIGNAL_AUTH_CLIENT_ID_BYTES);
-        entries[outCount].flags = s_authSession.isAuthorizedClient(rec->clientId) ? 0x01u : 0x00u;
+        entries[outCount].flags =
+            (s_authSession.isAuthorizedClient(rec->clientId) ? TS_DEVICE_FLAG_CURRENT_SESSION : 0x00u) |
+            (rec->role == TS_ROLE_OWNER ? TS_DEVICE_FLAG_IS_OWNER : 0x00u);
         entries[outCount].labelLen = rec->labelLen;
         memcpy(entries[outCount].label, rec->label, TWINSIGNAL_AUTH_LABEL_MAX_BYTES);
         ++outCount;
@@ -1127,7 +1217,6 @@ AuthProofCb s_authProofCb;
 AuthDevicesCb s_authDevicesCb;
 
 static void processPendingAuth(uint32_t nowMs, const TwinSignalRuntimeConfig& cfg) {
-  // Handle queued request initialization under lock (without holding lock during NVS/PBKDF2)
   PendingAuthWork local{};
   bool haveQueued = false;
   bool runningPbkdf2 = false;
@@ -1145,14 +1234,18 @@ static void processPendingAuth(uint32_t nowMs, const TwinSignalRuntimeConfig& cf
     TwinSignalSecurity::AuthSession::ChallengeSnapshot ch{};
     bool expired = false;
     bool ecdhOk = false;
-    bool pinSet = false;
-    bool setupOpen = false;
+    bool claimed = false;
+    bool enrollOpen = false;
     bool lockedOut = false;
+    bool recSet = false;
     uint8_t fails = 0;
     uint16_t lockSec = 0;
     uint8_t curPinVerifier[TWINSIGNAL_AUTH_KEY_BYTES]{};
-    uint8_t setupSaltCopy[TWINSIGNAL_AUTH_SALT_BYTES]{};
+    uint8_t curRecVerifier[TWINSIGNAL_AUTH_KEY_BYTES]{};
+    uint8_t setupPinSaltCopy[TWINSIGNAL_AUTH_SALT_BYTES]{};
+    uint8_t setupRecSaltCopy[TWINSIGNAL_AUTH_SALT_BYTES]{};
     bool sessionAuthorized = false;
+    bool sessionIsOwner = false;
     uint8_t sessionMacCopy[TWINSIGNAL_AUTH_KEY_BYTES]{};
     uint8_t sanitizedLabel[TWINSIGNAL_AUTH_LABEL_MAX_BYTES]{};
     const uint8_t sanitizedLabelLen = TwinSignalSecurity::sanitizeLabel(
@@ -1163,14 +1256,18 @@ static void processPendingAuth(uint32_t nowMs, const TwinSignalRuntimeConfig& cf
     const bool challengeOk = s_authSession.consumeChallenge(local.connHandle, local.receivedMs, ch, expired);
     ecdhOk = challengeOk && computeEcdhSharedSecretLocked(local.clientPub, local.sharedSecret);
     clearEphemeralKeyLocked();
-    pinSet = s_pinConfigured;
-    setupOpen = s_setupWindowOpen;
+    claimed = s_ownerClaimed;
+    enrollOpen = s_enrollmentWindowOpen && static_cast<int32_t>(nowMs - s_enrollmentWindowUntilMs) < 0;
     lockedOut = s_throttle.isLockedOut(nowMs);
+    recSet = s_recoveryConfigured;
     fails = s_throttle.failedAttemptsClamped();
     lockSec = s_throttle.remainingSec(nowMs);
     memcpy(curPinVerifier, s_pinVerifier, sizeof(curPinVerifier));
-    memcpy(setupSaltCopy, s_pendingSetupSalt, sizeof(setupSaltCopy));
+    memcpy(curRecVerifier, s_recoveryVerifier, sizeof(curRecVerifier));
+    memcpy(setupPinSaltCopy, s_pendingSetupPinSalt, sizeof(setupPinSaltCopy));
+    memcpy(setupRecSaltCopy, s_pendingSetupRecoverySalt, sizeof(setupRecSaltCopy));
     sessionAuthorized = s_authSession.isAuthorized(local.connHandle);
+    sessionIsOwner = s_authSession.isOwner(local.connHandle);
     memcpy(sessionMacCopy, s_authSession.sessionMacKey(), sizeof(sessionMacCopy));
     if (!challengeOk || !ecdhOk) {
       wipePendingAuthWork(s_pendingAuth);
@@ -1179,12 +1276,91 @@ static void processPendingAuth(uint32_t nowMs, const TwinSignalRuntimeConfig& cf
 
     if (!challengeOk) {
       sendAuthStatus(local.connHandle, local.authOp, expired ? TS_AUTH_EXPIRED : TS_AUTH_REPLAY,
-                     fails, lockSec, local.firstCounter);
+                     TS_ROLE_NONE, fails, lockSec, local.firstCounter);
       wipePendingAuthWork(local);
       return;
     }
     if (!ecdhOk) {
-      sendAuthStatus(local.connHandle, local.authOp, TS_AUTH_INVALID_FRAME, fails, lockSec, local.firstCounter);
+      sendAuthStatus(local.connHandle, local.authOp, TS_AUTH_INVALID_FRAME,
+                     TS_ROLE_NONE, fails, lockSec, local.firstCounter);
+      wipePendingAuthWork(local);
+      return;
+    }
+
+    if (local.authOp == TS_AUTH_OP_CLAIM_OWNER) {
+      uint8_t failStatus = TS_AUTH_OK;
+      if (claimed) {
+        failStatus = TS_AUTH_ALREADY_CLAIMED;
+      } else if (!TwinSignalSecurity::isNonZero(local.clientId, TWINSIGNAL_AUTH_CLIENT_ID_BYTES) ||
+                 sanitizedLabelLen == 0 ||
+                 local.firstCounter == UINT32_MAX) {
+        failStatus = TS_AUTH_INVALID_FRAME;
+      } else {
+        uint8_t tagMsg[259]{};
+        const size_t tagLen = TwinSignalSecurity::buildClaimTagMessage(
+            s_deviceId, ch.serverNonce, local.clientNonce, ch.serverPub, local.clientPub,
+            local.clientId, sanitizedLabelLen, sanitizedLabel, local.firstCounter,
+            local.wrappedPin1, local.wrappedRecoverySecret, tagMsg
+        );
+        uint8_t expectedTag[TWINSIGNAL_AUTH_PROOF_BYTES]{};
+        const bool tagOk = hmacSha256Mbedtls(local.sharedSecret, sizeof(local.sharedSecret), tagMsg, tagLen, expectedTag) &&
+                           TwinSignalSecurity::constantTimeEquals(expectedTag, local.proofOrTag, sizeof(expectedTag));
+        memset(tagMsg, 0, sizeof(tagMsg));
+        memset(expectedTag, 0, sizeof(expectedTag));
+
+        uint8_t claimMask[TWINSIGNAL_AUTH_KEY_BYTES]{};
+        const bool maskOk = tagOk && TwinSignalSecurity::deriveClaimWrapKey(
+            local.sharedSecret, s_deviceId, ch.serverNonce, local.clientNonce,
+            ch.serverPub, local.clientPub, hmacSha256Mbedtls, claimMask
+        );
+        uint8_t plainPin[TWINSIGNAL_AUTH_PIN_LENGTH]{};
+        uint8_t plainRecSecret[TWINSIGNAL_AUTH_RECOVERY_SECRET_BYTES]{};
+        if (maskOk) {
+          for (size_t i = 0; i < TWINSIGNAL_AUTH_PIN_LENGTH; ++i) {
+            plainPin[i] = static_cast<uint8_t>(local.wrappedPin1[i] ^ claimMask[i]);
+          }
+          for (size_t i = 0; i < TWINSIGNAL_AUTH_RECOVERY_SECRET_BYTES; ++i) {
+            plainRecSecret[i] = static_cast<uint8_t>(local.wrappedRecoverySecret[i] ^ claimMask[TWINSIGNAL_AUTH_PIN_LENGTH + i]);
+          }
+        }
+        memset(claimMask, 0, sizeof(claimMask));
+
+        if (!tagOk || !maskOk ||
+            !TwinSignalSecurity::isValidPinDigits(plainPin, sizeof(plainPin)) ||
+            !TwinSignalSecurity::isNonZero(plainRecSecret, sizeof(plainRecSecret))) {
+          failStatus = TS_AUTH_INVALID_FRAME;
+        } else {
+          if (s_authMux) xSemaphoreTake(s_authMux, portMAX_DELAY);
+          if (s_ownerClaimed) {
+            failStatus = TS_AUTH_ALREADY_CLAIMED;
+          } else {
+            s_pendingAuth.stage = PendingAuthStage::RunningPbkdf2;
+            memcpy(s_pendingAuth.sharedSecret, local.sharedSecret, sizeof(local.sharedSecret));
+            memcpy(s_pendingAuth.serverNonce, ch.serverNonce, sizeof(ch.serverNonce));
+            memcpy(s_pendingAuth.serverPub, ch.serverPub, sizeof(ch.serverPub));
+            memcpy(s_pendingAuth.newPinSalt, setupPinSaltCopy, sizeof(setupPinSaltCopy));
+            memcpy(s_pendingAuth.newRecoverySalt, setupRecSaltCopy, sizeof(setupRecSaltCopy));
+            memcpy(s_pendingAuth.newPinPlain, plainPin, sizeof(plainPin));
+            memcpy(s_pendingAuth.newRecoverySecretPlain, plainRecSecret, sizeof(plainRecSecret));
+            s_pendingAuth.labelLen = sanitizedLabelLen;
+            memcpy(s_pendingAuth.label, sanitizedLabel, TWINSIGNAL_AUTH_LABEL_MAX_BYTES);
+            s_pendingAuth.pbkdf2Job.start(plainPin, setupPinSaltCopy, TWINSIGNAL_AUTH_PBKDF2_ITERS, hmacSha256Mbedtls);
+          }
+          if (s_authMux) xSemaphoreGive(s_authMux);
+        }
+        memset(plainPin, 0, sizeof(plainPin));
+        memset(plainRecSecret, 0, sizeof(plainRecSecret));
+      }
+
+      memset(curPinVerifier, 0, sizeof(curPinVerifier));
+      memset(curRecVerifier, 0, sizeof(curRecVerifier));
+      memset(sessionMacCopy, 0, sizeof(sessionMacCopy));
+      if (failStatus != TS_AUTH_OK) {
+        if (s_authMux) xSemaphoreTake(s_authMux, portMAX_DELAY);
+        wipePendingAuthWork(s_pendingAuth);
+        if (s_authMux) xSemaphoreGive(s_authMux);
+        sendAuthStatus(local.connHandle, local.authOp, failStatus, TS_ROLE_NONE, fails, lockSec, local.firstCounter);
+      }
       wipePendingAuthWork(local);
       return;
     }
@@ -1192,17 +1368,21 @@ static void processPendingAuth(uint32_t nowMs, const TwinSignalRuntimeConfig& cf
     if (local.authOp == TS_AUTH_OP_PIN_PAIR) {
       uint8_t outStatus = TS_AUTH_BAD_PIN;
       bool pairedOk = false;
+      uint8_t outRole = TS_ROLE_NONE;
       uint8_t newDeviceKey[TWINSIGNAL_AUTH_KEY_BYTES]{};
       uint8_t wrappedKey[TWINSIGNAL_AUTH_KEY_BYTES]{};
       uint8_t wrapTag[TWINSIGNAL_AUTH_PROOF_BYTES]{};
       uint8_t newFails = fails;
       uint16_t newLockSec = lockSec;
 
-      if (!pinSet) {
-        outStatus = TS_AUTH_PIN_NOT_SET;
+      if (!claimed) {
+        outStatus = TS_AUTH_UNCLAIMED;
+      } else if (!enrollOpen) {
+        outStatus = TS_AUTH_PAIRING_CLOSED;
       } else if (lockedOut) {
         outStatus = TS_AUTH_LOCKED_OUT;
       } else if (!TwinSignalSecurity::isNonZero(local.clientId, TWINSIGNAL_AUTH_CLIENT_ID_BYTES) ||
+                 sanitizedLabelLen == 0 ||
                  local.firstCounter == UINT32_MAX) {
         outStatus = TS_AUTH_INVALID_FRAME;
       } else {
@@ -1233,7 +1413,7 @@ static void processPendingAuth(uint32_t nowMs, const TwinSignalRuntimeConfig& cf
           TwinSignalSecurity::AuthorizedDeviceRecord rec{};
           bool tableOk = false;
           if (s_authMux) xSemaphoreTake(s_authMux, portMAX_DELAY);
-          tableOk = s_deviceTable.upsert(local.clientId, sanitizedLabelLen, sanitizedLabel, newDeviceKey, &slot);
+          tableOk = s_deviceTable.upsertPairedDevice(local.clientId, sanitizedLabelLen, sanitizedLabel, newDeviceKey, &slot);
           if (tableOk && slot >= 0) {
             rec = *s_deviceTable.getSlot(static_cast<size_t>(slot));
           }
@@ -1243,7 +1423,7 @@ static void processPendingAuth(uint32_t nowMs, const TwinSignalRuntimeConfig& cf
             outStatus = TS_AUTH_DEVICE_LIMIT;
           } else if (!saveAuthSlotToNvs(static_cast<size_t>(slot), rec) || !savePinThrottleToNvs(0u)) {
             if (s_authMux) xSemaphoreTake(s_authMux, portMAX_DELAY);
-            s_deviceTable.revoke(local.clientId);
+            s_deviceTable.revokeDevice(local.clientId);
             if (s_authMux) xSemaphoreGive(s_authMux);
             outStatus = TS_AUTH_STORAGE_ERROR;
           } else {
@@ -1253,10 +1433,13 @@ static void processPendingAuth(uint32_t nowMs, const TwinSignalRuntimeConfig& cf
             );
             if (s_authMux) xSemaphoreTake(s_authMux, portMAX_DELAY);
             s_throttle.recordSuccess();
+            s_enrollmentWindowOpen = false;
+            s_enrollmentWindowUntilMs = 0;
             s_authSession.establishSession(
-                local.connHandle, s_deviceId, local.clientId, ch.serverNonce,
-                local.clientNonce, local.firstCounter, newDeviceKey, hmacSha256Mbedtls
+                local.connHandle, s_deviceId, local.clientId, TS_ROLE_DEVICE,
+                ch.serverNonce, local.clientNonce, local.firstCounter, newDeviceKey, hmacSha256Mbedtls
             );
+            outRole = TS_ROLE_DEVICE;
             newFails = 0;
             newLockSec = 0;
             if (s_authMux) xSemaphoreGive(s_authMux);
@@ -1273,8 +1456,10 @@ static void processPendingAuth(uint32_t nowMs, const TwinSignalRuntimeConfig& cf
       if (s_authMux) xSemaphoreGive(s_authMux);
 
       memset(curPinVerifier, 0, sizeof(curPinVerifier));
+      memset(curRecVerifier, 0, sizeof(curRecVerifier));
+      memset(sessionMacCopy, 0, sizeof(sessionMacCopy));
       memset(newDeviceKey, 0, sizeof(newDeviceKey));
-      sendAuthStatus(local.connHandle, local.authOp, outStatus, newFails, newLockSec,
+      sendAuthStatus(local.connHandle, local.authOp, outStatus, outRole, newFails, newLockSec,
                      local.firstCounter, pairedOk, wrappedKey, wrapTag);
       memset(wrappedKey, 0, sizeof(wrappedKey));
       memset(wrapTag, 0, sizeof(wrapTag));
@@ -1286,77 +1471,14 @@ static void processPendingAuth(uint32_t nowMs, const TwinSignalRuntimeConfig& cf
       return;
     }
 
-    if (local.authOp == TS_AUTH_OP_SETUP_PIN) {
-      uint8_t failStatus = TS_AUTH_OK;
-      if (pinSet) {
-        failStatus = TS_AUTH_SETUP_REQUIRED;
-      } else if (!setupOpen) {
-        failStatus = TS_AUTH_SETUP_REQUIRED;
-      } else if (!TwinSignalSecurity::isNonZero(local.clientId, TWINSIGNAL_AUTH_CLIENT_ID_BYTES) ||
-                 local.firstCounter == UINT32_MAX) {
-        failStatus = TS_AUTH_INVALID_FRAME;
-      } else {
-        uint8_t tagMsg[243]{};
-        const size_t tagLen = TwinSignalSecurity::buildSetupTagMessage(
-            s_deviceId, ch.serverNonce, local.clientNonce, ch.serverPub, local.clientPub,
-            local.clientId, sanitizedLabelLen, sanitizedLabel, local.firstCounter,
-            local.wrappedPin1, tagMsg
-        );
-        uint8_t expectedTag[TWINSIGNAL_AUTH_PROOF_BYTES]{};
-        const bool tagOk = hmacSha256Mbedtls(local.sharedSecret, sizeof(local.sharedSecret), tagMsg, tagLen, expectedTag) &&
-                           TwinSignalSecurity::constantTimeEquals(expectedTag, local.proofOrTag, sizeof(expectedTag));
-        memset(tagMsg, 0, sizeof(tagMsg));
-        memset(expectedTag, 0, sizeof(expectedTag));
-
-        uint8_t pinMask[TWINSIGNAL_AUTH_KEY_BYTES]{};
-        const bool maskOk = tagOk && TwinSignalSecurity::derivePinWrapKey(
-            local.sharedSecret, s_deviceId, ch.serverNonce, local.clientNonce,
-            ch.serverPub, local.clientPub, hmacSha256Mbedtls, pinMask
-        );
-        uint8_t plainPin[TWINSIGNAL_AUTH_PIN_LENGTH]{};
-        if (maskOk) {
-          for (size_t i = 0; i < TWINSIGNAL_AUTH_PIN_LENGTH; ++i) {
-            plainPin[i] = static_cast<uint8_t>(local.wrappedPin1[i] ^ pinMask[i]);
-          }
-        }
-        memset(pinMask, 0, sizeof(pinMask));
-
-        if (!tagOk || !maskOk || !TwinSignalSecurity::isValidPinDigits(plainPin, sizeof(plainPin))) {
-          failStatus = TS_AUTH_INVALID_FRAME;
-        } else {
-          if (s_authMux) xSemaphoreTake(s_authMux, portMAX_DELAY);
-          s_pendingAuth.stage = PendingAuthStage::RunningPbkdf2;
-          memcpy(s_pendingAuth.sharedSecret, local.sharedSecret, sizeof(local.sharedSecret));
-          memcpy(s_pendingAuth.serverNonce, ch.serverNonce, sizeof(ch.serverNonce));
-          memcpy(s_pendingAuth.serverPub, ch.serverPub, sizeof(ch.serverPub));
-          memcpy(s_pendingAuth.newSalt, setupSaltCopy, sizeof(setupSaltCopy));
-          memcpy(s_pendingAuth.newPinPlain, plainPin, sizeof(plainPin));
-          s_pendingAuth.labelLen = sanitizedLabelLen;
-          memcpy(s_pendingAuth.label, sanitizedLabel, TWINSIGNAL_AUTH_LABEL_MAX_BYTES);
-          s_pendingAuth.pbkdf2Job.start(plainPin, setupSaltCopy, TWINSIGNAL_AUTH_PBKDF2_ITERS, hmacSha256Mbedtls);
-          if (s_authMux) xSemaphoreGive(s_authMux);
-        }
-        memset(plainPin, 0, sizeof(plainPin));
-      }
-
-      memset(curPinVerifier, 0, sizeof(curPinVerifier));
-      memset(sessionMacCopy, 0, sizeof(sessionMacCopy));
-      if (failStatus != TS_AUTH_OK) {
-        if (s_authMux) xSemaphoreTake(s_authMux, portMAX_DELAY);
-        wipePendingAuthWork(s_pendingAuth);
-        if (s_authMux) xSemaphoreGive(s_authMux);
-        sendAuthStatus(local.connHandle, local.authOp, failStatus, fails, lockSec, local.firstCounter);
-      }
-      wipePendingAuthWork(local);
-      return;
-    }
-
     if (local.authOp == TS_AUTH_OP_CHANGE_PIN) {
       uint8_t failStatus = TS_AUTH_OK;
       if (!sessionAuthorized) {
         failStatus = TS_AUTH_UNAUTHORIZED;
-      } else if (!pinSet) {
-        failStatus = TS_AUTH_PIN_NOT_SET;
+      } else if (!sessionIsOwner) {
+        failStatus = TS_AUTH_OWNER_REQUIRED;
+      } else if (!claimed) {
+        failStatus = TS_AUTH_UNCLAIMED;
       } else if (lockedOut) {
         failStatus = TS_AUTH_LOCKED_OUT;
       } else {
@@ -1391,7 +1513,6 @@ static void processPendingAuth(uint32_t nowMs, const TwinSignalRuntimeConfig& cf
             !TwinSignalSecurity::isValidPinDigits(newPin, sizeof(newPin))) {
           failStatus = TS_AUTH_INVALID_FRAME;
         } else {
-          // Verify current PIN synchronously under existing pinSalt (fast check, 4096 iters ~15ms, rare action)
           uint8_t curVerCheck[TWINSIGNAL_AUTH_KEY_BYTES]{};
           uint8_t saltCopy[TWINSIGNAL_AUTH_SALT_BYTES]{};
           if (s_authMux) xSemaphoreTake(s_authMux, portMAX_DELAY);
@@ -1419,7 +1540,7 @@ static void processPendingAuth(uint32_t nowMs, const TwinSignalRuntimeConfig& cf
             if (s_authMux) xSemaphoreTake(s_authMux, portMAX_DELAY);
             s_pendingAuth.stage = PendingAuthStage::RunningPbkdf2;
             memcpy(s_pendingAuth.serverNonce, ch.serverNonce, sizeof(ch.serverNonce));
-            memcpy(s_pendingAuth.newSalt, freshSalt, sizeof(freshSalt));
+            memcpy(s_pendingAuth.newPinSalt, freshSalt, sizeof(freshSalt));
             memcpy(s_pendingAuth.newPinPlain, newPin, sizeof(newPin));
             s_pendingAuth.pbkdf2Job.start(newPin, freshSalt, TWINSIGNAL_AUTH_PBKDF2_ITERS, hmacSha256Mbedtls);
             if (s_authMux) xSemaphoreGive(s_authMux);
@@ -1431,12 +1552,120 @@ static void processPendingAuth(uint32_t nowMs, const TwinSignalRuntimeConfig& cf
       }
 
       memset(curPinVerifier, 0, sizeof(curPinVerifier));
+      memset(curRecVerifier, 0, sizeof(curRecVerifier));
       memset(sessionMacCopy, 0, sizeof(sessionMacCopy));
       if (failStatus != TS_AUTH_OK) {
         if (s_authMux) xSemaphoreTake(s_authMux, portMAX_DELAY);
         wipePendingAuthWork(s_pendingAuth);
         if (s_authMux) xSemaphoreGive(s_authMux);
-        sendAuthStatus(local.connHandle, local.authOp, failStatus, fails, lockSec, 0);
+        sendAuthStatus(local.connHandle, local.authOp, failStatus, sessionIsOwner ? TS_ROLE_OWNER : TS_ROLE_NONE, fails, lockSec, 0);
+      }
+      wipePendingAuthWork(local);
+      return;
+    }
+
+    if (local.authOp == TS_AUTH_OP_RECOVER_OWNER) {
+      uint8_t failStatus = TS_AUTH_OK;
+      if (!claimed || !recSet) {
+        failStatus = TS_AUTH_UNCLAIMED;
+      } else if (lockedOut) {
+        failStatus = TS_AUTH_LOCKED_OUT;
+      } else if (!TwinSignalSecurity::isNonZero(local.clientId, TWINSIGNAL_AUTH_CLIENT_ID_BYTES) ||
+                 sanitizedLabelLen == 0 ||
+                 local.firstCounter == UINT32_MAX) {
+        failStatus = TS_AUTH_INVALID_FRAME;
+      } else {
+        uint8_t mask1[TWINSIGNAL_AUTH_KEY_BYTES]{};
+        uint8_t mask2[TWINSIGNAL_AUTH_KEY_BYTES]{};
+        const bool masksOk = TwinSignalSecurity::deriveRecoveryWrapMasks(
+            local.sharedSecret, s_deviceId, ch.serverNonce, local.clientNonce,
+            ch.serverPub, local.clientPub, hmacSha256Mbedtls, mask1, mask2
+        );
+        uint8_t candKRec[TWINSIGNAL_AUTH_KEY_BYTES]{};
+        uint8_t newPin[TWINSIGNAL_AUTH_PIN_LENGTH]{};
+        uint8_t newRecSecret[TWINSIGNAL_AUTH_RECOVERY_SECRET_BYTES]{};
+        if (masksOk) {
+          for (size_t i = 0; i < TWINSIGNAL_AUTH_KEY_BYTES; ++i) {
+            candKRec[i] = static_cast<uint8_t>(local.wrappedRecoveryKey[i] ^ mask1[i]);
+          }
+          for (size_t i = 0; i < TWINSIGNAL_AUTH_PIN_LENGTH; ++i) {
+            newPin[i] = static_cast<uint8_t>(local.wrappedPin1[i] ^ mask2[i]);
+          }
+          for (size_t i = 0; i < TWINSIGNAL_AUTH_RECOVERY_SECRET_BYTES; ++i) {
+            newRecSecret[i] = static_cast<uint8_t>(local.wrappedRecoverySecret[i] ^ mask2[TWINSIGNAL_AUTH_PIN_LENGTH + i]);
+          }
+        }
+        memset(mask1, 0, sizeof(mask1));
+        memset(mask2, 0, sizeof(mask2));
+
+        uint8_t tagMsg[326]{};
+        const size_t tagLen = TwinSignalSecurity::buildRecoveryTagMessage(
+            local.sharedSecret, s_deviceId, ch.serverNonce, local.clientNonce,
+            ch.serverPub, local.clientPub, local.clientId, sanitizedLabelLen,
+            sanitizedLabel, local.firstCounter, local.wrappedRecoveryKey,
+            local.wrappedPin1, local.wrappedRecoverySecret, tagMsg
+        );
+        uint8_t expectedTag[TWINSIGNAL_AUTH_PROOF_BYTES]{};
+        uint8_t candVerifier[TWINSIGNAL_AUTH_KEY_BYTES]{};
+        const bool tagOk = masksOk &&
+                           hmacSha256Mbedtls(candKRec, sizeof(candKRec), tagMsg, tagLen, expectedTag) &&
+                           TwinSignalSecurity::constantTimeEquals(expectedTag, local.proofOrTag, sizeof(expectedTag));
+        const bool recMatch = tagOk &&
+                              TwinSignalSecurity::computeRecoveryVerifier(candKRec, sha256Mbedtls, candVerifier) &&
+                              TwinSignalSecurity::constantTimeEquals(candVerifier, curRecVerifier, sizeof(candVerifier));
+        memset(tagMsg, 0, sizeof(tagMsg));
+        memset(expectedTag, 0, sizeof(expectedTag));
+        memset(candVerifier, 0, sizeof(candVerifier));
+
+        if (!masksOk) {
+          failStatus = TS_AUTH_INVALID_FRAME;
+        } else if (!recMatch) {
+          if (s_authMux) xSemaphoreTake(s_authMux, portMAX_DELAY);
+          const uint32_t updatedFails = s_throttle.recordFailure(nowMs);
+          fails = s_throttle.failedAttemptsClamped();
+          lockSec = s_throttle.remainingSec(nowMs);
+          failStatus = s_throttle.isLockedOut(nowMs) ? TS_AUTH_LOCKED_OUT : TS_AUTH_BAD_RECOVERY;
+          if (s_authMux) xSemaphoreGive(s_authMux);
+          savePinThrottleToNvs(updatedFails);
+          s_authConfigChanged = true;
+        } else if (!TwinSignalSecurity::isValidPinDigits(newPin, sizeof(newPin)) ||
+                   !TwinSignalSecurity::isNonZero(newRecSecret, sizeof(newRecSecret))) {
+          failStatus = TS_AUTH_INVALID_FRAME;
+        } else {
+          uint8_t freshPinSalt[TWINSIGNAL_AUTH_SALT_BYTES]{};
+          uint8_t freshRecSalt[TWINSIGNAL_AUTH_SALT_BYTES]{};
+          esp_fill_random(freshPinSalt, sizeof(freshPinSalt));
+          esp_fill_random(freshRecSalt, sizeof(freshRecSalt));
+          if (s_authMux) xSemaphoreTake(s_authMux, portMAX_DELAY);
+          s_pendingAuth.stage = PendingAuthStage::RunningPbkdf2;
+          memcpy(s_pendingAuth.sharedSecret, local.sharedSecret, sizeof(local.sharedSecret));
+          memcpy(s_pendingAuth.serverNonce, ch.serverNonce, sizeof(ch.serverNonce));
+          memcpy(s_pendingAuth.serverPub, ch.serverPub, sizeof(ch.serverPub));
+          memcpy(s_pendingAuth.newPinSalt, freshPinSalt, sizeof(freshPinSalt));
+          memcpy(s_pendingAuth.newRecoverySalt, freshRecSalt, sizeof(freshRecSalt));
+          memcpy(s_pendingAuth.newPinPlain, newPin, sizeof(newPin));
+          memcpy(s_pendingAuth.newRecoverySecretPlain, newRecSecret, sizeof(newRecSecret));
+          memcpy(s_pendingAuth.recoveryWrapKey, candKRec, sizeof(candKRec));
+          s_pendingAuth.labelLen = sanitizedLabelLen;
+          memcpy(s_pendingAuth.label, sanitizedLabel, TWINSIGNAL_AUTH_LABEL_MAX_BYTES);
+          s_pendingAuth.pbkdf2Job.start(newPin, freshPinSalt, TWINSIGNAL_AUTH_PBKDF2_ITERS, hmacSha256Mbedtls);
+          if (s_authMux) xSemaphoreGive(s_authMux);
+          memset(freshPinSalt, 0, sizeof(freshPinSalt));
+          memset(freshRecSalt, 0, sizeof(freshRecSalt));
+        }
+        memset(candKRec, 0, sizeof(candKRec));
+        memset(newPin, 0, sizeof(newPin));
+        memset(newRecSecret, 0, sizeof(newRecSecret));
+      }
+
+      memset(curPinVerifier, 0, sizeof(curPinVerifier));
+      memset(curRecVerifier, 0, sizeof(curRecVerifier));
+      memset(sessionMacCopy, 0, sizeof(sessionMacCopy));
+      if (failStatus != TS_AUTH_OK) {
+        if (s_authMux) xSemaphoreTake(s_authMux, portMAX_DELAY);
+        wipePendingAuthWork(s_pendingAuth);
+        if (s_authMux) xSemaphoreGive(s_authMux);
+        sendAuthStatus(local.connHandle, local.authOp, failStatus, TS_ROLE_NONE, fails, lockSec, local.firstCounter);
       }
       wipePendingAuthWork(local);
       return;
@@ -1444,82 +1673,112 @@ static void processPendingAuth(uint32_t nowMs, const TwinSignalRuntimeConfig& cf
   }
 
   if (runningPbkdf2) {
-    // Advance PBKDF2 in bounded ~4 ms slices so loop() never blocks lighting.
+    // Advance PBKDF2 in bounded slices (~4 ms) so lighting never stalls.
     s_pendingAuth.pbkdf2Job.step(1024u, hmacSha256Mbedtls);
     if (!s_pendingAuth.pbkdf2Job.finished) return;
 
-    uint8_t newVerifier[TWINSIGNAL_AUTH_KEY_BYTES]{};
-    memcpy(newVerifier, s_pendingAuth.pbkdf2Job.t, sizeof(newVerifier));
+    uint8_t newPinVerifier[TWINSIGNAL_AUTH_KEY_BYTES]{};
+    memcpy(newPinVerifier, s_pendingAuth.pbkdf2Job.t, sizeof(newPinVerifier));
 
-    if (s_pendingAuth.authOp == TS_AUTH_OP_SETUP_PIN) {
-      uint8_t newDeviceKey[TWINSIGNAL_AUTH_KEY_BYTES]{};
+    if (s_pendingAuth.authOp == TS_AUTH_OP_CLAIM_OWNER ||
+        s_pendingAuth.authOp == TS_AUTH_OP_RECOVER_OWNER) {
+      const bool isRecovery = (s_pendingAuth.authOp == TS_AUTH_OP_RECOVER_OWNER);
+      uint8_t newRecKey[TWINSIGNAL_AUTH_KEY_BYTES]{};
+      uint8_t newRecVerifier[TWINSIGNAL_AUTH_KEY_BYTES]{};
+      uint8_t newOwnerKey[TWINSIGNAL_AUTH_KEY_BYTES]{};
       uint8_t wrappedKey[TWINSIGNAL_AUTH_KEY_BYTES]{};
       uint8_t wrapTag[TWINSIGNAL_AUTH_PROOF_BYTES]{};
-      esp_fill_random(newDeviceKey, sizeof(newDeviceKey));
+      esp_fill_random(newOwnerKey, sizeof(newOwnerKey));
 
-      int slot = -1;
-      TwinSignalSecurity::AuthorizedDeviceRecord rec{};
-      bool tableOk = false;
-      if (s_authMux) xSemaphoreTake(s_authMux, portMAX_DELAY);
-      tableOk = s_deviceTable.upsert(
-          s_pendingAuth.clientId, s_pendingAuth.labelLen, s_pendingAuth.label, newDeviceKey, &slot
-      );
-      if (tableOk && slot >= 0) {
-        rec = *s_deviceTable.getSlot(static_cast<size_t>(slot));
-      }
-      if (s_authMux) xSemaphoreGive(s_authMux);
+      const bool recOk = TwinSignalSecurity::deriveRecoveryKey(
+                             s_pendingAuth.newRecoverySecretPlain,
+                             s_pendingAuth.newRecoverySalt,
+                             hmacSha256Mbedtls,
+                             newRecKey
+                         ) &&
+                         TwinSignalSecurity::computeRecoveryVerifier(
+                             newRecKey, sha256Mbedtls, newRecVerifier
+                         );
+      memset(newRecKey, 0, sizeof(newRecKey));
+
+      TwinSignalSecurity::AuthorizedDeviceRecord ownerRec{};
+      ownerRec.occupied = true;
+      ownerRec.role = TS_ROLE_OWNER;
+      memcpy(ownerRec.clientId, s_pendingAuth.clientId, TWINSIGNAL_AUTH_CLIENT_ID_BYTES);
+      ownerRec.labelLen = s_pendingAuth.labelLen;
+      memcpy(ownerRec.label, s_pendingAuth.label, TWINSIGNAL_AUTH_LABEL_MAX_BYTES);
+      memcpy(ownerRec.deviceKey, newOwnerKey, TWINSIGNAL_AUTH_KEY_BYTES);
 
       uint8_t status = TS_AUTH_STORAGE_ERROR;
+      uint8_t outRole = TS_ROLE_NONE;
       bool wrappedOk = false;
-      if (!tableOk) {
-        status = TS_AUTH_DEVICE_LIMIT;
-      } else if (savePinVerifierToNvs(s_pendingAuth.newSalt, newVerifier) &&
-                 saveAuthSlotToNvs(static_cast<size_t>(slot), rec)) {
-        TwinSignalSecurity::deriveDeviceKeyWrapAndTag(
-            s_pendingAuth.sharedSecret, newVerifier, s_pendingAuth.serverNonce,
-            s_pendingAuth.clientNonce, newDeviceKey, hmacSha256Mbedtls, wrappedKey, wrapTag
-        );
-        if (s_authMux) xSemaphoreTake(s_authMux, portMAX_DELAY);
-        memcpy(s_pinSalt, s_pendingAuth.newSalt, sizeof(s_pinSalt));
-        memcpy(s_pinVerifier, newVerifier, sizeof(s_pinVerifier));
-        s_pinConfigured = true;
-        s_setupWindowOpen = false;
-        s_throttle.recordSuccess();
-        s_authSession.establishSession(
-            s_pendingAuth.connHandle, s_deviceId, s_pendingAuth.clientId,
-            s_pendingAuth.serverNonce, s_pendingAuth.clientNonce,
-            s_pendingAuth.firstCounter, newDeviceKey, hmacSha256Mbedtls
-        );
-        if (s_authMux) xSemaphoreGive(s_authMux);
-        wrappedOk = true;
-        status = TS_AUTH_OK;
-        s_authConfigChanged = true;
+
+      if (!recOk) {
+        status = TS_AUTH_INVALID_FRAME;
       } else {
-        if (s_authMux) xSemaphoreTake(s_authMux, portMAX_DELAY);
-        s_deviceTable.revoke(s_pendingAuth.clientId);
-        if (s_authMux) xSemaphoreGive(s_authMux);
+        bool alreadyClaimedConflict = false;
+        if (!isRecovery) {
+          if (s_authMux) xSemaphoreTake(s_authMux, portMAX_DELAY);
+          alreadyClaimedConflict = s_ownerClaimed;
+          if (s_authMux) xSemaphoreGive(s_authMux);
+        }
+        if (alreadyClaimedConflict) {
+          status = TS_AUTH_ALREADY_CLAIMED;
+        } else if (saveOwnerEnrollmentToNvs(
+                       s_pendingAuth.newPinSalt, newPinVerifier,
+                       s_pendingAuth.newRecoverySalt, newRecVerifier, ownerRec)) {
+          const uint8_t* const wrapAuthKey = isRecovery ? s_pendingAuth.recoveryWrapKey : newPinVerifier;
+          TwinSignalSecurity::deriveDeviceKeyWrapAndTag(
+              s_pendingAuth.sharedSecret, wrapAuthKey, s_pendingAuth.serverNonce,
+              s_pendingAuth.clientNonce, newOwnerKey, hmacSha256Mbedtls, wrappedKey, wrapTag
+          );
+          if (s_authMux) xSemaphoreTake(s_authMux, portMAX_DELAY);
+          s_deviceTable.clear();
+          s_deviceTable.claimOwner(
+              s_pendingAuth.clientId, s_pendingAuth.labelLen, s_pendingAuth.label, newOwnerKey
+          );
+          memcpy(s_pinSalt, s_pendingAuth.newPinSalt, sizeof(s_pinSalt));
+          memcpy(s_pinVerifier, newPinVerifier, sizeof(s_pinVerifier));
+          memcpy(s_recoverySalt, s_pendingAuth.newRecoverySalt, sizeof(s_recoverySalt));
+          memcpy(s_recoveryVerifier, newRecVerifier, sizeof(s_recoveryVerifier));
+          s_ownerClaimed = true;
+          s_recoveryConfigured = true;
+          s_enrollmentWindowOpen = false;
+          s_enrollmentWindowUntilMs = 0;
+          s_throttle.recordSuccess();
+          s_authSession.establishSession(
+              s_pendingAuth.connHandle, s_deviceId, s_pendingAuth.clientId, TS_ROLE_OWNER,
+              s_pendingAuth.serverNonce, s_pendingAuth.clientNonce,
+              s_pendingAuth.firstCounter, newOwnerKey, hmacSha256Mbedtls
+          );
+          if (s_authMux) xSemaphoreGive(s_authMux);
+          wrappedOk = true;
+          outRole = TS_ROLE_OWNER;
+          status = TS_AUTH_OK;
+          s_authConfigChanged = true;
+        }
       }
 
       const uint16_t conn = s_pendingAuth.connHandle;
       const uint8_t op = s_pendingAuth.authOp;
       const uint32_t counter = s_pendingAuth.firstCounter;
-      memset(&rec, 0, sizeof(rec));
-      memset(newDeviceKey, 0, sizeof(newDeviceKey));
-      memset(newVerifier, 0, sizeof(newVerifier));
+      memset(&ownerRec, 0, sizeof(ownerRec));
+      memset(newOwnerKey, 0, sizeof(newOwnerKey));
+      memset(newPinVerifier, 0, sizeof(newPinVerifier));
+      memset(newRecVerifier, 0, sizeof(newRecVerifier));
       if (s_authMux) xSemaphoreTake(s_authMux, portMAX_DELAY);
       wipePendingAuthWork(s_pendingAuth);
       if (s_authMux) xSemaphoreGive(s_authMux);
 
-      sendAuthStatus(conn, op, status, 0, 0, counter, wrappedOk, wrappedKey, wrapTag);
+      sendAuthStatus(conn, op, status, outRole, 0, 0, counter, wrappedOk, wrappedKey, wrapTag);
       memset(wrappedKey, 0, sizeof(wrappedKey));
       memset(wrapTag, 0, sizeof(wrapTag));
     } else if (s_pendingAuth.authOp == TS_AUTH_OP_CHANGE_PIN) {
       uint8_t status = TS_AUTH_STORAGE_ERROR;
-      if (savePinVerifierToNvs(s_pendingAuth.newSalt, newVerifier)) {
+      if (savePinVerifierToNvs(s_pendingAuth.newPinSalt, newPinVerifier)) {
         if (s_authMux) xSemaphoreTake(s_authMux, portMAX_DELAY);
-        memcpy(s_pinSalt, s_pendingAuth.newSalt, sizeof(s_pinSalt));
-        memcpy(s_pinVerifier, newVerifier, sizeof(s_pinVerifier));
-        s_pinConfigured = true;
+        memcpy(s_pinSalt, s_pendingAuth.newPinSalt, sizeof(s_pinSalt));
+        memcpy(s_pinVerifier, newPinVerifier, sizeof(s_pinVerifier));
         s_throttle.recordSuccess();
         if (s_authMux) xSemaphoreGive(s_authMux);
         status = TS_AUTH_OK;
@@ -1527,52 +1786,17 @@ static void processPendingAuth(uint32_t nowMs, const TwinSignalRuntimeConfig& cf
       }
       const uint16_t conn = s_pendingAuth.connHandle;
       const uint8_t op = s_pendingAuth.authOp;
-      memset(newVerifier, 0, sizeof(newVerifier));
+      memset(newPinVerifier, 0, sizeof(newPinVerifier));
       if (s_authMux) xSemaphoreTake(s_authMux, portMAX_DELAY);
       wipePendingAuthWork(s_pendingAuth);
       if (s_authMux) xSemaphoreGive(s_authMux);
-      sendAuthStatus(conn, op, status, 0, 0, 0);
+      sendAuthStatus(conn, op, status, TS_ROLE_OWNER, 0, 0, 0);
     }
 
     if (s_authConfigChanged) {
       s_authConfigChanged = false;
       publishSnapshotAndCaps(cfg);
     }
-  }
-}
-
-static void pollBootButton(uint32_t nowMs, bool bootButtonPressed) {
-  if (!bootButtonPressed) {
-    if (s_bootWasPressed && !s_bootLongHandled) {
-      const uint32_t heldMs = static_cast<uint32_t>(nowMs - s_bootPressStartMs);
-      if (heldMs >= 60u && heldMs < 5000u && !s_pinConfigured) {
-        if (s_authMux) xSemaphoreTake(s_authMux, portMAX_DELAY);
-        s_setupWindowOpen = true;
-        s_setupWindowUntilMs = nowMs + TwinSignalSecurity::SETUP_WINDOW_MS;
-        if (s_authMux) xSemaphoreGive(s_authMux);
-        s_authConfigChanged = true;
-        Serial.println("TSAUTH SETUP WINDOW OPEN (60s)");
-      }
-    }
-    s_bootSawIdle = true;
-    s_bootWasPressed = false;
-    s_bootLongHandled = false;
-    return;
-  }
-
-  if (!s_bootSawIdle) return;
-
-  if (!s_bootWasPressed) {
-    s_bootWasPressed = true;
-    s_bootLongHandled = false;
-    s_bootPressStartMs = nowMs;
-    return;
-  }
-
-  if (!s_bootLongHandled && static_cast<uint32_t>(nowMs - s_bootPressStartMs) >= 5000u) {
-    s_bootLongHandled = true;
-    resetAllAuthToFactory(nowMs);
-    Serial.println("TSAUTH RECOVERY RESET OK");
   }
 }
 
@@ -1667,12 +1891,10 @@ void poll(
     uint32_t brakeEdges,
     uint32_t leftEdges,
     uint32_t rightEdges,
-    bool bootButtonPressed,
     TwinSignalRuntimeConfig& cfg,
     ConfigApplyFn onConfigApplied
 ) {
-  refreshSetupWindow(nowMs);
-  pollBootButton(nowMs, bootButtonPressed);
+  refreshEnrollmentWindow(nowMs);
   pollSerialAuth(nowMs);
   processPendingAuth(nowMs, cfg);
 
@@ -1696,7 +1918,6 @@ void poll(
     return;
   }
 
-  // Drain up to 4 queued commands per frame
   for (int i = 0; i < 4; ++i) {
     QueuedCmd item{};
     bool hasCmd = false;
@@ -1730,9 +1951,13 @@ void poll(
       continue;
     }
 
+    bool isOwnerSession = false;
+    if (s_authMux) xSemaphoreTake(s_authMux, portMAX_DELAY);
+    isOwnerSession = s_authSession.isOwner(item.connHandle);
+    if (s_authMux) xSemaphoreGive(s_authMux);
+
     uint8_t status = TS_STATUS_OK;
     bool changed = false;
-    bool revokeSelf = false;
 
     switch (op) {
       case TS_OP_SET_BRIGHTNESS: {
@@ -1807,37 +2032,81 @@ void poll(
         if (!saveConfigToNvs(cfg)) status = TS_STATUS_STORAGE_ERROR;
         break;
       }
+      case TS_OP_SET_ENROLLMENT_WIN: {
+        if (!isOwnerSession) {
+          status = TS_STATUS_UNAUTHORIZED;
+          break;
+        }
+        if (plen != 1 || (p[0] != 0u && p[0] != 1u)) {
+          status = TS_STATUS_INVALID_PARAM;
+          break;
+        }
+        if (s_authMux) xSemaphoreTake(s_authMux, portMAX_DELAY);
+        if (!s_ownerClaimed) {
+          status = TS_STATUS_INVALID_STATE;
+        } else if (p[0] == 1u) {
+          s_enrollmentWindowOpen = true;
+          s_enrollmentWindowUntilMs = nowMs + TwinSignalSecurity::ENROLLMENT_WINDOW_MS;
+        } else {
+          s_enrollmentWindowOpen = false;
+          s_enrollmentWindowUntilMs = 0;
+        }
+        if (s_authMux) xSemaphoreGive(s_authMux);
+        if (status == TS_STATUS_OK) s_authConfigChanged = true;
+        break;
+      }
       case TS_OP_REVOKE_DEVICE: {
+        if (!isOwnerSession) {
+          status = TS_STATUS_UNAUTHORIZED;
+          break;
+        }
         if (plen != TWINSIGNAL_AUTH_CLIENT_ID_BYTES) {
           status = TS_STATUS_INVALID_PARAM;
           break;
         }
         int clearedSlot = -1;
-        bool isSelf = false;
+        bool isOwnerTarget = false;
+        bool found = false;
         if (s_authMux) xSemaphoreTake(s_authMux, portMAX_DELAY);
-        isSelf = s_authSession.isAuthorizedClient(p);
-        const bool removed = s_deviceTable.revoke(p, &clearedSlot);
+        {
+          const int slot = s_deviceTable.findSlot(p);
+          const auto* rec = slot >= 0 ? s_deviceTable.getSlot(static_cast<size_t>(slot)) : nullptr;
+          if (rec != nullptr) {
+            found = true;
+            isOwnerTarget = (rec->role == TS_ROLE_OWNER);
+          }
+        }
+        const bool removed = (!isOwnerTarget) && s_deviceTable.revokeDevice(p, &clearedSlot);
         if (s_authMux) xSemaphoreGive(s_authMux);
 
-        if (!removed || clearedSlot < 0) {
+        if (!found) {
           status = TS_STATUS_INVALID_PARAM;
+        } else if (isOwnerTarget || !removed || clearedSlot < 0) {
+          status = TS_STATUS_INVALID_STATE;
         } else {
           clearAuthSlotInNvs(static_cast<size_t>(clearedSlot));
           s_authConfigChanged = true;
-          revokeSelf = isSelf;
         }
         break;
       }
       case TS_OP_REVOKE_OTHER_DEVICES: {
-        if (plen != 0) {
+        if (!isOwnerSession) {
+          status = TS_STATUS_UNAUTHORIZED;
+          break;
+        }
+        bool validPlen = (plen == 0);
+        if (plen == TWINSIGNAL_AUTH_CLIENT_ID_BYTES) {
+          if (s_authMux) xSemaphoreTake(s_authMux, portMAX_DELAY);
+          validPlen = s_authSession.isAuthorizedClient(p);
+          if (s_authMux) xSemaphoreGive(s_authMux);
+        }
+        if (!validPlen) {
           status = TS_STATUS_INVALID_PARAM;
           break;
         }
-        uint8_t keepId[TWINSIGNAL_AUTH_CLIENT_ID_BYTES]{};
         bool keepOccupied[TWINSIGNAL_MAX_AUTHORIZED_DEVICES]{};
         if (s_authMux) xSemaphoreTake(s_authMux, portMAX_DELAY);
-        memcpy(keepId, s_authSession.authorizedClientId(), sizeof(keepId));
-        s_deviceTable.revokeOthers(keepId);
+        s_deviceTable.revokeNonOwners();
         for (size_t s = 0; s < TWINSIGNAL_MAX_AUTHORIZED_DEVICES; ++s) {
           keepOccupied[s] = (s_deviceTable.getSlot(s) != nullptr);
         }
@@ -1846,6 +2115,37 @@ void poll(
           if (!keepOccupied[s]) clearAuthSlotInNvs(s);
         }
         s_authConfigChanged = true;
+        break;
+      }
+      case TS_OP_RENAME_DEVICE: {
+        if (!isOwnerSession) {
+          status = TS_STATUS_UNAUTHORIZED;
+          break;
+        }
+        if (plen != TWINSIGNAL_AUTH_CLIENT_ID_BYTES + 1 + TWINSIGNAL_AUTH_LABEL_MAX_BYTES) {
+          status = TS_STATUS_INVALID_PARAM;
+          break;
+        }
+        const uint8_t* targetId = p;
+        const uint8_t rawLabelLen = p[TWINSIGNAL_AUTH_CLIENT_ID_BYTES];
+        const uint8_t* rawLabel = &p[TWINSIGNAL_AUTH_CLIENT_ID_BYTES + 1];
+        int slotIdx = -1;
+        TwinSignalSecurity::AuthorizedDeviceRecord updated{};
+        if (s_authMux) xSemaphoreTake(s_authMux, portMAX_DELAY);
+        const bool renamed = s_deviceTable.rename(targetId, rawLabelLen, rawLabel, &slotIdx);
+        if (renamed && slotIdx >= 0) {
+          updated = *s_deviceTable.getSlot(static_cast<size_t>(slotIdx));
+        }
+        if (s_authMux) xSemaphoreGive(s_authMux);
+
+        if (!renamed || slotIdx < 0) {
+          status = TS_STATUS_INVALID_PARAM;
+        } else if (!saveAuthSlotToNvs(static_cast<size_t>(slotIdx), updated)) {
+          status = TS_STATUS_STORAGE_ERROR;
+        } else {
+          s_authConfigChanged = true;
+        }
+        memset(&updated, 0, sizeof(updated));
         break;
       }
       case TS_OP_RESTART_DEVICE: {
@@ -2005,11 +2305,6 @@ void poll(
       publishSnapshotAndCaps(cfg);
     }
     sendResult(op, counter, status, cfg.configRevision);
-    if (revokeSelf) {
-      if (s_authMux) xSemaphoreTake(s_authMux, portMAX_DELAY);
-      s_authSession.clearAuthorization();
-      if (s_authMux) xSemaphoreGive(s_authMux);
-    }
   }
 
   const uint16_t conn = s_connHandle.load(std::memory_order_acquire);
@@ -2025,7 +2320,7 @@ void poll(
                      ((leftActive && rightActive) ? 0x08 : 0x00) |
                      (indicatorPulse ? 0x10 : 0x00) |
                      ((startupPhase < 4) ? 0x20 : 0x00) |
-                     0x40 | // BLE connected
+                     0x40 |
                      (s_nvsLoaded ? 0x80 : 0x00);
     pkt.startupPhase = startupPhase;
     pkt.activeBrightness = cfg.brightness;

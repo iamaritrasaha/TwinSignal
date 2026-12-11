@@ -57,7 +57,6 @@ namespace Pins {
   constexpr uint8_t BRAKE        = 3;  // brake signal input (momentary button in sim)
   constexpr uint8_t LEFT_SWITCH  = 0;  // left indicator signal input (latched switch in sim)
   constexpr uint8_t RIGHT_SWITCH = 1;  // right indicator signal input (latched switch in sim)
-  constexpr uint8_t BOOT_BUTTON  = 9;  // onboard ESP32-C3 BOOT button (active LOW, setup/recovery)
 }
 
 // Why these pins are safe:
@@ -209,10 +208,7 @@ static_assert(Pins::LEFT_STRIP != Pins::RIGHT_STRIP &&
               Pins::LEFT_STRIP != Pins::BRAKE && Pins::RIGHT_STRIP != Pins::BRAKE &&
               Pins::LEFT_STRIP != Pins::LEFT_SWITCH && Pins::LEFT_STRIP != Pins::RIGHT_SWITCH &&
               Pins::RIGHT_STRIP != Pins::LEFT_SWITCH && Pins::RIGHT_STRIP != Pins::RIGHT_SWITCH &&
-              Pins::BRAKE != Pins::LEFT_SWITCH && Pins::BRAKE != Pins::RIGHT_SWITCH &&
-              Pins::BOOT_BUTTON != Pins::LEFT_STRIP && Pins::BOOT_BUTTON != Pins::RIGHT_STRIP &&
-              Pins::BOOT_BUTTON != Pins::BRAKE && Pins::BOOT_BUTTON != Pins::LEFT_SWITCH &&
-              Pins::BOOT_BUTTON != Pins::RIGHT_SWITCH,
+              Pins::BRAKE != Pins::LEFT_SWITCH && Pins::BRAKE != Pins::RIGHT_SWITCH,
               "pin assignment conflict: each function needs its own GPIO");
 
 Adafruit_NeoPixel leftStrip(LEFT_STRIP_CONFIG.pixelCount, LEFT_STRIP_CONFIG.pin, LEFT_STRIP_CONFIG.colorOrder);
@@ -655,7 +651,6 @@ void setup() {
   pinMode(Pins::BRAKE, (BRAKE_ACTIVE_LEVEL == LOW) ? INPUT_PULLUP : INPUT_PULLDOWN);
   pinMode(Pins::LEFT_SWITCH, (SWITCH_ACTIVE_LEVEL == HIGH) ? INPUT_PULLDOWN : INPUT_PULLUP);
   pinMode(Pins::RIGHT_SWITCH, (SWITCH_ACTIVE_LEVEL == HIGH) ? INPUT_PULLDOWN : INPUT_PULLUP);
-  pinMode(Pins::BOOT_BUTTON, INPUT_PULLUP);
 
   leftStrip.begin();
   rightStrip.begin();
@@ -749,7 +744,6 @@ void loop() {
   const bool wasStartupRunning = (startupPhase != StartupPhase::Done);
   const bool startupDone = advanceStartupState(now, brakeTracker.stable);
   const Inputs in{brakeTracker.stable, leftTracker.stable, rightTracker.stable};
-  const bool bootPressed = (digitalRead(Pins::BOOT_BUTTON) == LOW);
 
   if (wasStartupRunning && startupDone && (in.left || in.right) && !(leftChanged || rightChanged)) {
     indicatorEpoch = now;
@@ -774,7 +768,6 @@ void loop() {
         in.right, rawRightActive,
         false, static_cast<uint8_t>(startupPhase),
         g_brakeEdges, g_leftEdges, g_rightEdges,
-        bootPressed,
         g_cfg, applyRuntimeConfig
     );
     return;
@@ -799,7 +792,6 @@ void loop() {
       in.right, rawRightActive,
       indicatorPulse, static_cast<uint8_t>(startupPhase),
       g_brakeEdges, g_leftEdges, g_rightEdges,
-      bootPressed,
       g_cfg, applyRuntimeConfig
   );
 }

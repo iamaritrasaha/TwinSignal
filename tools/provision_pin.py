@@ -1,33 +1,23 @@
 #!/usr/bin/env python3
 """
-TwinSignal factory PIN provisioning and USB serial recovery helper.
+TwinSignal wired service-level inspection & emergency reset utility.
 
-Generates a unique cryptographically random 6-digit pairing PIN for an
-ESP32-C3 TwinSignal unit, or performs BLE-disconnected serial provisioning /
-status / recovery operations over USB CDC (`TSAUTH` serial protocol).
+Normal ownership enrollment, 6-digit PIN setup, Recovery Key creation,
+and controller recovery happen completely over encrypted BLE (ECDH P-256)
+inside the PulseShift Android app with no physical button presses.
 
-Never persists plaintext PINs to disk and avoids echoing sent PIN commands in
-diagnostic output.
+If BOTH the 6-digit Owner PIN AND the 128-bit Recovery Key are lost,
+this wired USB-CDC tool queries non-secret TSAUTH status or performs a
+confirmed service-level reset while BLE is disconnected (`TSAUTH SERVICE_RESET CONFIRM`).
+
+GPIO9 (BOOT) is reserved exclusively for ESP32-C3 ROM bootloader flashing.
 """
 
 from __future__ import annotations
 
 import argparse
-import secrets
 import sys
 import time
-
-
-def generate_unique_pin() -> str:
-    """Return a uniform 6-digit numeric pairing PIN in [100000, 999999]."""
-    return f"{secrets.randbelow(900_000) + 100_000:06d}"
-
-
-def validate_pin(pin: str) -> str:
-    """Validate that a pairing PIN is strictly 6 ASCII digits."""
-    if len(pin) != 6 or not pin.isascii() or not pin.isdigit():
-        raise argparse.ArgumentTypeError("PIN must be exactly 6 numeric digits (0-9).")
-    return pin
 
 
 def send_serial_command(port: str, baud: int, command: str, timeout_s: float = 3.0) -> tuple[int, list[str]]:
@@ -63,50 +53,48 @@ def send_serial_command(port: str, baud: int, command: str, timeout_s: float = 3
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Generate or provision a unique 6-digit TwinSignal pairing PIN over USB serial."
+        description="Inspect TSAUTH state or run wired service recovery over USB serial."
     )
-    parser.add_argument("--port", help="Optional USB CDC serial port (e.g. COM5 or /dev/ttyACM0)")
+    parser.add_argument("--port", required=True, help="USB CDC serial port (e.g. COM5 or /dev/ttyACM0)")
     parser.add_argument("--baud", type=int, default=115200, help="Serial baud rate (default: 115200)")
 
-    group = parser.add_mutually_exclusive_group()
-    group.add_argument("--generate", action="store_true", help="Generate a unique random 6-digit PIN (default)")
-    group.add_argument("--pin", type=validate_pin, help="Provision a specific 6-digit numeric PIN via --port")
-    group.add_argument("--status", action="store_true", help="Query non-secret TSAUTH status via --port")
-    group.add_argument("--open-setup", action="store_true", help="Open 60 s BLE PIN setup window (if unset) via --port")
-    group.add_argument("--reset", action="store_true", help="Clear PIN and all authorized devices via --port")
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--status", action="store_true", help="Query non-secret ownership & lock status")
+    group.add_argument(
+        "--service-reset",
+        action="store_true",
+        help="Wired service recovery when both Owner PIN and Recovery Key are lost (requires --confirm)",
+    )
+    parser.add_argument(
+        "--confirm",
+        action="store_true",
+        help="Explicitly confirm erasing NVS ownership/pairing credentials to unclaimed state",
+    )
 
     args = parser.parse_args(argv)
 
-    if args.status or args.open_setup or args.reset:
-        if not args.port:
-            parser.error("--status, --open-setup, and --reset require --port.")
-        cmd = "TSAUTH STATUS" if args.status else ("TSAUTH OPEN_SETUP" if args.open_setup else "TSAUTH RESET")
-        rc, lines = send_serial_command(args.port, args.baud, cmd)
+    if args.status:
+        rc, lines = send_serial_command(args.port, args.baud, "TSAUTH STATUS")
         if rc != 0:
             return rc
         for line in lines:
             print(line)
         return 0 if lines else 1
 
-    pin = args.pin if args.pin is not None else generate_unique_pin()
+    if args.service_reset:
+        if not args.confirm:
+            print(
+                "Refusing service reset without --confirm. Disconnect BLE first, then pass --confirm.",
+                file=sys.stderr,
+            )
+            return 2
+        rc, lines = send_serial_command(args.port, args.baud, "TSAUTH SERVICE_RESET CONFIRM")
+        if rc != 0:
+            return rc
+        for line in lines:
+            print(line)
+        return 0 if any("TSAUTH SERVICE_RESET OK" in line for line in lines) else 1
 
-    if not args.port:
-        print(f"Generated unique 6-digit TwinSignal pairing PIN: {pin}")
-        print("Option A (recommended): Set this PIN directly in the Android companion app while in BLE Setup Mode")
-        print("  (press ESP32-C3 BOOT button for < 5 s when unconfigured, or connect on first boot).")
-        print("Option B (USB factory provisioning, BLE disconnected):")
-        print("  python tools/provision_pin.py --port <COMx> --pin <6-DIGIT-PIN>")
-        return 0
-
-    rc, lines = send_serial_command(args.port, args.baud, f"TSAUTH SET_PIN {pin}")
-    if rc != 0:
-        return rc
-    for line in lines:
-        print(line)
-    if any("TSAUTH SET_PIN OK" in line for line in lines):
-        print(f"One-time pairing label PIN: {pin}")
-        print("Firmware stores only a salted PBKDF2-HMAC-SHA256 verifier in NVS (never plaintext).")
-        return 0
     return 1
 
 

@@ -124,7 +124,6 @@ static void resetFixture() {
   g_pinLevel[Pins::BRAKE] = BRAKE_IDLE;
   g_pinLevel[Pins::LEFT_SWITCH] = SWITCH_IDLE;
   g_pinLevel[Pins::RIGHT_SWITCH] = SWITCH_IDLE;
-  g_pinLevel[Pins::BOOT_BUTTON] = HIGH;
   g_txLog.clear();
   Serial.buf.clear();
   g_cfg = TwinSignalRuntimeConfig{
@@ -666,7 +665,7 @@ static void sc_setup_config() {
   CHECK(g_pinMode[Pins::BRAKE] == ((BRAKE_ACTIVE_LEVEL == LOW) ? INPUT_PULLUP : INPUT_PULLDOWN));
   CHECK(g_pinMode[Pins::LEFT_SWITCH] == ((SWITCH_ACTIVE_LEVEL == HIGH) ? INPUT_PULLDOWN : INPUT_PULLUP));
   CHECK(g_pinMode[Pins::RIGHT_SWITCH] == ((SWITCH_ACTIVE_LEVEL == HIGH) ? INPUT_PULLDOWN : INPUT_PULLUP));
-  CHECK(g_pinMode[Pins::BOOT_BUTTON] == INPUT_PULLUP);
+  CHECK(g_pinMode[9] == 0); // GPIO9 (BOOT) left untouched exclusively for ESP32-C3 bootloader
   CHECK(Serial.open);
   CHECK(Serial.buf.find("ready") != std::string::npos);
 }
@@ -727,6 +726,11 @@ static void hostSha256(const uint8_t* data, size_t len, uint8_t out[32]) {
     out[i * 4 + 2] = static_cast<uint8_t>((h[i] >> 8) & 0xFFu);
     out[i * 4 + 3] = static_cast<uint8_t>(h[i] & 0xFFu);
   }
+}
+
+static bool hostSha256Fn(const uint8_t* data, size_t len, uint8_t out[32]) {
+  hostSha256(data, len, out);
+  return true;
 }
 
 static bool hostHmacSha256(
@@ -827,51 +831,206 @@ static void sc_twin_signal_auth_v3() {
     CHECK(!rebooted.isLockedOut(500));
   }
 
-  // 3. AuthorizedDeviceTable limits, updates, label sanitization, revocation.
+  // 3. Ownership claim, competing claim rejection, additional devices, rename, revoke, and recovery invariant.
   {
     AuthorizedDeviceTable table;
-    uint8_t ids[MAX_DEVICES + 1][CLIENT_ID_BYTES]{};
-    uint8_t key[KEY_BYTES]{};
-    memset(key, 0x3C, sizeof(key));
-    for (size_t i = 0; i <= MAX_DEVICES; ++i) {
-      memset(ids[i], static_cast<uint8_t>(i + 1), CLIENT_ID_BYTES);
-    }
+    uint8_t ownerId[CLIENT_ID_BYTES]{};
+    uint8_t ownerKey[KEY_BYTES]{};
+    uint8_t devIds[MAX_DEVICES][CLIENT_ID_BYTES]{};
+    uint8_t devKey[KEY_BYTES]{};
+    memset(ownerId, 0x01, sizeof(ownerId));
+    memset(ownerKey, 0xA1, sizeof(ownerKey));
+    memset(devKey, 0x3C, sizeof(devKey));
     for (size_t i = 0; i < MAX_DEVICES; ++i) {
-      const char* lbl = "Phone\x01Test";
-      CHECK(table.upsert(ids[i], static_cast<uint8_t>(strlen(lbl)),
-                         reinterpret_cast<const uint8_t*>(lbl), key));
+      memset(devIds[i], static_cast<uint8_t>(0x10 + i), CLIENT_ID_BYTES);
+    }
+
+    // Cannot add ordinary device before an owner has claimed the controller.
+    CHECK(!table.upsertPairedDevice(devIds[0], 5, reinterpret_cast<const uint8_t*>("Extra"), devKey));
+
+    // 3a. First owner claim succeeds in slot 0 with TS_ROLE_OWNER.
+    const char* ownerLbl = "Owner\x01Phone";
+    CHECK(table.claimOwner(ownerId, static_cast<uint8_t>(strlen(ownerLbl)),
+                           reinterpret_cast<const uint8_t*>(ownerLbl), ownerKey));
+    CHECK(table.hasOwner());
+    CHECK(table.ownerSlot() == 0);
+    CHECK(table.count() == 1);
+    CHECK(table.getSlot(0)->role == TS_ROLE_OWNER);
+
+    // 3b. Competing owner claim MUST be rejected once claimed.
+    CHECK(!table.claimOwner(devIds[0], 7, reinterpret_cast<const uint8_t*>("Compete"), devKey));
+    CHECK(!table.setSlotDirect(1, AuthorizedDeviceRecord{true, TS_ROLE_OWNER, {0x99}, 3, {'B','a','d'}, {0x44}}));
+
+    // Cannot overwrite owner slot via upsertPairedDevice either.
+    CHECK(!table.upsertPairedDevice(ownerId, 6, reinterpret_cast<const uint8_t*>("Hijack"), devKey));
+
+    // 3c. Enroll additional non-owner devices up to MAX_DEVICES - 1 remaining slots.
+    for (size_t i = 0; i < MAX_DEVICES - 1; ++i) {
+      const char* lbl = "Guest\x01Phone";
+      CHECK(table.upsertPairedDevice(devIds[i], static_cast<uint8_t>(strlen(lbl)),
+                                     reinterpret_cast<const uint8_t*>(lbl), devKey));
+      const int s = table.findSlot(devIds[i]);
+      CHECK(s > 0 && table.getSlot(static_cast<size_t>(s))->role == TS_ROLE_DEVICE);
     }
     CHECK(table.count() == MAX_DEVICES);
-    // 9th unique clientId is rejected when full.
-    CHECK(!table.upsert(ids[MAX_DEVICES], 3, reinterpret_cast<const uint8_t*>("New"), key));
-    // Re-pairing existing device succeeds without consuming another slot.
-    CHECK(table.upsert(ids[2], 7, reinterpret_cast<const uint8_t*>("MyPhone"), key));
-    CHECK(table.count() == MAX_DEVICES);
-    const int slot2 = table.findSlot(ids[2]);
-    CHECK(slot2 >= 0);
-    CHECK(table.getSlot(static_cast<size_t>(slot2))->labelLen == 7);
-    // Revoke one slot opens capacity; revokeOthers leaves only caller.
-    CHECK(table.revoke(ids[0]));
+    // Overflow slot rejected cleanly.
+    CHECK(!table.upsertPairedDevice(devIds[MAX_DEVICES - 1], 4, reinterpret_cast<const uint8_t*>("Over"), devKey));
+
+    // 3d. Rename device & sanitize control characters.
+    CHECK(table.rename(devIds[1], 10, reinterpret_cast<const uint8_t*>("Garage\nTab")));
+    {
+      const int s = table.findSlot(devIds[1]);
+      CHECK(s > 0 && table.getSlot(static_cast<size_t>(s))->labelLen == 9);
+    }
+
+    // 3e. Owner cannot be accidentally orphaned via single revokeDevice; non-owner device CAN be revoked.
+    CHECK(!table.revokeDevice(ownerId));
+    CHECK(table.revokeDevice(devIds[0]));
     CHECK(table.count() == MAX_DEVICES - 1);
-    CHECK(table.upsert(ids[MAX_DEVICES], 3, reinterpret_cast<const uint8_t*>("New"), key));
+    CHECK(table.upsertPairedDevice(devIds[MAX_DEVICES - 1], 3, reinterpret_cast<const uint8_t*>("New"), devKey));
     CHECK(table.count() == MAX_DEVICES);
-    CHECK(table.revokeOthers(ids[2]) == MAX_DEVICES - 1);
+
+    // 3f. revokeNonOwners removes all secondary devices while preserving owner in slot 0.
+    CHECK(table.revokeNonOwners() == MAX_DEVICES - 1);
     CHECK(table.count() == 1);
-    CHECK(table.findSlot(ids[2]) >= 0);
+    CHECK(table.hasOwner() && table.findSlot(ownerId) == 0);
   }
 
-  // 4. AuthSession v3 token auth, challenge TTL, same-conn PIN change preservation, MAC/anti-replay.
+  // 4. Cryptographic claim/recovery verifiers, wrong secret throttling, recovery replay prevention.
+  {
+    const uint8_t deviceId[DEVICE_ID_BYTES] = {0x11,0x22,0x33,0x44,0x55,0x66};
+    const uint8_t ownerId[CLIENT_ID_BYTES]  = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+    const uint8_t newOwnerId[CLIENT_ID_BYTES] = {16,15,14,13,12,11,10,9,8,7,6,5,4,3,2,1};
+    uint8_t serverNonce[NONCE_BYTES]{}, clientNonce[NONCE_BYTES]{}, serverPub[PUBKEY_BYTES]{}, clientPub[PUBKEY_BYTES]{};
+    serverPub[0] = 0x04; clientPub[0] = 0x04;
+    for (size_t i = 0; i < NONCE_BYTES; ++i) {
+      serverNonce[i] = static_cast<uint8_t>(0x20 + i);
+      clientNonce[i] = static_cast<uint8_t>(0x40 + i);
+    }
+    for (size_t i = 1; i < PUBKEY_BYTES; ++i) {
+      serverPub[i] = static_cast<uint8_t>(i);
+      clientPub[i] = static_cast<uint8_t>(0x80u + i);
+    }
+
+    uint8_t sharedSecret[KEY_BYTES]{};
+    memset(sharedSecret, 0x5E, sizeof(sharedSecret));
+    uint8_t recSecret1[RECOVERY_SECRET_BYTES]{};
+    uint8_t recSecret2[RECOVERY_SECRET_BYTES]{};
+    for (size_t i = 0; i < RECOVERY_SECRET_BYTES; ++i) {
+      recSecret1[i] = static_cast<uint8_t>(0xA0 + i);
+      recSecret2[i] = static_cast<uint8_t>(0xB0 + i);
+    }
+    uint8_t recSalt1[SALT_BYTES]{}, recSalt2[SALT_BYTES]{};
+    memset(recSalt1, 0x31, sizeof(recSalt1));
+    memset(recSalt2, 0x79, sizeof(recSalt2));
+
+    // Claim wraps PIN + recovery secret cleanly.
+    uint8_t claimMask[KEY_BYTES]{};
+    CHECK(deriveClaimWrapKey(sharedSecret, deviceId, serverNonce, clientNonce, serverPub, clientPub, hostHmacSha256, claimMask));
+    const uint8_t pin1[PIN_LENGTH] = {'4','8','2','9','1','7'};
+    uint8_t wrappedPin[PIN_LENGTH]{}, wrappedRec[RECOVERY_SECRET_BYTES]{};
+    for (size_t i = 0; i < PIN_LENGTH; ++i) wrappedPin[i] = static_cast<uint8_t>(pin1[i] ^ claimMask[i]);
+    for (size_t i = 0; i < RECOVERY_SECRET_BYTES; ++i) wrappedRec[i] = static_cast<uint8_t>(recSecret1[i] ^ claimMask[PIN_LENGTH + i]);
+    uint8_t claimTagMsg[259]{}, claimTag[PROOF_BYTES]{};
+    const size_t ctLen = buildClaimTagMessage(
+        deviceId, serverNonce, clientNonce, serverPub, clientPub, ownerId, 5,
+        reinterpret_cast<const uint8_t*>("Owner"), 10u, wrappedPin, wrappedRec, claimTagMsg
+    );
+    CHECK(hostHmacSha256(sharedSecret, KEY_BYTES, claimTagMsg, ctLen, claimTag));
+
+    // Stored recovery verifier = SHA256(storeDomain || HMAC(recSecret1, keyDomain || recSalt1)).
+    uint8_t kRec1[KEY_BYTES]{}, recVer1[KEY_BYTES]{};
+    CHECK(deriveRecoveryKey(recSecret1, recSalt1, hostHmacSha256, kRec1));
+    CHECK(computeRecoveryVerifier(kRec1, hostSha256Fn, recVer1));
+
+    // Invalid recovery secret produces different verifier & does not match recVer1.
+    uint8_t wrongSecret[RECOVERY_SECRET_BYTES]{};
+    memcpy(wrongSecret, recSecret1, RECOVERY_SECRET_BYTES);
+    wrongSecret[0] ^= 0x01;
+    uint8_t wrongKRec[KEY_BYTES]{}, wrongVer[KEY_BYTES]{};
+    CHECK(deriveRecoveryKey(wrongSecret, recSalt1, hostHmacSha256, wrongKRec));
+    CHECK(computeRecoveryVerifier(wrongKRec, hostSha256Fn, wrongVer));
+    CHECK(!constantTimeEquals(wrongVer, recVer1, KEY_BYTES));
+
+    // Valid recovery tag & verifier succeeds, rotates recovery verifier (invalidating recSecret1 replay!).
+    uint8_t mask1[KEY_BYTES]{}, mask2[KEY_BYTES]{};
+    CHECK(deriveRecoveryWrapMasks(sharedSecret, deviceId, serverNonce, clientNonce, serverPub, clientPub, hostHmacSha256, mask1, mask2));
+    uint8_t wrappedKRec[KEY_BYTES]{}, wrappedNewPin[PIN_LENGTH]{}, wrappedNewRec[RECOVERY_SECRET_BYTES]{};
+    const uint8_t pin2[PIN_LENGTH] = {'1','9','2','8','3','7'};
+    for (size_t i = 0; i < KEY_BYTES; ++i) wrappedKRec[i] = static_cast<uint8_t>(kRec1[i] ^ mask1[i]);
+    for (size_t i = 0; i < PIN_LENGTH; ++i) wrappedNewPin[i] = static_cast<uint8_t>(pin2[i] ^ mask2[i]);
+    for (size_t i = 0; i < RECOVERY_SECRET_BYTES; ++i) wrappedNewRec[i] = static_cast<uint8_t>(recSecret2[i] ^ mask2[PIN_LENGTH + i]);
+    uint8_t recTagMsg[326]{}, recTag[PROOF_BYTES]{};
+    const size_t rtLen = buildRecoveryTagMessage(
+        sharedSecret, deviceId, serverNonce, clientNonce, serverPub, clientPub, newOwnerId, 8,
+        reinterpret_cast<const uint8_t*>("NewOwner"), 55u, wrappedKRec, wrappedNewPin, wrappedNewRec, recTagMsg
+    );
+    CHECK(hostHmacSha256(kRec1, KEY_BYTES, recTagMsg, rtLen, recTag));
+
+    // Verify recovery-issued owner key wraps/unwraps with kRec1 (independent of rotated PIN salt).
+    uint8_t newOwnerKey[KEY_BYTES]{}, wrappedRecOwnerKey[KEY_BYTES]{}, recWrapTag[PROOF_BYTES]{}, unwrappedRecOwnerKey[KEY_BYTES]{};
+    memset(newOwnerKey, 0x7E, sizeof(newOwnerKey));
+    CHECK(deriveDeviceKeyWrapAndTag(sharedSecret, kRec1, serverNonce, clientNonce, newOwnerKey, hostHmacSha256, wrappedRecOwnerKey, recWrapTag));
+    uint8_t wrapMsg[68]{}, wrapMask[KEY_BYTES]{}, ackMsg[67]{}, expectedWrapTag[PROOF_BYTES]{};
+    memcpy(wrapMsg, kRec1, KEY_BYTES);
+    memcpy(wrapMsg + KEY_BYTES, "wrap", 4);
+    memcpy(wrapMsg + KEY_BYTES + 4, serverNonce, NONCE_BYTES);
+    memcpy(wrapMsg + KEY_BYTES + 4 + NONCE_BYTES, clientNonce, NONCE_BYTES);
+    CHECK(hostHmacSha256(sharedSecret, KEY_BYTES, wrapMsg, sizeof(wrapMsg), wrapMask));
+    for (size_t i = 0; i < KEY_BYTES; ++i) unwrappedRecOwnerKey[i] = static_cast<uint8_t>(wrappedRecOwnerKey[i] ^ wrapMask[i]);
+    memcpy(ackMsg, "ack", 3);
+    memcpy(ackMsg + 3, wrappedRecOwnerKey, KEY_BYTES);
+    memcpy(ackMsg + 3 + KEY_BYTES, unwrappedRecOwnerKey, KEY_BYTES);
+    CHECK(hostHmacSha256(kRec1, KEY_BYTES, ackMsg, sizeof(ackMsg), expectedWrapTag));
+    CHECK(constantTimeEquals(expectedWrapTag, recWrapTag, PROOF_BYTES));
+    CHECK(memcmp(newOwnerKey, unwrappedRecOwnerKey, KEY_BYTES) == 0);
+
+    uint8_t kRec2[KEY_BYTES]{}, recVer2[KEY_BYTES]{}, replayedKRec1[KEY_BYTES]{}, replayedVer1[KEY_BYTES]{};
+    CHECK(deriveRecoveryKey(recSecret2, recSalt2, hostHmacSha256, kRec2));
+    CHECK(computeRecoveryVerifier(kRec2, hostSha256Fn, recVer2));
+    CHECK(!constantTimeEquals(recVer1, recVer2, KEY_BYTES));
+    // Replaying old recSecret1 after recovery rotation against recSalt2 fails to match recVer2.
+    CHECK(deriveRecoveryKey(recSecret1, recSalt2, hostHmacSha256, replayedKRec1));
+    CHECK(computeRecoveryVerifier(replayedKRec1, hostSha256Fn, replayedVer1));
+    CHECK(!constantTimeEquals(replayedVer1, recVer2, KEY_BYTES));
+
+    // Change Owner PIN keystream + tag verification.
+    uint8_t sessionMac[KEY_BYTES]{}, changeKs[KEY_BYTES]{}, wrappedCur[PIN_LENGTH]{}, wrappedNext[PIN_LENGTH]{};
+    memset(sessionMac, 0x6D, sizeof(sessionMac));
+    CHECK(deriveChangePinKeystream(sharedSecret, sessionMac, deviceId, serverNonce, clientNonce, serverPub, clientPub, hostHmacSha256, changeKs));
+    for (size_t i = 0; i < PIN_LENGTH; ++i) {
+      wrappedCur[i] = static_cast<uint8_t>(pin1[i] ^ changeKs[i]);
+      wrappedNext[i] = static_cast<uint8_t>(pin2[i] ^ changeKs[PIN_LENGTH + i]);
+    }
+    uint8_t changeTagMsg[237]{}, changeTag[PROOF_BYTES]{};
+    const size_t chLen = buildChangeTagMessage(
+        sharedSecret, deviceId, serverNonce, clientNonce, serverPub, clientPub,
+        wrappedCur, wrappedNext, changeTagMsg
+    );
+    CHECK(hostHmacSha256(sessionMac, KEY_BYTES, changeTagMsg, chLen, changeTag));
+    // Non-session key cannot forge Change PIN tag.
+    uint8_t forgedTag[PROOF_BYTES]{};
+    CHECK(hostHmacSha256(wrongKRec, KEY_BYTES, changeTagMsg, chLen, forgedTag));
+    CHECK(!constantTimeEquals(forgedTag, changeTag, PROOF_BYTES));
+  }
+
+  // 5. AuthSession v3.1 roles (OWNER vs DEVICE), restart session restore, and command HMAC/anti-replay.
   {
     AuthSession session;
     const uint8_t deviceId[DEVICE_ID_BYTES] = {0x11,0x22,0x33,0x44,0x55,0x66};
-    uint8_t clientId[CLIENT_ID_BYTES]{};
-    uint8_t deviceKey[KEY_BYTES]{};
-    uint8_t serverNonce[NONCE_BYTES]{};
-    uint8_t clientNonce[NONCE_BYTES]{};
+    uint8_t ownerId[CLIENT_ID_BYTES]{}, deviceClientId[CLIENT_ID_BYTES]{};
+    uint8_t ownerKey[KEY_BYTES]{}, guestKey[KEY_BYTES]{};
+    uint8_t serverNonce[NONCE_BYTES]{}, clientNonce[NONCE_BYTES]{};
     uint8_t serverPub[PUBKEY_BYTES]{};
     serverPub[0] = 0x04;
-    for (size_t i = 0; i < CLIENT_ID_BYTES; ++i) clientId[i] = static_cast<uint8_t>(0x30 + i);
-    for (size_t i = 0; i < KEY_BYTES; ++i) deviceKey[i] = static_cast<uint8_t>(0x50 + i);
+    for (size_t i = 0; i < CLIENT_ID_BYTES; ++i) {
+      ownerId[i] = static_cast<uint8_t>(0x30 + i);
+      deviceClientId[i] = static_cast<uint8_t>(0x60 + i);
+    }
+    for (size_t i = 0; i < KEY_BYTES; ++i) {
+      ownerKey[i] = static_cast<uint8_t>(0x50 + i);
+      guestKey[i] = static_cast<uint8_t>(0xA0 + i);
+    }
     for (size_t i = 0; i < NONCE_BYTES; ++i) {
       serverNonce[i] = static_cast<uint8_t>(0x70 + i);
       clientNonce[i] = static_cast<uint8_t>(0x90 + i);
@@ -879,30 +1038,32 @@ static void sc_twin_signal_auth_v3() {
     for (size_t i = 1; i < PUBKEY_BYTES; ++i) serverPub[i] = static_cast<uint8_t>(i);
 
     const uint32_t firstCounter = 100u;
-    uint8_t msg[83]{};
-    const size_t msgLen = buildTokenAuthMessage(deviceId, clientId, serverNonce, clientNonce, firstCounter, msg);
-    uint8_t proof[PROOF_BYTES]{};
-    CHECK(hostHmacSha256(deviceKey, KEY_BYTES, msg, msgLen, proof));
+    uint8_t msg[83]{}, ownerProof[PROOF_BYTES]{}, guestProof[PROOF_BYTES]{};
+    const size_t msgLen = buildTokenAuthMessage(deviceId, ownerId, serverNonce, clientNonce, firstCounter, msg);
+    CHECK(hostHmacSha256(ownerKey, KEY_BYTES, msg, msgLen, ownerProof));
+    const size_t guestMsgLen = buildTokenAuthMessage(deviceId, deviceClientId, serverNonce, clientNonce, firstCounter, msg);
+    CHECK(hostHmacSha256(guestKey, KEY_BYTES, msg, guestMsgLen, guestProof));
 
     uint8_t failStatus = 0;
     CHECK(session.issueChallenge(7, serverNonce, serverPub, 1000));
-    CHECK(!session.authenticateToken(8, deviceId, clientId, clientNonce, firstCounter, proof, deviceKey, 1001, hostHmacSha256, failStatus));
+    CHECK(!session.authenticateToken(8, deviceId, ownerId, TS_ROLE_OWNER, clientNonce, firstCounter, ownerProof, ownerKey, 1001, hostHmacSha256, failStatus));
     CHECK(failStatus == TS_AUTH_REPLAY);
     CHECK(!session.isAuthorized(7));
 
-    // Valid token auth succeeds.
-    CHECK(session.authenticateToken(7, deviceId, clientId, clientNonce, firstCounter, proof, deviceKey, 1002, hostHmacSha256, failStatus));
+    // Owner session restoration succeeds and carries TS_ROLE_OWNER.
+    CHECK(session.authenticateToken(7, deviceId, ownerId, TS_ROLE_OWNER, clientNonce, firstCounter, ownerProof, ownerKey, 1002, hostHmacSha256, failStatus));
     CHECK(failStatus == TS_AUTH_OK);
     CHECK(session.isAuthorized(7));
-    CHECK(session.isAuthorizedClient(clientId));
+    CHECK(session.isOwner(7));
+    CHECK(session.authorizedRole() == TS_ROLE_OWNER);
 
     // Replay of same challenge fails.
-    CHECK(!session.authenticateToken(7, deviceId, clientId, clientNonce, firstCounter, proof, deviceKey, 1003, hostHmacSha256, failStatus));
+    CHECK(!session.authenticateToken(7, deviceId, ownerId, TS_ROLE_OWNER, clientNonce, firstCounter, ownerProof, ownerKey, 1003, hostHmacSha256, failStatus));
     CHECK(failStatus == TS_AUTH_REPLAY);
 
-    // Same connection issuing a new challenge (e.g. CHANGE_PIN) MUST NOT revoke existing auth.
+    // Same connection issuing a new challenge (e.g. CHANGE_PIN) MUST NOT revoke active OWNER auth.
     CHECK(session.issueChallenge(7, serverNonce, serverPub, 1100));
-    CHECK(session.isAuthorized(7));
+    CHECK(session.isAuthorized(7) && session.isOwner(7));
 
     // Authenticated command MAC + monotonic counter anti-replay.
     const uint8_t frameBody[10] = {3, TS_OP_SET_BRIGHTNESS, 100,0,0,0, 1,0, 0, 42};
@@ -912,28 +1073,30 @@ static void sc_twin_signal_auth_v3() {
     memcpy(macTag, fullMac, CMD_MAC_BYTES);
 
     uint8_t rej = 0;
-    // Wrong conn rejected without burning counter.
     CHECK(!session.verifyAndConsumeCommand(9, 100u, frameBody, sizeof(frameBody), macTag, hostHmacSha256, rej));
     CHECK(rej == TS_STATUS_UNAUTHORIZED);
-    // Tampered MAC rejected without burning counter.
     macTag[0] ^= 0xFFu;
     CHECK(!session.verifyAndConsumeCommand(7, 100u, frameBody, sizeof(frameBody), macTag, hostHmacSha256, rej));
     CHECK(rej == TS_STATUS_UNAUTHORIZED);
     macTag[0] ^= 0xFFu;
-    // Wrong counter rejected as replay without burning expected counter.
     CHECK(!session.verifyAndConsumeCommand(7, 101u, frameBody, sizeof(frameBody), macTag, hostHmacSha256, rej));
     CHECK(rej == TS_STATUS_REPLAY);
-    // Valid command at exact counter 100 succeeds and advances counter to 101.
     CHECK(session.verifyAndConsumeCommand(7, 100u, frameBody, sizeof(frameBody), macTag, hostHmacSha256, rej));
     CHECK(rej == TS_STATUS_OK);
     CHECK(!session.verifyAndConsumeCommand(7, 100u, frameBody, sizeof(frameBody), macTag, hostHmacSha256, rej));
     CHECK(rej == TS_STATUS_REPLAY);
 
-    // Issuing challenge on a DIFFERENT connection revokes conn 7 authorization.
+    // Simulated restart: reset session, reconnect as ordinary TS_ROLE_DEVICE -> authorized, NOT owner.
+    session.reset();
     CHECK(session.issueChallenge(12, serverNonce, serverPub, 2000));
-    CHECK(!session.isAuthorized(7));
+    CHECK(session.authenticateToken(12, deviceId, deviceClientId, TS_ROLE_DEVICE, clientNonce, firstCounter, guestProof, guestKey, 2010, hostHmacSha256, failStatus));
+    CHECK(session.isAuthorized(12));
+    CHECK(!session.isOwner(12));
+    CHECK(session.authorizedRole() == TS_ROLE_DEVICE);
+
     // Expired challenge (> 30s) returns TS_AUTH_EXPIRED.
-    CHECK(!session.authenticateToken(12, deviceId, clientId, clientNonce, firstCounter, proof, deviceKey, 35000, hostHmacSha256, failStatus));
+    CHECK(session.issueChallenge(15, serverNonce, serverPub, 3000));
+    CHECK(!session.authenticateToken(15, deviceId, ownerId, TS_ROLE_OWNER, clientNonce, firstCounter, ownerProof, ownerKey, 35000, hostHmacSha256, failStatus));
     CHECK(failStatus == TS_AUTH_EXPIRED);
   }
 }

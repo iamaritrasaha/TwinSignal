@@ -1,4 +1,4 @@
-// TwinSignal BLE, NVS Persistence, PIN Pairing, and TSOT Dual-Slot OTA Controller
+// TwinSignal BLE, NVS Persistence, Owner Claim/Recovery, and TSOT Dual-Slot OTA Controller
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
@@ -25,7 +25,6 @@ void poll(
     uint32_t brakeEdges,
     uint32_t leftEdges,
     uint32_t rightEdges,
-    bool bootButtonPressed,
     TwinSignalRuntimeConfig& cfg,
     ConfigApplyFn onConfigApplied
 );
@@ -37,7 +36,6 @@ inline void poll(
     bool, bool, bool, bool,
     bool, uint8_t,
     uint32_t, uint32_t, uint32_t,
-    bool,
     TwinSignalRuntimeConfig&, ConfigApplyFn
 ) {}
 #endif

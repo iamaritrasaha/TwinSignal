@@ -103,10 +103,14 @@ Only after Stages 1–3 pass:
    - Hold `GPIO3` to `GND` (`> 30 ms`) -> `debounced_edges` increments (`BRAKE=ON | MODE=BRAKE`), and strips run brake strobe (`360 ms`) then solid red.
 4. **Verify brake priority & indicator combinations on real WS2812B strips:**
    - Check idle tail (50% red), left/right sweep, hazard sync, brake during startup animation (both `skipStartupOnBrake = true` and `false`), brake + left, brake + right, brake + hazard (inner half brake red continuously, outer half sweeping amber on ON pulse and solid red during OFF interval), and brightness updates.
-5. **Verify PIN pairing, throttling, persistence & BOOT recovery (with Android companion app):**
-   - Disconnect phone or confirm lighting continues identically with BLE off.
-   - Tap `BOOT` (`GPIO9`, `< 5 s`) when unset (or run `python tools/provision_pin.py --port COM7`), set/record a unique 6-digit PIN, and confirm no secret appears on Serial.
-   - Test wrong PIN throttling (cooldown after 4th failure, persists across reboot), kill/reopen or reboot controller and confirm silent auto-reconnect works, test revoking an unauthorized/secondary phone, and confirm holding `BOOT` (`>= 5 s`) prints `TSAUTH RECOVERY RESET OK` and clears PIN + device list cleanly.
+5. **Verify Owner Claim, Additional Device Authorization & Zero-Button Recovery (with Android companion app):**
+   - Disconnect phone or confirm lighting continues identically with BLE off (including brake, indicators, hazards, and startup override).
+   - On an unclaimed controller (`OWNER_CLAIMED=0`), launch PulseShift, create + confirm a 6-digit Owner PIN, record the one-time 128-bit Recovery Key displayed by the app, and confirm no secret appears on Serial. Verify a second phone cannot claim ownership once claimed (`ALREADY_CLAIMED`).
+   - Kill/reopen or power-cycle the controller and verify silent owner session restoration (`TOKEN_AUTH`) works without re-entering the PIN.
+   - As the Owner phone, open `"Authorize another phone"` (`OP_SET_ENROLLMENT_WIN`), pair a second phone (`role = DEVICE`), verify the second phone cannot change PIN, rename, revoke devices, or open enrollment (`OWNER_REQUIRED` / `UNAUTHORIZED`), and verify the owner can rename or revoke the secondary phone.
+   - Test wrong PIN / wrong Recovery Key throttling (exponential cooldown after 4th failure persists across reboot) and verify an unauthenticated client cannot wipe or reset the controller over BLE.
+   - Verify owner recovery via BLE using the saved 128-bit Recovery Key (`RECOVER_OWNER`): confirm old owner and paired-device tokens stop working and a rotated Recovery Key is issued once.
+   - Test wired service recovery (only needed if both Owner PIN and Recovery Key are lost): run `python tools/provision_pin.py --port COM7 --service-reset --confirm` while BLE is disconnected and confirm `TSAUTH SERVICE_RESET OK`.
 
 ## Vehicle 12 V conditioning interface requirements
 
