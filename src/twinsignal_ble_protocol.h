@@ -10,7 +10,7 @@
 #define TWINSIGNAL_FW_VERSION_PATCH 0
 
 #define TWINSIGNAL_BLE_PROTOCOL_MAJOR 3
-#define TWINSIGNAL_BLE_PROTOCOL_MINOR 3
+#define TWINSIGNAL_BLE_PROTOCOL_MINOR 4
 
 #define TWINSIGNAL_PRODUCT_ID       0x0002
 #define TWINSIGNAL_HARDWARE_FAMILY  0x02 // ESP32-C3
@@ -30,6 +30,7 @@
 #define TWINSIGNAL_CHAR_AUTH_STATUS_UUID     "fe13d21c-3d4f-4b9d-a21c-92782ecb4000"
 #define TWINSIGNAL_CHAR_AUTH_DEVICES_UUID    "fe13d21d-3d4f-4b9d-a21c-92782ecb4000"
 #define TWINSIGNAL_CHAR_LIGHTING_EXT_UUID    "fe13d21e-3d4f-4b9d-a21c-92782ecb4000"
+#define TWINSIGNAL_CHAR_PREVIEW_STATE_UUID   "fe13d21f-3d4f-4b9d-a21c-92782ecb4000"
 
 #define TWINSIGNAL_AUTH_KEY_BYTES            32
 #define TWINSIGNAL_AUTH_SALT_BYTES           16
@@ -109,7 +110,9 @@ enum TwinSignalFeatureMask : uint32_t {
   TS_FEATURE_ANIMATION_CONFIG = 0x00000800u,
   TS_FEATURE_OPTIONAL_AUTH    = 0x00001000u,
   TS_FEATURE_LED_COUNT_12_24  = 0x00002000u,
-  TS_FEATURE_MASK_V3_3        = 0x00003FFFu
+  TS_FEATURE_MASK_V3_3        = 0x00003FFFu,
+  TS_FEATURE_HARDWARE_PREVIEW = 0x00004000u,
+  TS_FEATURE_MASK_V3_4        = TS_FEATURE_MASK_V3_3 | TS_FEATURE_HARDWARE_PREVIEW
 };
 
 enum TwinSignalCommandHeaderFlag : uint8_t {
@@ -191,7 +194,12 @@ enum TwinSignalLiveDiagFlag : uint8_t {
   TS_LIVE_DIAG_BRAKE_ACTIVE_HIGH  = 0x08,
   TS_LIVE_DIAG_LEFT_RAW_ACTIVE    = 0x10,
   TS_LIVE_DIAG_RIGHT_RAW_ACTIVE   = 0x20,
+  TS_LIVE_DIAG_PREVIEW_ACTIVE     = 0x40,
   TS_LIVE_DIAG_VALID              = 0x80
+};
+
+enum TwinSignalDiagnosticsFlag : uint8_t {
+  TS_DIAG_PREVIEW_ACTIVE = 0x08
 };
 
 #define TWINSIGNAL_OTA_MAX_PACKAGE_BYTES 0x140000 // 1280 KiB slot
@@ -229,6 +237,7 @@ enum TwinSignalConfigOpcode : uint8_t {
   TS_OP_REVOKE_OTHER_DEVICES = 0x32, // Owner-only: revokes all non-owner devices
   TS_OP_RENAME_DEVICE        = 0x33, // Owner-only: 16B clientId + 1B labelLen + 24B label
   TS_OP_SET_AUTH_MODE        = 0x34, // Owner-only (v3.3): 1B mode (0=Normal, 1=Protected)
+  TS_OP_HARDWARE_PREVIEW     = 0x40, // v3.4: versioned, transient preview actions
   TS_OP_RESTART_DEVICE       = 0x51,
   TS_OP_OTA_BEGIN            = 0x60,
   TS_OP_OTA_DATA             = 0x61,
@@ -270,6 +279,7 @@ inline bool twinsignalOpAllowedWithoutAuthInNormalMode(uint8_t opcode) {
     case TS_OP_SAVE_CONFIG:
     case TS_OP_RESTORE_DEFAULTS:
     case TS_OP_RESTART_DEVICE:
+    case TS_OP_HARDWARE_PREVIEW:
       return true;
     default:
       return false;
@@ -602,7 +612,7 @@ struct TwinSignalDeviceIdentityPacket {
   uint16_t productId;             // 0x0002 = TwinSignal
   uint8_t  hardwareFamily;        // 0x02 = ESP32-C3
   uint8_t  protocolMajor;         // 3
-  uint8_t  protocolMinor;         // 3.3 (TWINSIGNAL_BLE_PROTOCOL_MINOR)
+  uint8_t  protocolMinor;         // 3.4 (TWINSIGNAL_BLE_PROTOCOL_MINOR)
   uint8_t  firmwareMajor;
   uint8_t  firmwareMinor;
   uint8_t  firmwarePatch;
