@@ -2288,7 +2288,7 @@ static void sc_twin_signal_v3_3_migration_and_optional_auth() {
 static void sc_twin_signal_v3_3_rgb_and_effects() {
   bootToIdle();
 
-  // Custom colors: tail is attenuated by TAIL_BRIGHTNESS_LEVEL (160*64/255=40, 10*64/255=2),
+  // Custom colors: tail is attenuated by TAIL_BRIGHTNESS_LEVEL (160*36/255=22, 10*36/255=1),
   // while brake keeps BRAKE_BRIGHTNESS_LEVEL (255, 20, 0) for unmistakable contrast.
   const TwinSignalRgb customTail{160, 10, 0};
   const TwinSignalRgb customBrake{255, 20, 0};
@@ -2301,8 +2301,8 @@ static void sc_twin_signal_v3_3_rgb_and_effects() {
   applyRuntimeConfig(g_cfg);
   pump(30);
 
-  CHECK(allPixelsAre(leftStrip, Adafruit_NeoPixel::Color(40, 2, 0)));
-  CHECK(allPixelsAre(rightStrip, Adafruit_NeoPixel::Color(40, 2, 0)));
+  CHECK(allPixelsAre(leftStrip, Adafruit_NeoPixel::Color(22, 1, 0)));
+  CHECK(allPixelsAre(rightStrip, Adafruit_NeoPixel::Color(22, 1, 0)));
 
   // Solid brake effect skips strobe and immediately renders customBrake
   g_cfg.brakeEffect = TS_BRAKE_EFFECT_SOLID;
@@ -2326,7 +2326,7 @@ static void sc_twin_signal_v3_3_rgb_and_effects() {
   setInput(Pins::RIGHT_SWITCH, SWITCH_ACTIVE);
   pump(60);
   pumpEpochPlus(indicatorEpoch, 20);
-  CHECK(allPixelsAre(leftStrip, Adafruit_NeoPixel::Color(40, 2, 0)));
+  CHECK(allPixelsAre(leftStrip, Adafruit_NeoPixel::Color(22, 1, 0)));
   CHECK(allPixelsAre(rightStrip, Adafruit_NeoPixel::Color(255, 60, 0)));
 
   // 200% animation speed halves sweep duration safely
@@ -2342,55 +2342,76 @@ static uint8_t pixelRed(uint32_t c) { return static_cast<uint8_t>((c >> 16) & 0x
 static uint8_t pixelGreen(uint32_t c) { return static_cast<uint8_t>((c >> 8) & 0xFFu); }
 static uint8_t pixelBlue(uint32_t c) { return static_cast<uint8_t>(c & 0xFFu); }
 static uint16_t effectiveRed(const Adafruit_NeoPixel& s, uint16_t idx) {
-  return static_cast<uint16_t>((static_cast<uint32_t>(pixelRed(s.getPixelColor(idx))) * s.getBrightness()) / 255u);
+  const uint8_t rawR = pixelRed(s.getPixelColor(idx));
+  const uint8_t b = s.getBrightness();
+  if (b == 255u) return rawR;
+  const uint16_t scaled = (static_cast<uint16_t>(rawR) * (static_cast<uint16_t>(b) + 1u)) >> 8;
+  return scaled;
 }
 
 static void sc_idle_vs_brake_rgb_brightness() {
-  // 1. Default startup settles from bright red (255,0,0) down to visibly dim idle tail (32,0,0).
+  // 1. Default startup settles from bright red (255,0,0) down to visibly dim idle tail (18,0,0).
   pumpTo(950); // Fill phase active
   const uint8_t fillRed = pixelRed(leftStrip.getPixelColor(0));
   CHECK(fillRed >= 128u);
+  CHECK(g_lastLeftRenderer == FrameRenderer::Startup);
 
-  pumpTo(1700); // Startup finished -> idle tail
+  pumpTo(1700); // Startup finished -> idle tail via full loop() pipeline
   CHECK(startupPhase == StartupPhase::Done);
+  CHECK(g_lastLeftRenderer == FrameRenderer::Tail);
+  CHECK(g_lastRightRenderer == FrameRenderer::Tail);
+  const TxRecord* lastIdleLeft = nullptr;
+  for (auto it = g_txLog.rbegin(); it != g_txLog.rend(); ++it) {
+    if (it->pin == static_cast<uint8_t>(leftStrip.pinNumber())) {
+      lastIdleLeft = &(*it);
+      break;
+    }
+  }
+  CHECK(lastIdleLeft != nullptr);
+  CHECK(lastIdleLeft->pixels.size() == leftStrip.numPixels());
+  CHECK(pixelRed(lastIdleLeft->pixels.front()) == 18u);
   const uint32_t idlePixel = leftStrip.getPixelColor(0);
   const uint8_t idleR = pixelRed(idlePixel);
-  CHECK(idleR == 32u);
+  CHECK(idleR == 18u);
   CHECK(pixelGreen(idlePixel) == 0u);
   CHECK(pixelBlue(idlePixel) == 0u);
   CHECK(leftStrip.getBrightness() == BRIGHTNESS);
+  // Master brightness is applied exactly once by NeoPixel wire scaling: (18 * 221) >> 8 = 15.
   const uint16_t idleEffectiveR = effectiveRed(leftStrip, 0);
-  CHECK(idleEffectiveR > 0u);
-  CHECK(idleEffectiveR == static_cast<uint16_t>((32u * BRIGHTNESS) / 255u)); // 27 at BRIGHTNESS=220
+  CHECK(idleEffectiveR == 15u);
 
-  // 2. Activating brake substantially increases red brightness over idle.
+  // 2. Activating brake switches renderer & final pixel buffer to full bright red (255,0,0 -> wire 220).
   setInput(Pins::BRAKE, BRAKE_ACTIVE);
-  pump(45); // debounce settles (t ~ 1745, within solid-high strobe step 0)
+  pump(45);
   pumpEpochPlus(brakeEpoch, 400); // past 360ms strobe -> solid brake
+  CHECK(g_lastLeftRenderer == FrameRenderer::Brake);
+  CHECK(g_lastRightRenderer == FrameRenderer::Brake);
   const uint32_t brakePixel = leftStrip.getPixelColor(0);
   const uint8_t brakeR = pixelRed(brakePixel);
   const uint16_t brakeEffectiveR = effectiveRed(leftStrip, 0);
   CHECK(brakeR == 255u);
   CHECK(pixelGreen(brakePixel) == 0u);
   CHECK(pixelBlue(brakePixel) == 0u);
-  CHECK(brakeR >= idleR * 4u);
-  CHECK(brakeEffectiveR >= idleEffectiveR * 6u); // 220 vs 27 (~8.1x)
+  CHECK(brakeEffectiveR == 220u); // (255 * 221) >> 8 = 220
+  CHECK(brakeEffectiveR >= idleEffectiveR * 12u);
 
   // 3. Releasing brake immediately restores dim idle brightness (no stale brake strobe/brightness).
   setInput(Pins::BRAKE, BRAKE_IDLE);
-  pump(40); // debounce settles back to idle
+  pump(40);
   CHECK(!brakeTracker.stable);
-  CHECK(allPixelsAre(leftStrip, Adafruit_NeoPixel::Color(32, 0, 0)));
-  CHECK(allPixelsAre(rightStrip, Adafruit_NeoPixel::Color(32, 0, 0)));
-  CHECK(effectiveRed(leftStrip, 0) == idleEffectiveR);
+  CHECK(g_lastLeftRenderer == FrameRenderer::Tail);
+  CHECK(g_lastRightRenderer == FrameRenderer::Tail);
+  CHECK(allPixelsAre(leftStrip, Adafruit_NeoPixel::Color(18, 0, 0)));
+  CHECK(allPixelsAre(rightStrip, Adafruit_NeoPixel::Color(18, 0, 0)));
+  CHECK(effectiveRed(leftStrip, 0) == 15u);
 
-  // 4. Even if user pushes tailColor to max (255,0,0), tail cap keeps idle 4x dimmer than brake.
+  // 4. Even if user pushes tailColor to max (255,0,0), tail cap keeps idle <= 36 (7x dimmer than brake).
   g_cfg.tailColor = TwinSignalRgb{255, 0, 0};
   applyRuntimeConfig(g_cfg);
   pump(30);
   const uint8_t cappedTailR = pixelRed(leftStrip.getPixelColor(0));
-  CHECK(cappedTailR == TAIL_BRIGHTNESS_LEVEL); // 64
-  CHECK(cappedTailR * 3u < brakeR);           // 64 * 3 = 192 < 255
+  CHECK(cappedTailR == TAIL_BRIGHTNESS_LEVEL); // 36
+  CHECK(effectiveRed(leftStrip, 0) == 31u);    // (36 * 221) >> 8 = 31 (master applied once)
 
   // 5. Lowest valid red + minimum master brightness (25) still yields non-zero dim tail,
   // and restoring master brightness scales tail and brake proportionally.
@@ -2398,21 +2419,33 @@ static void sc_idle_vs_brake_rgb_brightness() {
   g_cfg.brightness = TWINSIGNAL_MIN_BRIGHTNESS; // 25
   applyRuntimeConfig(g_cfg);
   pump(30);
-  CHECK(pixelRed(leftStrip.getPixelColor(0)) == TAIL_MIN_RED_LEVEL); // 16
-  CHECK(effectiveRed(leftStrip, 0) >= 1u);
+  CHECK(pixelRed(leftStrip.getPixelColor(0)) == TAIL_MIN_RED_LEVEL); // 12
+  CHECK(effectiveRed(leftStrip, 0) == 1u); // (12 * 26) >> 8 = 1
 
-  // Restore default tail/brightness and verify decorative startup variants (CenterExpand / PulseWave)
-  // never leave bright startup/pass/brake brightness after transitioning back to idle.
+  // 6. All indicator effects and decorative startup variants return cleanly to dim idle (18,0,0).
   g_cfg.tailColor = TWINSIGNAL_DEFAULT_TAIL_RGB;
   g_cfg.brightness = BRIGHTNESS;
-  g_cfg.startupEffect = TS_STARTUP_EFFECT_PULSE_WAVE;
   applyRuntimeConfig(g_cfg);
-  startupPhase = StartupPhase::CometOut;
-  startupPhaseStart = g_millis;
-  pump(1700);
-  CHECK(startupPhase == StartupPhase::Done);
-  CHECK(allPixelsAre(leftStrip, Adafruit_NeoPixel::Color(32, 0, 0)));
-  CHECK(allPixelsAre(rightStrip, Adafruit_NeoPixel::Color(32, 0, 0)));
+  for (uint8_t indEff : {TS_IND_EFFECT_SWEEP, TS_IND_EFFECT_PULSE, TS_IND_EFFECT_SOLID}) {
+    g_cfg.indicatorEffect = indEff;
+    setInput(Pins::LEFT_SWITCH, SWITCH_ACTIVE);
+    pump(60);
+    setInput(Pins::LEFT_SWITCH, SWITCH_IDLE);
+    pump(60);
+    CHECK(g_lastLeftRenderer == FrameRenderer::Tail);
+    CHECK(allPixelsAre(leftStrip, Adafruit_NeoPixel::Color(18, 0, 0)));
+  }
+
+  for (uint8_t startEff : {TS_STARTUP_EFFECT_COMET_FILL, TS_STARTUP_EFFECT_CENTER_EXPAND, TS_STARTUP_EFFECT_PULSE_WAVE}) {
+    g_cfg.startupEffect = startEff;
+    startupPhase = StartupPhase::CometOut;
+    startupPhaseStart = g_millis;
+    pump(1700);
+    CHECK(startupPhase == StartupPhase::Done);
+    CHECK(g_lastLeftRenderer == FrameRenderer::Tail);
+    CHECK(allPixelsAre(leftStrip, Adafruit_NeoPixel::Color(18, 0, 0)));
+    CHECK(allPixelsAre(rightStrip, Adafruit_NeoPixel::Color(18, 0, 0)));
+  }
 }
 
 int main() {
