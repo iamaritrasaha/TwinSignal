@@ -59,25 +59,27 @@ function Build-Run([string]$tag, [string[]]$defines) {
   return $LASTEXITCODE
 }
 
-# --- 1. main suite -------------------------------------------------------------
+# --- 1. main suite (default: TWIN_ENABLE_BRAKE_INPUT=false) + brake-enabled ----
 if ((Build-Run 'main' @()) -ne 0) { Write-Host 'RESULT: main suite FAILED'; $ok = $false }
-if ((Build-Run 'debug_diag' @('TWINSIGNAL_DEBUG_LIGHTING=1')) -ne 0) { Write-Host 'RESULT: debug_diag suite FAILED'; $ok = $false }
+if ((Build-Run 'brake_enabled' @('TWIN_ENABLE_BRAKE_INPUT=true')) -ne 0) { Write-Host 'RESULT: brake_enabled suite FAILED'; $ok = $false }
+if ((Build-Run 'debug_diag' @('TWINSIGNAL_DEBUG_LIGHTING=1', 'TWIN_ENABLE_BRAKE_INPUT=true')) -ne 0) { Write-Host 'RESULT: debug_diag suite FAILED'; $ok = $false }
 
 # --- 2. LED count boundaries: same suite, different strip sizes ------------------
 $boundaryVariants = @(
-  @{ tag = 'px12';    defines = @('TWIN_LEFT_PIXELS=12', 'TWIN_RIGHT_PIXELS=12') },
-  @{ tag = 'px14_22'; defines = @('TWIN_LEFT_PIXELS=14', 'TWIN_RIGHT_PIXELS=22') },
-  @{ tag = 'px24';    defines = @('TWIN_LEFT_PIXELS=24', 'TWIN_RIGHT_PIXELS=24') }
+  @{ tag = 'px12';          defines = @('TWIN_LEFT_PIXELS=12', 'TWIN_RIGHT_PIXELS=12', 'TWIN_ENABLE_BRAKE_INPUT=true') },
+  @{ tag = 'px14_22';       defines = @('TWIN_LEFT_PIXELS=14', 'TWIN_RIGHT_PIXELS=22', 'TWIN_ENABLE_BRAKE_INPUT=true') },
+  @{ tag = 'px14_22_nobrk'; defines = @('TWIN_LEFT_PIXELS=14', 'TWIN_RIGHT_PIXELS=22') },
+  @{ tag = 'px24';          defines = @('TWIN_LEFT_PIXELS=24', 'TWIN_RIGHT_PIXELS=24', 'TWIN_ENABLE_BRAKE_INPUT=true') }
 )
 foreach ($v in $boundaryVariants) {
   if ((Build-Run $v.tag $v.defines) -ne 0) { Write-Host "RESULT: boundary variant $($v.defines -join ' ') FAILED"; $ok = $false }
 }
 
 # --- 3. boot-straight-to-tail + polarity variants --------------------------------
-if ((Build-Run 'nostartup' @('TWIN_RUN_STARTUP_ANIMATION=false')) -ne 0) {
+if ((Build-Run 'nostartup' @('TWIN_RUN_STARTUP_ANIMATION=false', 'TWIN_ENABLE_BRAKE_INPUT=true')) -ne 0) {
   Write-Host 'RESULT: no-startup variant FAILED'; $ok = $false
 }
-if ((Build-Run 'brake_high' @('TWIN_BRAKE_ACTIVE_LEVEL=HIGH')) -ne 0) {
+if ((Build-Run 'brake_high' @('TWIN_BRAKE_ACTIVE_LEVEL=HIGH', 'TWIN_ENABLE_BRAKE_INPUT=true')) -ne 0) {
   Write-Host 'RESULT: active-HIGH brake variant FAILED'; $ok = $false
 }
 

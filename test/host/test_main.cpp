@@ -669,7 +669,14 @@ static void sc_boot_straight_to_tail() {
 
 // Extra: polarity-derived pin modes and transmission dedup on idle ---------------------
 static void sc_setup_config() {
-  CHECK(g_pinMode[Pins::BRAKE] == ((BRAKE_ACTIVE_LEVEL == LOW) ? INPUT_PULLUP : INPUT_PULLDOWN));
+  if (ENABLE_BRAKE_INPUT) {
+    CHECK(g_pinMode[Pins::BRAKE] == ((BRAKE_ACTIVE_LEVEL == LOW) ? INPUT_PULLUP : INPUT_PULLDOWN));
+    CHECK(Serial.buf.find("brk_en=1") != std::string::npos);
+  } else {
+    CHECK(g_pinMode[Pins::BRAKE] == 0);
+    CHECK(Serial.buf.find("brk_en=0") != std::string::npos);
+    CHECK(Serial.buf.find("not road-ready") != std::string::npos);
+  }
   CHECK(g_pinMode[Pins::LEFT_SWITCH] == ((SWITCH_ACTIVE_LEVEL == HIGH) ? INPUT_PULLDOWN : INPUT_PULLUP));
   CHECK(g_pinMode[Pins::RIGHT_SWITCH] == ((SWITCH_ACTIVE_LEVEL == HIGH) ? INPUT_PULLDOWN : INPUT_PULLUP));
   CHECK(g_pinMode[9] == 0); // GPIO9 (BOOT) left untouched exclusively for ESP32-C3 bootloader
@@ -2304,25 +2311,29 @@ static void sc_twin_signal_v3_3_rgb_and_effects() {
   CHECK(allPixelsAre(leftStrip, Adafruit_NeoPixel::Color(22, 1, 0)));
   CHECK(allPixelsAre(rightStrip, Adafruit_NeoPixel::Color(22, 1, 0)));
 
-  // Solid brake effect skips strobe and immediately renders customBrake
-  g_cfg.brakeEffect = TS_BRAKE_EFFECT_SOLID;
-  setInput(Pins::BRAKE, BRAKE_ACTIVE);
-  pump(50);
-  CHECK(allPixelsAre(leftStrip, Adafruit_NeoPixel::Color(255, 20, 0)));
-  CHECK(allPixelsAre(rightStrip, Adafruit_NeoPixel::Color(255, 20, 0)));
+  if (ENABLE_BRAKE_INPUT) {
+    // Solid brake effect skips strobe and immediately renders customBrake
+    g_cfg.brakeEffect = TS_BRAKE_EFFECT_SOLID;
+    setInput(Pins::BRAKE, BRAKE_ACTIVE);
+    pump(50);
+    CHECK(allPixelsAre(leftStrip, Adafruit_NeoPixel::Color(255, 20, 0)));
+    CHECK(allPixelsAre(rightStrip, Adafruit_NeoPixel::Color(255, 20, 0)));
 
-  // Solid indicator effect renders full custom indicator color on outer zone while brake keeps inner zone
-  g_cfg.indicatorEffect = TS_IND_EFFECT_SOLID;
-  setInput(Pins::LEFT_SWITCH, SWITCH_ACTIVE);
-  pump(50);
-  const uint16_t bz = brakeZoneCount(leftStrip.numPixels());
-  pumpEpochPlus(indicatorEpoch, 20);
-  CHECK(rangeEquals(leftStrip, 0, bz, Adafruit_NeoPixel::Color(255, 20, 0)));
-  CHECK(rangeEquals(leftStrip, bz, leftStrip.numPixels(), Adafruit_NeoPixel::Color(255, 180, 0)));
+    // Solid indicator effect renders full custom indicator color on outer zone while brake keeps inner zone
+    g_cfg.indicatorEffect = TS_IND_EFFECT_SOLID;
+    setInput(Pins::LEFT_SWITCH, SWITCH_ACTIVE);
+    pump(50);
+    const uint16_t bz = brakeZoneCount(leftStrip.numPixels());
+    pumpEpochPlus(indicatorEpoch, 20);
+    CHECK(rangeEquals(leftStrip, 0, bz, Adafruit_NeoPixel::Color(255, 20, 0)));
+    CHECK(rangeEquals(leftStrip, bz, leftStrip.numPixels(), Adafruit_NeoPixel::Color(255, 180, 0)));
 
-  // Release brake, right indicator uses customRight color and left restores dim custom tail
-  setInput(Pins::BRAKE, BRAKE_IDLE);
-  setInput(Pins::LEFT_SWITCH, SWITCH_IDLE);
+    // Release brake, right indicator uses customRight color and left restores dim custom tail
+    setInput(Pins::BRAKE, BRAKE_IDLE);
+    setInput(Pins::LEFT_SWITCH, SWITCH_IDLE);
+  } else {
+    g_cfg.indicatorEffect = TS_IND_EFFECT_SOLID;
+  }
   setInput(Pins::RIGHT_SWITCH, SWITCH_ACTIVE);
   pump(60);
   pumpEpochPlus(indicatorEpoch, 20);
@@ -2380,30 +2391,32 @@ static void sc_idle_vs_brake_rgb_brightness() {
   const uint16_t idleEffectiveR = effectiveRed(leftStrip, 0);
   CHECK(idleEffectiveR == 15u);
 
-  // 2. Activating brake switches renderer & final pixel buffer to full bright red (255,0,0 -> wire 220).
-  setInput(Pins::BRAKE, BRAKE_ACTIVE);
-  pump(45);
-  pumpEpochPlus(brakeEpoch, 400); // past 360ms strobe -> solid brake
-  CHECK(g_lastLeftRenderer == FrameRenderer::Brake);
-  CHECK(g_lastRightRenderer == FrameRenderer::Brake);
-  const uint32_t brakePixel = leftStrip.getPixelColor(0);
-  const uint8_t brakeR = pixelRed(brakePixel);
-  const uint16_t brakeEffectiveR = effectiveRed(leftStrip, 0);
-  CHECK(brakeR == 255u);
-  CHECK(pixelGreen(brakePixel) == 0u);
-  CHECK(pixelBlue(brakePixel) == 0u);
-  CHECK(brakeEffectiveR == 220u); // (255 * 221) >> 8 = 220
-  CHECK(brakeEffectiveR >= idleEffectiveR * 12u);
+  if (ENABLE_BRAKE_INPUT) {
+    // 2. Activating brake switches renderer & final pixel buffer to full bright red (255,0,0 -> wire 220).
+    setInput(Pins::BRAKE, BRAKE_ACTIVE);
+    pump(45);
+    pumpEpochPlus(brakeEpoch, 400); // past 360ms strobe -> solid brake
+    CHECK(g_lastLeftRenderer == FrameRenderer::Brake);
+    CHECK(g_lastRightRenderer == FrameRenderer::Brake);
+    const uint32_t brakePixel = leftStrip.getPixelColor(0);
+    const uint8_t brakeR = pixelRed(brakePixel);
+    const uint16_t brakeEffectiveR = effectiveRed(leftStrip, 0);
+    CHECK(brakeR == 255u);
+    CHECK(pixelGreen(brakePixel) == 0u);
+    CHECK(pixelBlue(brakePixel) == 0u);
+    CHECK(brakeEffectiveR == 220u); // (255 * 221) >> 8 = 220
+    CHECK(brakeEffectiveR >= idleEffectiveR * 12u);
 
-  // 3. Releasing brake immediately restores dim idle brightness (no stale brake strobe/brightness).
-  setInput(Pins::BRAKE, BRAKE_IDLE);
-  pump(40);
-  CHECK(!brakeTracker.stable);
-  CHECK(g_lastLeftRenderer == FrameRenderer::Tail);
-  CHECK(g_lastRightRenderer == FrameRenderer::Tail);
-  CHECK(allPixelsAre(leftStrip, Adafruit_NeoPixel::Color(18, 0, 0)));
-  CHECK(allPixelsAre(rightStrip, Adafruit_NeoPixel::Color(18, 0, 0)));
-  CHECK(effectiveRed(leftStrip, 0) == 15u);
+    // 3. Releasing brake immediately restores dim idle brightness (no stale brake strobe/brightness).
+    setInput(Pins::BRAKE, BRAKE_IDLE);
+    pump(40);
+    CHECK(!brakeTracker.stable);
+    CHECK(g_lastLeftRenderer == FrameRenderer::Tail);
+    CHECK(g_lastRightRenderer == FrameRenderer::Tail);
+    CHECK(allPixelsAre(leftStrip, Adafruit_NeoPixel::Color(18, 0, 0)));
+    CHECK(allPixelsAre(rightStrip, Adafruit_NeoPixel::Color(18, 0, 0)));
+    CHECK(effectiveRed(leftStrip, 0) == 15u);
+  }
 
   // 4. Even if user pushes tailColor to max (255,0,0), tail cap keeps idle <= 36 (7x dimmer than brake).
   g_cfg.tailColor = TwinSignalRgb{255, 0, 0};
@@ -2448,11 +2461,86 @@ static void sc_idle_vs_brake_rgb_brightness() {
   }
 }
 
+static void sc_brake_input_disabled() {
+  // Simulate an unconnected / pulled-LOW GPIO3 right from boot:
+  // Re-arm setup() with GPIO3 held LOW (which would activate LOW brake if enabled).
+  g_millis = 0;
+  g_pinMode[Pins::BRAKE] = 0;
+  g_pinLevel[Pins::BRAKE] = LOW;
+  g_pinLevel[Pins::LEFT_SWITCH] = SWITCH_IDLE;
+  g_pinLevel[Pins::RIGHT_SWITCH] = SWITCH_IDLE;
+  g_brakeEdges = 0;
+  g_brakeRawEdges = 0;
+  Serial.buf.clear();
+  setup();
+
+  CHECK(g_pinMode[Pins::BRAKE] == 0);
+  CHECK(!brakeTracker.stable);
+  CHECK(g_brakeRawEdges == 0u);
+  CHECK(g_brakeEdges == 0u);
+  CHECK(Serial.buf.find("MODE=IDLE") != std::string::npos);
+
+  if (RUN_STARTUP_ANIMATION) {
+    CHECK(startupPhase == StartupPhase::CometOut);
+    pumpTo(950);
+    CHECK(g_lastLeftRenderer == FrameRenderer::Startup);
+    CHECK(!brakeTracker.stable);
+  }
+  pumpTo(1700);
+  CHECK(startupPhase == StartupPhase::Done);
+  CHECK(g_lastLeftRenderer == FrameRenderer::Tail);
+  CHECK(g_lastRightRenderer == FrameRenderer::Tail);
+  CHECK(allPixelsAre(leftStrip, COLOR_TAIL));
+  CHECK(allPixelsAre(rightStrip, COLOR_TAIL));
+
+  // Pulsing or holding GPIO3 HIGH or LOW must never trigger brake state or edges.
+  for (int i = 0; i < 4; ++i) {
+    setInput(Pins::BRAKE, HIGH);
+    pump(60);
+    setInput(Pins::BRAKE, LOW);
+    pump(60);
+    CHECK(!brakeTracker.stable);
+    CHECK(g_brakeRawEdges == 0u);
+    CHECK(g_brakeEdges == 0u);
+    CHECK(g_lastLeftRenderer == FrameRenderer::Tail);
+    CHECK(allPixelsAre(leftStrip, COLOR_TAIL));
+    CHECK(allPixelsAre(rightStrip, COLOR_TAIL));
+  }
+
+  // Indicators and hazard work normally with full amber strips even while GPIO3 stays LOW.
+  setInput(Pins::LEFT_SWITCH, SWITCH_ACTIVE);
+  pump(50);
+  CHECK(!brakeTracker.stable);
+  pumpEpochPlus(indicatorEpoch, 280);
+  CHECK(g_lastLeftRenderer == FrameRenderer::Indicator);
+  CHECK(g_lastRightRenderer == FrameRenderer::Tail);
+  CHECK(allPixelsAre(leftStrip, COLOR_AMBER));
+  CHECK(allPixelsAre(rightStrip, COLOR_TAIL));
+
+  setInput(Pins::RIGHT_SWITCH, SWITCH_ACTIVE);
+  pump(50);
+  pumpEpochPlus(indicatorEpoch, 280);
+  CHECK(g_lastLeftRenderer == FrameRenderer::Indicator);
+  CHECK(g_lastRightRenderer == FrameRenderer::Indicator);
+  CHECK(allPixelsAre(leftStrip, COLOR_AMBER));
+  CHECK(allPixelsAre(rightStrip, COLOR_AMBER));
+
+  setInput(Pins::LEFT_SWITCH, SWITCH_IDLE);
+  setInput(Pins::RIGHT_SWITCH, SWITCH_IDLE);
+  pump(50);
+  CHECK(g_lastLeftRenderer == FrameRenderer::Tail);
+  CHECK(g_lastRightRenderer == FrameRenderer::Tail);
+  CHECK(allPixelsAre(leftStrip, COLOR_TAIL));
+  CHECK(allPixelsAre(rightStrip, COLOR_TAIL));
+  CHECK(g_delayCalls == 0);
+}
+
 int main() {
-  std::printf("TwinSignal host tests (pixels: left=%d right=%d, startup=%d)\n",
+  std::printf("TwinSignal host tests (pixels: left=%d right=%d, startup=%d, brk_en=%d)\n",
               static_cast<int>(LEFT_STRIP_CONFIG.pixelCount),
               static_cast<int>(RIGHT_STRIP_CONFIG.pixelCount),
-              RUN_STARTUP_ANIMATION ? 1 : 0);
+              RUN_STARTUP_ANIMATION ? 1 : 0,
+              ENABLE_BRAKE_INPUT ? 1 : 0);
 
   runScenario("setup: polarity-derived pin modes + boot banner", sc_setup_config);
   g_scenarioName = "TwinSignal v3 PBKDF2/throttle/device-table/HMAC auth checks";
@@ -2473,24 +2561,36 @@ int main() {
   if (RUN_STARTUP_ANIMATION) {
     runScenario("TwinSignal idle vs brake RGB brightness and state transitions", sc_idle_vs_brake_rgb_brightness);
   }
-  runScenario("1/5/6. brake activation and release (dedup while held)", sc_brake);
+  if (!ENABLE_BRAKE_INPUT) {
+    runScenario("TwinSignal brake-input disabled: unconnected GPIO3 cannot activate brake", sc_brake_input_disabled);
+  } else {
+    runScenario("1/5/6. brake activation and release (dedup while held)", sc_brake);
+  }
   runScenario("2. left indicator activation and release", sc_left_indicator);
   runScenario("3. right indicator activation and release", sc_right_indicator);
   runScenario("4. hazard operation (synchronized)", sc_hazard);
-  runScenario("5. brake + left dual-zone priority", sc_brake_left);
-  runScenario("6. brake + right dual-zone priority", sc_brake_right);
-  runScenario("7. brake + hazard dual-zone priority", sc_brake_hazard);
+  if (ENABLE_BRAKE_INPUT) {
+    runScenario("5. brake + left dual-zone priority", sc_brake_left);
+    runScenario("6. brake + right dual-zone priority", sc_brake_right);
+    runScenario("7. brake + hazard dual-zone priority", sc_brake_hazard);
+  }
   runScenario("8. rapid input transitions (debounce)", sc_rapid_transitions);
-  runScenario("9. simultaneous input changes", sc_simultaneous_changes);
-  runScenario("10b. raw vs debounced brake diagnostics & glitch rejection", sc_brake_raw_vs_debounced_diag);
+  if (ENABLE_BRAKE_INPUT) {
+    runScenario("9. simultaneous input changes", sc_simultaneous_changes);
+    runScenario("10b. raw vs debounced brake diagnostics & glitch rejection", sc_brake_raw_vs_debounced_diag);
+  }
   runScenario("10c. brightness update invalidates strip dedup", sc_brightness_dedup_invalidation);
-  runScenario("10d. reverseSweep dual-zone brake/indicator mapping", sc_reverse_sweep_dual_zone);
+  if (ENABLE_BRAKE_INPUT) {
+    runScenario("10d. reverseSweep dual-zone brake/indicator mapping", sc_reverse_sweep_dual_zone);
+  }
   if (RUN_STARTUP_ANIMATION) {
     runScenario("10. startup animation completes to tail light", sc_startup_completes);
-    if (SKIP_STARTUP_ON_BRAKE) {
-      runScenario("10. startup animation interrupted by brake", sc_startup_interrupt);
+    if (ENABLE_BRAKE_INPUT) {
+      if (SKIP_STARTUP_ON_BRAKE) {
+        runScenario("10. startup animation interrupted by brake", sc_startup_interrupt);
+      }
+      runScenario("10e. brake overrides startup even with skipStartupOnBrake=false", sc_brake_during_startup_noskip);
     }
-    runScenario("10e. brake overrides startup even with skipStartupOnBrake=false", sc_brake_during_startup_noskip);
   } else {
     runScenario("10. boot straight to tail light", sc_boot_straight_to_tail);
   }

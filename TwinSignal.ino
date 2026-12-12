@@ -159,12 +159,20 @@ constexpr uint32_t FRAME_INTERVAL_MS = TWIN_FRAME_INTERVAL_MS;
 constexpr uint32_t DEBOUNCE_MS = TWIN_DEBOUNCE_MS;
 
 // Behaviour switches.
+// Disable GPIO3 brake sampling by default until a conditioned brake signal is
+// physically connected (unconnected pins can read LOW on bench hardware and
+// lock brake mode). Set to true only with verified brake input wiring.
+// NOTE: Controller is NOT road-ready for brake signaling while false.
+#ifndef TWIN_ENABLE_BRAKE_INPUT
+#define TWIN_ENABLE_BRAKE_INPUT false
+#endif
 #ifndef TWIN_RUN_STARTUP_ANIMATION
 #define TWIN_RUN_STARTUP_ANIMATION true
 #endif
 #ifndef TWIN_SKIP_STARTUP_ON_BRAKE
 #define TWIN_SKIP_STARTUP_ON_BRAKE true
 #endif
+constexpr bool ENABLE_BRAKE_INPUT = TWIN_ENABLE_BRAKE_INPUT;        // false: ignore Pins::BRAKE (idle/indicators only)
 constexpr bool RUN_STARTUP_ANIMATION = TWIN_RUN_STARTUP_ANIMATION;  // false: boot straight to tail light
 constexpr bool SKIP_STARTUP_ON_BRAKE = TWIN_SKIP_STARTUP_ON_BRAKE;  // holding BRAKE skips the animation
 
@@ -884,8 +892,10 @@ void emitLightingDebugDiag(uint32_t nowMs, const Inputs &in, int rawBrakePin, bo
 
   Serial.print("LIGHTING_DIAG state=");
   Serial.print(stateLabel);
+  Serial.print(" brk_en=");
+  Serial.print(static_cast<uint32_t>(ENABLE_BRAKE_INPUT ? 1u : 0u));
   Serial.print(" raw_gpio3=");
-  Serial.print(rawBrakePin == HIGH ? "HIGH" : "LOW");
+  Serial.print(ENABLE_BRAKE_INPUT ? (rawBrakePin == HIGH ? "HIGH" : "LOW") : "DISABLED");
   Serial.print(" raw_brk=");
   Serial.print(static_cast<uint32_t>(rawBrakeActive ? 1u : 0u));
   Serial.print(" deb_brk=");
@@ -941,9 +951,12 @@ void setup() {
                 ESP.getChipModel(), ESP.getChipRevision(), ESP.getChipCores());
 #endif
 
-  // Pull direction follows the configured polarity, so each input idles at
-  // the inactive level even if its switch is left open or mid-travel.
-  pinMode(Pins::BRAKE, (BRAKE_ACTIVE_LEVEL == LOW) ? INPUT_PULLUP : INPUT_PULLDOWN);
+  // Pull direction follows the configured polarity, so each enabled input idles
+  // at its inactive level even if its switch is left open or mid-travel.
+  // When ENABLE_BRAKE_INPUT is false, Pins::BRAKE is left untouched and never read.
+  if (ENABLE_BRAKE_INPUT) {
+    pinMode(Pins::BRAKE, (BRAKE_ACTIVE_LEVEL == LOW) ? INPUT_PULLUP : INPUT_PULLDOWN);
+  }
   pinMode(Pins::LEFT_SWITCH, (SWITCH_ACTIVE_LEVEL == HIGH) ? INPUT_PULLDOWN : INPUT_PULLUP);
   pinMode(Pins::RIGHT_SWITCH, (SWITCH_ACTIVE_LEVEL == HIGH) ? INPUT_PULLDOWN : INPUT_PULLUP);
 
@@ -969,10 +982,12 @@ void setup() {
 
   // Prime the debouncers with the current control positions so a control
   // already active at boot does not register as a fresh edge.
-  const int initialBrakePin = digitalRead(Pins::BRAKE);
-  const bool initialBrakeActive = (initialBrakePin == BRAKE_ACTIVE_LEVEL);
+  const int initialBrakePin = ENABLE_BRAKE_INPUT
+                                ? digitalRead(Pins::BRAKE)
+                                : ((BRAKE_ACTIVE_LEVEL == LOW) ? HIGH : LOW);
+  const bool initialBrakeActive = ENABLE_BRAKE_INPUT && (initialBrakePin == BRAKE_ACTIVE_LEVEL);
   g_lastRawBrakeActive = initialBrakeActive;
-  g_brakePinHigh = (initialBrakePin == HIGH);
+  g_brakePinHigh = ENABLE_BRAKE_INPUT && (initialBrakePin == HIGH);
   primeTracker(brakeTracker, initialBrakeActive, now);
   primeTracker(leftTracker, readLogical(Pins::LEFT_SWITCH, SWITCH_ACTIVE_LEVEL), now);
   primeTracker(rightTracker, readLogical(Pins::RIGHT_SWITCH, SWITCH_ACTIVE_LEVEL), now);
@@ -983,7 +998,9 @@ void setup() {
 
   const Inputs in{ brakeTracker.stable, leftTracker.stable, rightTracker.stable };
   printState(in);
-  printBrakeDiag(initialBrakePin, initialBrakeActive, brakeTracker.stable);
+  if (ENABLE_BRAKE_INPUT) {
+    printBrakeDiag(initialBrakePin, initialBrakeActive, brakeTracker.stable);
+  }
 
   Serial.print("TwinSignal FW v");
   Serial.print(static_cast<uint32_t>(TWINSIGNAL_FW_VERSION_MAJOR));
@@ -999,11 +1016,18 @@ void setup() {
   Serial.print(static_cast<uint32_t>(TAIL_BRIGHTNESS_LEVEL));
   Serial.print(", brake_cap=");
   Serial.print(static_cast<uint32_t>(BRAKE_BRIGHTNESS_LEVEL));
+  Serial.print(", brk_en=");
+  Serial.print(static_cast<uint32_t>(ENABLE_BRAKE_INPUT ? 1u : 0u));
   Serial.println(") ready.");
-  Serial.println("TwinSignal brake + indicator controller ready.");
-  Serial.println("Press BRAKE; switch LEFT / RIGHT on; enable both for hazards.");
-  if (SKIP_STARTUP_ON_BRAKE) {
-    Serial.println("(Hold BRAKE during the boot animation to skip it.)");
+  if (ENABLE_BRAKE_INPUT) {
+    Serial.println("TwinSignal brake + indicator controller ready.");
+    Serial.println("Press BRAKE; switch LEFT / RIGHT on; enable both for hazards.");
+    if (SKIP_STARTUP_ON_BRAKE) {
+      Serial.println("(Hold BRAKE during the boot animation to skip it.)");
+    }
+  } else {
+    Serial.println("TwinSignal indicator + idle tail controller ready (brake input DISABLED).");
+    Serial.println("WARNING: TWIN_ENABLE_BRAKE_INPUT=false; not road-ready for brake signaling.");
   }
 }
 
@@ -1013,23 +1037,27 @@ void loop() {
   // Inputs are sampled and debounced on every loop() iteration (never gated by
   // the 16 ms frame interval) so rapid transitions and brake activations are
   // timestamped accurately and never missed between render frames.
-  const int rawBrakePin = digitalRead(Pins::BRAKE);
-  const bool rawBrakeActive = (rawBrakePin == BRAKE_ACTIVE_LEVEL);
+  const int rawBrakePin = ENABLE_BRAKE_INPUT
+                            ? digitalRead(Pins::BRAKE)
+                            : ((BRAKE_ACTIVE_LEVEL == LOW) ? HIGH : LOW);
+  const bool rawBrakeActive = ENABLE_BRAKE_INPUT && (rawBrakePin == BRAKE_ACTIVE_LEVEL);
   const bool rawLeftActive = (digitalRead(Pins::LEFT_SWITCH) == SWITCH_ACTIVE_LEVEL);
   const bool rawRightActive = (digitalRead(Pins::RIGHT_SWITCH) == SWITCH_ACTIVE_LEVEL);
-  g_brakePinHigh = (rawBrakePin == HIGH);
+  g_brakePinHigh = ENABLE_BRAKE_INPUT && (rawBrakePin == HIGH);
 
-  if (rawBrakeActive != g_lastRawBrakeActive) {
+  if (ENABLE_BRAKE_INPUT && rawBrakeActive != g_lastRawBrakeActive) {
     g_lastRawBrakeActive = rawBrakeActive;
     ++g_brakeRawEdges;
     printBrakeDiag(rawBrakePin, rawBrakeActive, brakeTracker.stable);
   }
 
-  const bool brakeChanged = updateTracker(brakeTracker, rawBrakeActive, now);
+  const bool brakeChanged = ENABLE_BRAKE_INPUT
+                              ? updateTracker(brakeTracker, rawBrakeActive, now)
+                              : updateTracker(brakeTracker, false, now);
   const bool leftChanged = updateTracker(leftTracker, rawLeftActive, now);
   const bool rightChanged = updateTracker(rightTracker, rawRightActive, now);
 
-  if (brakeChanged) {
+  if (ENABLE_BRAKE_INPUT && brakeChanged) {
     ++g_brakeEdges;
     printBrakeDiag(rawBrakePin, rawBrakeActive, brakeTracker.stable);
   }
