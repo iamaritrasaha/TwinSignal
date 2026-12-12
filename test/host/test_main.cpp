@@ -2288,7 +2288,8 @@ static void sc_twin_signal_v3_3_migration_and_optional_auth() {
 static void sc_twin_signal_v3_3_rgb_and_effects() {
   bootToIdle();
 
-  // Custom colors: deep red tail, bright red brake, warm yellow-amber left, orange-amber right
+  // Custom colors: tail is attenuated by TAIL_BRIGHTNESS_LEVEL (160*64/255=40, 10*64/255=2),
+  // while brake keeps BRAKE_BRIGHTNESS_LEVEL (255, 20, 0) for unmistakable contrast.
   const TwinSignalRgb customTail{160, 10, 0};
   const TwinSignalRgb customBrake{255, 20, 0};
   const TwinSignalRgb customLeft{255, 180, 0};
@@ -2300,8 +2301,8 @@ static void sc_twin_signal_v3_3_rgb_and_effects() {
   applyRuntimeConfig(g_cfg);
   pump(30);
 
-  CHECK(allPixelsAre(leftStrip, Adafruit_NeoPixel::Color(160, 10, 0)));
-  CHECK(allPixelsAre(rightStrip, Adafruit_NeoPixel::Color(160, 10, 0)));
+  CHECK(allPixelsAre(leftStrip, Adafruit_NeoPixel::Color(40, 2, 0)));
+  CHECK(allPixelsAre(rightStrip, Adafruit_NeoPixel::Color(40, 2, 0)));
 
   // Solid brake effect skips strobe and immediately renders customBrake
   g_cfg.brakeEffect = TS_BRAKE_EFFECT_SOLID;
@@ -2319,13 +2320,13 @@ static void sc_twin_signal_v3_3_rgb_and_effects() {
   CHECK(rangeEquals(leftStrip, 0, bz, Adafruit_NeoPixel::Color(255, 20, 0)));
   CHECK(rangeEquals(leftStrip, bz, leftStrip.numPixels(), Adafruit_NeoPixel::Color(255, 180, 0)));
 
-  // Release brake, right indicator uses customRight color
+  // Release brake, right indicator uses customRight color and left restores dim custom tail
   setInput(Pins::BRAKE, BRAKE_IDLE);
   setInput(Pins::LEFT_SWITCH, SWITCH_IDLE);
   setInput(Pins::RIGHT_SWITCH, SWITCH_ACTIVE);
   pump(60);
   pumpEpochPlus(indicatorEpoch, 20);
-  CHECK(allPixelsAre(leftStrip, Adafruit_NeoPixel::Color(160, 10, 0)));
+  CHECK(allPixelsAre(leftStrip, Adafruit_NeoPixel::Color(40, 2, 0)));
   CHECK(allPixelsAre(rightStrip, Adafruit_NeoPixel::Color(255, 60, 0)));
 
   // 200% animation speed halves sweep duration safely
@@ -2335,6 +2336,83 @@ static void sc_twin_signal_v3_3_rgb_and_effects() {
   pumpEpochPlus(indicatorEpoch, 150);
   CHECK(allPixelsAre(rightStrip, Adafruit_NeoPixel::Color(255, 60, 0)));
   CHECK(g_delayCalls == 0);
+}
+
+static uint8_t pixelRed(uint32_t c) { return static_cast<uint8_t>((c >> 16) & 0xFFu); }
+static uint8_t pixelGreen(uint32_t c) { return static_cast<uint8_t>((c >> 8) & 0xFFu); }
+static uint8_t pixelBlue(uint32_t c) { return static_cast<uint8_t>(c & 0xFFu); }
+static uint16_t effectiveRed(const Adafruit_NeoPixel& s, uint16_t idx) {
+  return static_cast<uint16_t>((static_cast<uint32_t>(pixelRed(s.getPixelColor(idx))) * s.getBrightness()) / 255u);
+}
+
+static void sc_idle_vs_brake_rgb_brightness() {
+  // 1. Default startup settles from bright red (255,0,0) down to visibly dim idle tail (32,0,0).
+  pumpTo(950); // Fill phase active
+  const uint8_t fillRed = pixelRed(leftStrip.getPixelColor(0));
+  CHECK(fillRed >= 128u);
+
+  pumpTo(1700); // Startup finished -> idle tail
+  CHECK(startupPhase == StartupPhase::Done);
+  const uint32_t idlePixel = leftStrip.getPixelColor(0);
+  const uint8_t idleR = pixelRed(idlePixel);
+  CHECK(idleR == 32u);
+  CHECK(pixelGreen(idlePixel) == 0u);
+  CHECK(pixelBlue(idlePixel) == 0u);
+  CHECK(leftStrip.getBrightness() == BRIGHTNESS);
+  const uint16_t idleEffectiveR = effectiveRed(leftStrip, 0);
+  CHECK(idleEffectiveR > 0u);
+  CHECK(idleEffectiveR == static_cast<uint16_t>((32u * BRIGHTNESS) / 255u)); // 27 at BRIGHTNESS=220
+
+  // 2. Activating brake substantially increases red brightness over idle.
+  setInput(Pins::BRAKE, BRAKE_ACTIVE);
+  pump(45); // debounce settles (t ~ 1745, within solid-high strobe step 0)
+  pumpEpochPlus(brakeEpoch, 400); // past 360ms strobe -> solid brake
+  const uint32_t brakePixel = leftStrip.getPixelColor(0);
+  const uint8_t brakeR = pixelRed(brakePixel);
+  const uint16_t brakeEffectiveR = effectiveRed(leftStrip, 0);
+  CHECK(brakeR == 255u);
+  CHECK(pixelGreen(brakePixel) == 0u);
+  CHECK(pixelBlue(brakePixel) == 0u);
+  CHECK(brakeR >= idleR * 4u);
+  CHECK(brakeEffectiveR >= idleEffectiveR * 6u); // 220 vs 27 (~8.1x)
+
+  // 3. Releasing brake immediately restores dim idle brightness (no stale brake strobe/brightness).
+  setInput(Pins::BRAKE, BRAKE_IDLE);
+  pump(40); // debounce settles back to idle
+  CHECK(!brakeTracker.stable);
+  CHECK(allPixelsAre(leftStrip, Adafruit_NeoPixel::Color(32, 0, 0)));
+  CHECK(allPixelsAre(rightStrip, Adafruit_NeoPixel::Color(32, 0, 0)));
+  CHECK(effectiveRed(leftStrip, 0) == idleEffectiveR);
+
+  // 4. Even if user pushes tailColor to max (255,0,0), tail cap keeps idle 4x dimmer than brake.
+  g_cfg.tailColor = TwinSignalRgb{255, 0, 0};
+  applyRuntimeConfig(g_cfg);
+  pump(30);
+  const uint8_t cappedTailR = pixelRed(leftStrip.getPixelColor(0));
+  CHECK(cappedTailR == TAIL_BRIGHTNESS_LEVEL); // 64
+  CHECK(cappedTailR * 3u < brakeR);           // 64 * 3 = 192 < 255
+
+  // 5. Lowest valid red + minimum master brightness (25) still yields non-zero dim tail,
+  // and restoring master brightness scales tail and brake proportionally.
+  g_cfg.tailColor = TwinSignalRgb{40, 0, 0};
+  g_cfg.brightness = TWINSIGNAL_MIN_BRIGHTNESS; // 25
+  applyRuntimeConfig(g_cfg);
+  pump(30);
+  CHECK(pixelRed(leftStrip.getPixelColor(0)) == TAIL_MIN_RED_LEVEL); // 16
+  CHECK(effectiveRed(leftStrip, 0) >= 1u);
+
+  // Restore default tail/brightness and verify decorative startup variants (CenterExpand / PulseWave)
+  // never leave bright startup/pass/brake brightness after transitioning back to idle.
+  g_cfg.tailColor = TWINSIGNAL_DEFAULT_TAIL_RGB;
+  g_cfg.brightness = BRIGHTNESS;
+  g_cfg.startupEffect = TS_STARTUP_EFFECT_PULSE_WAVE;
+  applyRuntimeConfig(g_cfg);
+  startupPhase = StartupPhase::CometOut;
+  startupPhaseStart = g_millis;
+  pump(1700);
+  CHECK(startupPhase == StartupPhase::Done);
+  CHECK(allPixelsAre(leftStrip, Adafruit_NeoPixel::Color(32, 0, 0)));
+  CHECK(allPixelsAre(rightStrip, Adafruit_NeoPixel::Color(32, 0, 0)));
 }
 
 int main() {
@@ -2359,6 +2437,9 @@ int main() {
   runScenario("TwinSignal configuration range and zero-sweep validation", sc_twin_signal_config_validation);
   runScenario("TwinSignal v3.3 NVS migration & optional auth permission matrix", sc_twin_signal_v3_3_migration_and_optional_auth);
   runScenario("TwinSignal v3.3 custom RGB, animation speed & effect rendering", sc_twin_signal_v3_3_rgb_and_effects);
+  if (RUN_STARTUP_ANIMATION) {
+    runScenario("TwinSignal idle vs brake RGB brightness and state transitions", sc_idle_vs_brake_rgb_brightness);
+  }
   runScenario("1/5/6. brake activation and release (dedup while held)", sc_brake);
   runScenario("2. left indicator activation and release", sc_left_indicator);
   runScenario("3. right indicator activation and release", sc_right_indicator);

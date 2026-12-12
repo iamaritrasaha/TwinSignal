@@ -177,10 +177,17 @@ constexpr bool SKIP_STARTUP_ON_BRAKE = TWIN_SKIP_STARTUP_ON_BRAKE;  // holding B
 constexpr float COMET_TAIL_FRACTION = TWIN_COMET_TAIL_FRACTION;
 constexpr uint8_t BRIGHTNESS = TWIN_BRIGHTNESS;
 
+// Separate 8-bit brightness levels for running tail vs. active brake so idle
+// WS2812B output stays visibly dim while brake hits full intensity.
+constexpr uint8_t TAIL_BRIGHTNESS_LEVEL = 64u;       // 25% scale applied to g_cfg.tailColor (default 128 -> 32)
+constexpr uint8_t TAIL_MIN_RED_LEVEL = 16u;          // keeps tail lit at TWINSIGNAL_MIN_BRIGHTNESS (25)
+constexpr uint8_t BRAKE_BRIGHTNESS_LEVEL = 255u;     // 100% scale applied to g_cfg.brakeColor (default 255 -> 255)
+constexpr uint8_t BRAKE_LOW_BRIGHTNESS_LEVEL = 35u;  // strobe low phase (~14% of brake)
+
 // Palette. The sweep, strobe, tail and startup animation all derive from
 // these, so recolour everything from here.
 const uint32_t COLOR_RED = Adafruit_NeoPixel::Color(255, 0, 0);
-const uint32_t COLOR_TAIL = Adafruit_NeoPixel::Color(128, 0, 0);  // 50% running light
+const uint32_t COLOR_TAIL = Adafruit_NeoPixel::Color(32, 0, 0);   // dim idle tail (128 * 64 / 255)
 const uint32_t COLOR_AMBER = Adafruit_NeoPixel::Color(255, 105, 0);
 const uint32_t COLOR_BRAKE_LOW = Adafruit_NeoPixel::Color(35, 0, 0);  // strobe low phase
 const uint32_t COLOR_BLACK = Adafruit_NeoPixel::Color(0, 0, 0);
@@ -413,15 +420,19 @@ uint32_t scaledColor(const TwinSignalRgb &c, uint8_t num, uint8_t den) {
 }
 
 uint32_t tailNeoColor() {
-  return toNeoColor(g_cfg.tailColor);
+  uint8_t r = static_cast<uint8_t>((static_cast<uint16_t>(g_cfg.tailColor.r) * TAIL_BRIGHTNESS_LEVEL) / 255u);
+  const uint8_t g = static_cast<uint8_t>((static_cast<uint16_t>(g_cfg.tailColor.g) * TAIL_BRIGHTNESS_LEVEL) / 255u);
+  const uint8_t b = static_cast<uint8_t>((static_cast<uint16_t>(g_cfg.tailColor.b) * TAIL_BRIGHTNESS_LEVEL) / 255u);
+  if (r < TAIL_MIN_RED_LEVEL) r = TAIL_MIN_RED_LEVEL;
+  return Adafruit_NeoPixel::Color(r, g, b);
 }
 
 uint32_t brakeNeoColor() {
-  return toNeoColor(g_cfg.brakeColor);
+  return scaledColor(g_cfg.brakeColor, BRAKE_BRIGHTNESS_LEVEL, 255u);
 }
 
 uint32_t brakeLowNeoColor() {
-  return scaledColor(g_cfg.brakeColor, 35u, 255u);
+  return scaledColor(g_cfg.brakeColor, BRAKE_LOW_BRIGHTNESS_LEVEL, 255u);
 }
 
 uint32_t startupNeoColor() {
