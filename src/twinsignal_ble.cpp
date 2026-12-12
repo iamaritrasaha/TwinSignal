@@ -53,6 +53,7 @@ NimBLECharacteristic* s_authChallengeChar = nullptr;
 NimBLECharacteristic* s_authProofChar = nullptr;
 NimBLECharacteristic* s_authStatusChar = nullptr;
 NimBLECharacteristic* s_authDevicesChar = nullptr;
+NimBLECharacteristic* s_lightingExtChar = nullptr;
 
 std::atomic<bool> s_connected{false};
 std::atomic<uint16_t> s_connHandle{BLE_HS_CONN_HANDLE_NONE};
@@ -108,6 +109,7 @@ TwinSignalSecurity::PinThrottleState s_throttle;
 TwinSignalSecurity::AuthorizedDeviceTable s_deviceTable;
 
 bool s_ownerClaimed = false;
+uint8_t s_authMode = TS_AUTH_MODE_NORMAL;
 uint8_t s_pinSalt[TWINSIGNAL_AUTH_SALT_BYTES] = {0};
 uint8_t s_pinVerifier[TWINSIGNAL_AUTH_KEY_BYTES] = {0};
 
@@ -308,6 +310,7 @@ static bool saveAuthSlotWithPrefs(
 
 static void loadAuthStateFromNvs(uint32_t nowMs) {
   s_ownerClaimed = false;
+  s_authMode = TS_AUTH_MODE_NORMAL;
   s_recoveryConfigured = false;
   memset(s_pinSalt, 0, sizeof(s_pinSalt));
   memset(s_pinVerifier, 0, sizeof(s_pinVerifier));
@@ -325,6 +328,8 @@ static void loadAuthStateFromNvs(uint32_t nowMs) {
   }
 
   const bool claimed = authPrefs.getBool("claimed", false);
+  const bool hasAuthMode = authPrefs.isKey("authmode");
+  const uint8_t storedAuthMode = authPrefs.getUChar("authmode", TS_AUTH_MODE_PROTECTED);
   const uint32_t fails = authPrefs.getUInt("fails", 0);
   uint8_t pSalt[TWINSIGNAL_AUTH_SALT_BYTES]{};
   uint8_t pVer[TWINSIGNAL_AUTH_KEY_BYTES]{};
@@ -372,6 +377,7 @@ static void loadAuthStateFromNvs(uint32_t nowMs) {
       TwinSignalSecurity::isNonZero(pVer, sizeof(pVer)) &&
       s_deviceTable.hasOwner()) {
     s_ownerClaimed = true;
+    s_authMode = migrateLegacyAuthMode(true, hasAuthMode, storedAuthMode);
     memcpy(s_pinSalt, pSalt, sizeof(s_pinSalt));
     memcpy(s_pinVerifier, pVer, sizeof(s_pinVerifier));
     if (rSaltOk && rVerOk && TwinSignalSecurity::isNonZero(rVer, sizeof(rVer))) {
@@ -381,6 +387,7 @@ static void loadAuthStateFromNvs(uint32_t nowMs) {
     }
     s_throttle.armOnBoot(fails, nowMs);
   } else {
+    s_authMode = TS_AUTH_MODE_NORMAL;
     s_deviceTable.clear();
   }
 
@@ -415,6 +422,15 @@ static bool savePinVerifierToNvs(
   return ok;
 }
 
+static bool saveAuthModeToNvs(uint8_t mode) {
+  Preferences authPrefs;
+  if (!authPrefs.begin(AUTH_NVS_NAMESPACE, false)) return false;
+  const bool ok = authPrefs.putUInt("magic", AUTH_NVS_MAGIC) == sizeof(uint32_t) &&
+                  authPrefs.putUChar("authmode", mode) == sizeof(uint8_t);
+  authPrefs.end();
+  return ok;
+}
+
 static bool saveOwnerEnrollmentToNvs(
     const uint8_t pinSalt[TWINSIGNAL_AUTH_SALT_BYTES],
     const uint8_t pinVerifier[TWINSIGNAL_AUTH_KEY_BYTES],
@@ -431,6 +447,7 @@ static bool saveOwnerEnrollmentToNvs(
   const bool ok =
       authPrefs.putUInt("magic", AUTH_NVS_MAGIC) == sizeof(uint32_t) &&
       authPrefs.putBool("claimed", true) == sizeof(bool) &&
+      authPrefs.putUChar("authmode", TS_AUTH_MODE_PROTECTED) == sizeof(uint8_t) &&
       authPrefs.putBytes("salt", pinSalt, TWINSIGNAL_AUTH_SALT_BYTES) == TWINSIGNAL_AUTH_SALT_BYTES &&
       authPrefs.putBytes("ver", pinVerifier, TWINSIGNAL_AUTH_KEY_BYTES) == TWINSIGNAL_AUTH_KEY_BYTES &&
       authPrefs.putBytes("rsalt", recSalt, TWINSIGNAL_AUTH_SALT_BYTES) == TWINSIGNAL_AUTH_SALT_BYTES &&
@@ -492,6 +509,7 @@ static void serviceResetAuthToUnclaimed() {
   clearAllAuthInNvs();
   if (s_authMux) xSemaphoreTake(s_authMux, portMAX_DELAY);
   s_ownerClaimed = false;
+  s_authMode = TS_AUTH_MODE_NORMAL;
   s_recoveryConfigured = false;
   s_enrollmentWindowOpen = false;
   s_enrollmentWindowUntilMs = 0;
@@ -546,13 +564,15 @@ static void processSerialAuthLine(const char* line, uint32_t nowMs) {
     refreshEnrollmentWindow(nowMs);
     if (s_authMux) xSemaphoreTake(s_authMux, portMAX_DELAY);
     const bool claimed = s_ownerClaimed;
+    const uint8_t authMode = s_authMode;
     const uint8_t paired = s_deviceTable.count();
     const bool enrollOpen = s_enrollmentWindowOpen;
     const bool recSet = s_recoveryConfigured;
     const uint16_t lockSec = s_throttle.remainingSec(nowMs);
     if (s_authMux) xSemaphoreGive(s_authMux);
     Serial.printf(
-        "TSAUTH STATUS CLAIMED=%u PAIRED=%u ENROLL_OPEN=%u RECOVERY_SET=%u LOCKOUT_S=%u\n",
+        "TSAUTH STATUS MODE=%s CLAIMED=%u PAIRED=%u ENROLL_OPEN=%u RECOVERY_SET=%u LOCKOUT_S=%u\n",
+        (authMode == TS_AUTH_MODE_PROTECTED) ? "PROTECTED" : "NORMAL",
         claimed ? 1u : 0u,
         static_cast<unsigned>(paired),
         enrollOpen ? 1u : 0u,
@@ -670,6 +690,26 @@ static uint8_t computeOtaFlags() {
   return flags;
 }
 
+static inline uint32_t packRgbU32(const TwinSignalRgb& c) {
+  return (static_cast<uint32_t>(c.r) << 16) |
+         (static_cast<uint32_t>(c.g) << 8) |
+         static_cast<uint32_t>(c.b);
+}
+
+static inline TwinSignalRgb unpackRgbU32(uint32_t packed) {
+  return TwinSignalRgb{
+      static_cast<uint8_t>((packed >> 16) & 0xFFu),
+      static_cast<uint8_t>((packed >> 8) & 0xFFu),
+      static_cast<uint8_t>(packed & 0xFFu)
+  };
+}
+
+static void readNvsRgbIfPresent(const char* key, TwinSignalRgb& out) {
+  if (s_prefs.isKey(key)) {
+    out = unpackRgbU32(s_prefs.getUInt(key, packRgbU32(out)));
+  }
+}
+
 static bool loadConfigFromNvs(TwinSignalRuntimeConfig& cfg) {
   if (!s_prefs.begin(NVS_NAMESPACE, true)) return false;
   const uint32_t magic = s_prefs.getUInt("magic", 0);
@@ -692,9 +732,20 @@ static bool loadConfigFromNvs(TwinSignalRuntimeConfig& cfg) {
   candidate.runStartupAnimation = s_prefs.getBool("srun", cfg.runStartupAnimation);
   candidate.skipStartupOnBrake = s_prefs.getBool("sskp", cfg.skipStartupOnBrake);
   candidate.configRevision = s_prefs.getUInt("rev", 1);
+  if (s_prefs.isKey("spd")) candidate.animationSpeedPct = s_prefs.getUChar("spd", cfg.animationSpeedPct);
+  if (s_prefs.isKey("ieff")) candidate.indicatorEffect = s_prefs.getUChar("ieff", cfg.indicatorEffect);
+  if (s_prefs.isKey("beff")) candidate.brakeEffect = s_prefs.getUChar("beff", cfg.brakeEffect);
+  if (s_prefs.isKey("seff")) candidate.startupEffect = s_prefs.getUChar("seff", cfg.startupEffect);
+  if (s_prefs.isKey("peff")) candidate.passEffect = s_prefs.getUChar("peff", cfg.passEffect);
+  readNvsRgbIfPresent("ctail", candidate.tailColor);
+  readNvsRgbIfPresent("cbrk", candidate.brakeColor);
+  readNvsRgbIfPresent("clind", candidate.leftIndicatorColor);
+  readNvsRgbIfPresent("crind", candidate.rightIndicatorColor);
+  readNvsRgbIfPresent("cpass", candidate.passColor);
+  readNvsRgbIfPresent("cstrt", candidate.startupColor);
   s_prefs.end();
 
-  if (!validateTwinSignalConfig(candidate)) return false;
+  if (!migrateLegacyTwinSignalConfig(candidate)) return false;
   cfg = candidate;
   return true;
 }
@@ -707,6 +758,7 @@ static bool saveConfigToNvs(const TwinSignalRuntimeConfig& cfg) {
   }
   bool ok = true;
   ok &= (s_prefs.putUInt("magic", NVS_MAGIC) > 0);
+  ok &= (s_prefs.putUChar("cfgver", 2u) > 0);
   ok &= (s_prefs.putUChar("bright", cfg.brightness) > 0);
   ok &= (s_prefs.putUShort("lpx", cfg.leftPixelCount) > 0);
   ok &= (s_prefs.putUShort("rpx", cfg.rightPixelCount) > 0);
@@ -721,6 +773,17 @@ static bool saveConfigToNvs(const TwinSignalRuntimeConfig& cfg) {
   ok &= (s_prefs.putBool("srun", cfg.runStartupAnimation) > 0);
   ok &= (s_prefs.putBool("sskp", cfg.skipStartupOnBrake) > 0);
   ok &= (s_prefs.putUInt("rev", cfg.configRevision) > 0);
+  ok &= (s_prefs.putUChar("spd", cfg.animationSpeedPct) > 0);
+  ok &= (s_prefs.putUChar("ieff", cfg.indicatorEffect) > 0);
+  ok &= (s_prefs.putUChar("beff", cfg.brakeEffect) > 0);
+  ok &= (s_prefs.putUChar("seff", cfg.startupEffect) > 0);
+  ok &= (s_prefs.putUChar("peff", cfg.passEffect) > 0);
+  ok &= (s_prefs.putUInt("ctail", packRgbU32(cfg.tailColor)) > 0);
+  ok &= (s_prefs.putUInt("cbrk", packRgbU32(cfg.brakeColor)) > 0);
+  ok &= (s_prefs.putUInt("clind", packRgbU32(cfg.leftIndicatorColor)) > 0);
+  ok &= (s_prefs.putUInt("crind", packRgbU32(cfg.rightIndicatorColor)) > 0);
+  ok &= (s_prefs.putUInt("cpass", packRgbU32(cfg.passColor)) > 0);
+  ok &= (s_prefs.putUInt("cstrt", packRgbU32(cfg.startupColor)) > 0);
   s_prefs.end();
 
   if (!ok) {
@@ -743,13 +806,30 @@ static bool saveConfigToNvs(const TwinSignalRuntimeConfig& cfg) {
       verified.brakeStrobeStepMs != cfg.brakeStrobeStepMs ||
       verified.runStartupAnimation != cfg.runStartupAnimation ||
       verified.skipStartupOnBrake != cfg.skipStartupOnBrake ||
-      verified.configRevision != cfg.configRevision) {
+      verified.configRevision != cfg.configRevision ||
+      verified.animationSpeedPct != cfg.animationSpeedPct ||
+      verified.indicatorEffect != cfg.indicatorEffect ||
+      verified.brakeEffect != cfg.brakeEffect ||
+      verified.startupEffect != cfg.startupEffect ||
+      verified.passEffect != cfg.passEffect ||
+      verified.tailColor != cfg.tailColor ||
+      verified.brakeColor != cfg.brakeColor ||
+      verified.leftIndicatorColor != cfg.leftIndicatorColor ||
+      verified.rightIndicatorColor != cfg.rightIndicatorColor ||
+      verified.passColor != cfg.passColor ||
+      verified.startupColor != cfg.startupColor) {
     ++s_nvsErrorCount;
     return false;
   }
 
   ++s_nvsSaveCount;
   return true;
+}
+
+static void writeRgb3(uint8_t dst[3], const TwinSignalRgb& c) {
+  dst[0] = c.r;
+  dst[1] = c.g;
+  dst[2] = c.b;
 }
 
 static void publishSnapshotAndCaps(const TwinSignalRuntimeConfig& cfg) {
@@ -772,10 +852,28 @@ static void publishSnapshotAndCaps(const TwinSignalRuntimeConfig& cfg) {
     snap.configRevision = cfg.configRevision;
     s_snapChar->setValue(reinterpret_cast<const uint8_t*>(&snap), sizeof(snap));
   }
+  if (s_lightingExtChar) {
+    TwinSignalLightingExtPacket ext{};
+    ext.version = 1;
+    ext.animationSpeedPct = cfg.animationSpeedPct;
+    ext.indicatorEffect = cfg.indicatorEffect;
+    ext.brakeEffect = cfg.brakeEffect;
+    ext.startupEffect = cfg.startupEffect;
+    ext.passEffect = cfg.passEffect;
+    writeRgb3(ext.tailRgb, cfg.tailColor);
+    writeRgb3(ext.brakeRgb, cfg.brakeColor);
+    writeRgb3(ext.leftIndicatorRgb, cfg.leftIndicatorColor);
+    writeRgb3(ext.rightIndicatorRgb, cfg.rightIndicatorColor);
+    writeRgb3(ext.passRgb, cfg.passColor);
+    writeRgb3(ext.startupRgb, cfg.startupColor);
+    ext.configRevision = cfg.configRevision;
+    s_lightingExtChar->setValue(reinterpret_cast<const uint8_t*>(&ext), sizeof(ext));
+  }
   if (s_capsChar) {
     const uint32_t nowMs = millis();
     if (s_authMux) xSemaphoreTake(s_authMux, portMAX_DELAY);
     const bool claimed = s_ownerClaimed;
+    const uint8_t authMode = s_authMode;
     const bool enrollOpen = s_enrollmentWindowOpen && static_cast<int32_t>(nowMs - s_enrollmentWindowUntilMs) < 0;
     const bool lockedOut = s_throttle.isLockedOut(nowMs);
     const bool recSet = s_recoveryConfigured;
@@ -785,15 +883,17 @@ static void publishSnapshotAndCaps(const TwinSignalRuntimeConfig& cfg) {
     TwinSignalCapabilitiesPacket caps{};
     caps.version = TWINSIGNAL_BLE_PROTOCOL_MAJOR;
     caps.hardwareFamily = TWINSIGNAL_HARDWARE_FAMILY;
-    caps.featureMask = 0x000003FFu;
+    caps.featureMask = TS_FEATURE_MASK_V3_3;
     caps.configRevision = cfg.configRevision;
     caps.firmwareMajor = TWINSIGNAL_FW_VERSION_MAJOR;
     caps.firmwareMinor = TWINSIGNAL_FW_VERSION_MINOR;
     caps.firmwarePatch = TWINSIGNAL_FW_VERSION_PATCH;
     caps.otaActiveSlot = activeOtaSlot();
     caps.otaFlags = computeOtaFlags();
-    caps.maxPixelsPerStrip = 120;
-    caps.securityFlags = TS_SECURITY_AUTH_REQUIRED | TS_SECURITY_OTA_OWNER_ONLY |
+    caps.maxPixelsPerStrip = TWINSIGNAL_MAX_PIXELS;
+    caps.securityFlags = ((authMode == TS_AUTH_MODE_PROTECTED) ? TS_SECURITY_AUTH_REQUIRED : 0) |
+                         TS_SECURITY_OTA_OWNER_ONLY |
+                         TS_SECURITY_OPTIONAL_AUTH |
                          (claimed ? TS_SECURITY_OWNER_CLAIMED : 0) |
                          (enrollOpen ? TS_SECURITY_ENROLLMENT_OPEN : 0) |
                          (lockedOut ? TS_SECURITY_LOCKED_OUT : 0) |
@@ -901,15 +1001,24 @@ class CmdCb : public NimBLECharacteristicCallbacks {
           rejectionStatus = TS_STATUS_BUSY;
         } else {
           if (s_authMux) xSemaphoreTake(s_authMux, portMAX_DELAY);
-          s_authSession.verifyAndConsumeCommand(
-              conn,
-              counter,
-              bytes,
-              TWINSIGNAL_CMD_V3_HEADER_BYTES + payloadLen,
-              bytes + TWINSIGNAL_CMD_V3_HEADER_BYTES + payloadLen,
-              hmacSha256Mbedtls,
-              rejectionStatus
-          );
+          const bool sessionAuth = s_authSession.isAuthorized(conn);
+          const uint8_t authMode = s_authMode;
+          if (sessionAuth) {
+            s_authSession.verifyAndConsumeCommand(
+                conn,
+                counter,
+                bytes,
+                TWINSIGNAL_CMD_V3_HEADER_BYTES + payloadLen,
+                bytes + TWINSIGNAL_CMD_V3_HEADER_BYTES + payloadLen,
+                hmacSha256Mbedtls,
+                rejectionStatus
+            );
+          } else if (authMode == TS_AUTH_MODE_NORMAL &&
+                     twinsignalOpAllowedWithoutAuthInNormalMode(bytes[1])) {
+            rejectionStatus = TS_STATUS_OK;
+          } else {
+            rejectionStatus = TS_STATUS_UNAUTHORIZED;
+          }
           if (s_authMux) xSemaphoreGive(s_authMux);
         }
       }
@@ -1742,6 +1851,7 @@ static void processPendingAuth(uint32_t nowMs, const TwinSignalRuntimeConfig& cf
           memcpy(s_recoverySalt, s_pendingAuth.newRecoverySalt, sizeof(s_recoverySalt));
           memcpy(s_recoveryVerifier, newRecVerifier, sizeof(s_recoveryVerifier));
           s_ownerClaimed = true;
+          s_authMode = TS_AUTH_MODE_PROTECTED;
           s_recoveryConfigured = true;
           s_enrollmentWindowOpen = false;
           s_enrollmentWindowUntilMs = 0;
@@ -1846,6 +1956,7 @@ void begin(TwinSignalRuntimeConfig& cfg, ConfigApplyFn onConfigApplied) {
   s_authProofChar = svc->createCharacteristic(TWINSIGNAL_CHAR_AUTH_PROOF_UUID, NIMBLE_PROPERTY::WRITE);
   s_authStatusChar = svc->createCharacteristic(TWINSIGNAL_CHAR_AUTH_STATUS_UUID, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
   s_authDevicesChar = svc->createCharacteristic(TWINSIGNAL_CHAR_AUTH_DEVICES_UUID, NIMBLE_PROPERTY::READ);
+  s_lightingExtChar = svc->createCharacteristic(TWINSIGNAL_CHAR_LIGHTING_EXT_UUID, NIMBLE_PROPERTY::READ);
   if (s_authChallengeChar) s_authChallengeChar->setCallbacks(&s_authChallengeCb);
   if (s_authProofChar) s_authProofChar->setCallbacks(&s_authProofCb);
   if (s_authStatusChar) s_authStatusChar->setCallbacks(&s_authCb);
@@ -1952,14 +2063,19 @@ void poll(
     }
 
     bool isOwnerSession = false;
+    bool sessionAuthorized = false;
+    uint8_t activeAuthMode = TS_AUTH_MODE_NORMAL;
     if (s_authMux) xSemaphoreTake(s_authMux, portMAX_DELAY);
+    sessionAuthorized = s_authSession.isAuthorized(item.connHandle);
     isOwnerSession = s_authSession.isOwner(item.connHandle);
+    activeAuthMode = s_authMode;
     if (s_authMux) xSemaphoreGive(s_authMux);
 
-    // Unified auth spec v3.2: OTA_BEGIN/DATA/END/CONFIRM require an OWNER
-    // session. OTA_ABORT and all other opcodes stay available to any
-    // authorized session. The TSOT trailer/integrity policy is unchanged.
-    if (twinsignalOpRequiresOwnerSession(op) && !isOwnerSession) {
+    // Unified auth spec v3.2 + v3.3 Optional Authentication:
+    // OTA_BEGIN/DATA/END/CONFIRM and 0x30-0x34 require an OWNER session in
+    // both Normal and Protected modes. In Normal mode, basic configuration ops
+    // remain available without a PIN session.
+    if (!twinsignalAuthorizeCommand(activeAuthMode, sessionAuthorized, isOwnerSession, op)) {
       sendResult(op, counter, TS_STATUS_UNAUTHORIZED, cfg.configRevision);
       continue;
     }
@@ -1969,7 +2085,7 @@ void poll(
 
     switch (op) {
       case TS_OP_SET_BRIGHTNESS: {
-        if (plen < 1) { status = TS_STATUS_INVALID_PARAM; break; }
+        if (plen < 1 || p[0] < TWINSIGNAL_MIN_BRIGHTNESS) { status = TS_STATUS_INVALID_PARAM; break; }
         cfg.brightness = p[0];
         changed = true;
         break;
@@ -2017,6 +2133,33 @@ void poll(
         changed = true;
         break;
       }
+      case TS_OP_SET_RGB_CONFIG: {
+        if (plen != 18) { status = TS_STATUS_INVALID_PARAM; break; }
+        TwinSignalRuntimeConfig next = cfg;
+        next.tailColor           = TwinSignalRgb{p[0], p[1], p[2]};
+        next.brakeColor          = TwinSignalRgb{p[3], p[4], p[5]};
+        next.leftIndicatorColor  = TwinSignalRgb{p[6], p[7], p[8]};
+        next.rightIndicatorColor = TwinSignalRgb{p[9], p[10], p[11]};
+        next.passColor           = TwinSignalRgb{p[12], p[13], p[14]};
+        next.startupColor        = TwinSignalRgb{p[15], p[16], p[17]};
+        if (!validateTwinSignalConfig(next)) { status = TS_STATUS_INVALID_PARAM; break; }
+        cfg = next;
+        changed = true;
+        break;
+      }
+      case TS_OP_SET_ANIMATION_CONFIG: {
+        if (plen != 5) { status = TS_STATUS_INVALID_PARAM; break; }
+        TwinSignalRuntimeConfig next = cfg;
+        next.animationSpeedPct = p[0];
+        next.indicatorEffect   = p[1];
+        next.brakeEffect       = p[2];
+        next.startupEffect     = p[3];
+        next.passEffect        = p[4];
+        if (!validateTwinSignalConfig(next)) { status = TS_STATUS_INVALID_PARAM; break; }
+        cfg = next;
+        changed = true;
+        break;
+      }
       case TS_OP_SAVE_CONFIG: {
         if (!saveConfigToNvs(cfg)) status = TS_STATUS_STORAGE_ERROR;
         else s_nvsLoaded = true;
@@ -2024,8 +2167,8 @@ void poll(
       }
       case TS_OP_RESTORE_DEFAULTS: {
         cfg.brightness = DEFAULT_BRIGHTNESS;
-        cfg.leftPixelCount = 20;
-        cfg.rightPixelCount = 20;
+        cfg.leftPixelCount = TWINSIGNAL_DEFAULT_PIXELS;
+        cfg.rightPixelCount = TWINSIGNAL_DEFAULT_PIXELS;
         cfg.leftReverseSweep = false;
         cfg.rightReverseSweep = false;
         cfg.indicatorPeriodMs = 1000;
@@ -2036,8 +2179,46 @@ void poll(
         cfg.brakeStrobeStepMs = 60;
         cfg.runStartupAnimation = true;
         cfg.skipStartupOnBrake = true;
+        cfg.animationSpeedPct = TWINSIGNAL_DEFAULT_ANIMATION_SPEED_PCT;
+        cfg.indicatorEffect = TS_IND_EFFECT_SWEEP;
+        cfg.brakeEffect = TS_BRAKE_EFFECT_STROBE_SOLID;
+        cfg.startupEffect = TS_STARTUP_EFFECT_COMET_FILL;
+        cfg.passEffect = TS_PASS_EFFECT_DOUBLE_FLASH;
+        cfg.tailColor = TWINSIGNAL_DEFAULT_TAIL_RGB;
+        cfg.brakeColor = TWINSIGNAL_DEFAULT_BRAKE_RGB;
+        cfg.leftIndicatorColor = TWINSIGNAL_DEFAULT_INDICATOR_RGB;
+        cfg.rightIndicatorColor = TWINSIGNAL_DEFAULT_INDICATOR_RGB;
+        cfg.passColor = TWINSIGNAL_DEFAULT_PASS_RGB;
+        cfg.startupColor = TWINSIGNAL_DEFAULT_STARTUP_RGB;
         changed = true;
         if (!saveConfigToNvs(cfg)) status = TS_STATUS_STORAGE_ERROR;
+        break;
+      }
+      case TS_OP_SET_AUTH_MODE: {
+        if (!isOwnerSession) {
+          status = TS_STATUS_UNAUTHORIZED;
+          break;
+        }
+        if (plen != 1 || (p[0] != TS_AUTH_MODE_NORMAL && p[0] != TS_AUTH_MODE_PROTECTED)) {
+          status = TS_STATUS_INVALID_PARAM;
+          break;
+        }
+        bool claimed = false;
+        if (s_authMux) xSemaphoreTake(s_authMux, portMAX_DELAY);
+        claimed = s_ownerClaimed;
+        if (s_authMux) xSemaphoreGive(s_authMux);
+        if (!claimed) {
+          status = TS_STATUS_INVALID_STATE;
+          break;
+        }
+        if (!saveAuthModeToNvs(p[0])) {
+          status = TS_STATUS_STORAGE_ERROR;
+          break;
+        }
+        if (s_authMux) xSemaphoreTake(s_authMux, portMAX_DELAY);
+        s_authMode = p[0];
+        if (s_authMux) xSemaphoreGive(s_authMux);
+        s_authConfigChanged = true;
         break;
       }
       case TS_OP_SET_ENROLLMENT_WIN: {

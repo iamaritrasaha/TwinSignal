@@ -52,11 +52,11 @@ enum class StartupPhase : uint8_t;
 // different ESP32-C3 board variant, remap them here - nothing else in the
 // firmware references raw pin numbers.
 namespace Pins {
-  constexpr uint8_t LEFT_STRIP   = 4;  // WS2812B data, left strip
-  constexpr uint8_t RIGHT_STRIP  = 5;  // WS2812B data, right strip
-  constexpr uint8_t BRAKE        = 3;  // brake signal input (momentary button in sim)
-  constexpr uint8_t LEFT_SWITCH  = 0;  // left indicator signal input (latched switch in sim)
-  constexpr uint8_t RIGHT_SWITCH = 1;  // right indicator signal input (latched switch in sim)
+constexpr uint8_t LEFT_STRIP = 4;    // WS2812B data, left strip
+constexpr uint8_t RIGHT_STRIP = 5;   // WS2812B data, right strip
+constexpr uint8_t BRAKE = 3;         // brake signal input (momentary button in sim)
+constexpr uint8_t LEFT_SWITCH = 0;   // left indicator signal input (latched switch in sim)
+constexpr uint8_t RIGHT_SWITCH = 1;  // right indicator signal input (latched switch in sim)
 }
 
 // Why these pins are safe:
@@ -83,8 +83,8 @@ namespace Pins {
 #ifndef TWIN_SWITCH_ACTIVE_LEVEL
 #define TWIN_SWITCH_ACTIVE_LEVEL HIGH
 #endif
-constexpr uint8_t BRAKE_ACTIVE_LEVEL  = TWIN_BRAKE_ACTIVE_LEVEL;  // brake button pulls the pin to GND by default
-constexpr uint8_t SWITCH_ACTIVE_LEVEL = TWIN_SWITCH_ACTIVE_LEVEL; // indicator switch feeds 3V3 when ON by default
+constexpr uint8_t BRAKE_ACTIVE_LEVEL = TWIN_BRAKE_ACTIVE_LEVEL;    // brake button pulls the pin to GND by default
+constexpr uint8_t SWITCH_ACTIVE_LEVEL = TWIN_SWITCH_ACTIVE_LEVEL;  // indicator switch feeds 3V3 when ON by default
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -95,37 +95,37 @@ constexpr uint8_t SWITCH_ACTIVE_LEVEL = TWIN_SWITCH_ACTIVE_LEVEL; // indicator s
 // strips mounted the other way round - no code changes needed. The two
 // strips may have different pixel counts.
 struct StripConfig {
-  uint8_t      pin;
-  uint16_t     pixelCount;
-  bool         reverseSweep;
+  uint8_t pin;
+  uint16_t pixelCount;
+  bool reverseSweep;
   neoPixelType colorOrder;
 };
 
 #ifndef TWIN_LEFT_PIXELS
-#define TWIN_LEFT_PIXELS 20
+#define TWIN_LEFT_PIXELS TWINSIGNAL_DEFAULT_PIXELS
 #endif
 #ifndef TWIN_RIGHT_PIXELS
-#define TWIN_RIGHT_PIXELS 20
+#define TWIN_RIGHT_PIXELS TWINSIGNAL_DEFAULT_PIXELS
 #endif
 
-constexpr StripConfig LEFT_STRIP_CONFIG  = {Pins::LEFT_STRIP,  TWIN_LEFT_PIXELS, false, NEO_GRB + NEO_KHZ800};
-constexpr StripConfig RIGHT_STRIP_CONFIG = {Pins::RIGHT_STRIP, TWIN_RIGHT_PIXELS, false, NEO_GRB + NEO_KHZ800};
+constexpr StripConfig LEFT_STRIP_CONFIG = { Pins::LEFT_STRIP, TWIN_LEFT_PIXELS, false, NEO_GRB + NEO_KHZ800 };
+constexpr StripConfig RIGHT_STRIP_CONFIG = { Pins::RIGHT_STRIP, TWIN_RIGHT_PIXELS, false, NEO_GRB + NEO_KHZ800 };
 
 // Timing, in milliseconds.
 #ifndef TWIN_INDICATOR_PERIOD_MS
 #define TWIN_INDICATOR_PERIOD_MS 1000  // full flasher cycle (ON + OFF)
 #endif
 #ifndef TWIN_INDICATOR_ON_MS
-#define TWIN_INDICATOR_ON_MS 500      // ON part of each cycle
+#define TWIN_INDICATOR_ON_MS 500  // ON part of each cycle
 #endif
 #ifndef TWIN_SWEEP_DURATION_MS
-#define TWIN_SWEEP_DURATION_MS 260    // amber sweep travel time
+#define TWIN_SWEEP_DURATION_MS 260  // amber sweep travel time
 #endif
 #ifndef TWIN_INDICATOR_FADE_MS
-#define TWIN_INDICATOR_FADE_MS 80     // amber fade-out at the end of ON
+#define TWIN_INDICATOR_FADE_MS 80  // amber fade-out at the end of ON
 #endif
 #ifndef TWIN_BRAKE_STROBE_MS
-#define TWIN_BRAKE_STROBE_MS 360      // 3 crisp pulses, then solid red
+#define TWIN_BRAKE_STROBE_MS 360  // 3 crisp pulses, then solid red
 #endif
 #ifndef TWIN_BRAKE_STROBE_STEP_MS
 #define TWIN_BRAKE_STROBE_STEP_MS 60  // half-period of one strobe pulse
@@ -140,23 +140,23 @@ constexpr StripConfig RIGHT_STRIP_CONFIG = {Pins::RIGHT_STRIP, TWIN_RIGHT_PIXELS
 #define TWIN_STARTUP_SETTLE_MS 450
 #endif
 #ifndef TWIN_FRAME_INTERVAL_MS
-#define TWIN_FRAME_INTERVAL_MS 16     // ~60 FPS
+#define TWIN_FRAME_INTERVAL_MS 16  // ~60 FPS
 #endif
 #ifndef TWIN_DEBOUNCE_MS
-#define TWIN_DEBOUNCE_MS 30           // input debounce window; 0 = raw reads
+#define TWIN_DEBOUNCE_MS 30  // input debounce window; 0 = raw reads
 #endif
 
-constexpr uint32_t INDICATOR_PERIOD_MS  = TWIN_INDICATOR_PERIOD_MS;
-constexpr uint32_t INDICATOR_ON_MS      = TWIN_INDICATOR_ON_MS;
-constexpr uint32_t SWEEP_DURATION_MS    = TWIN_SWEEP_DURATION_MS;
-constexpr uint32_t INDICATOR_FADE_MS    = TWIN_INDICATOR_FADE_MS;
-constexpr uint32_t BRAKE_STROBE_MS      = TWIN_BRAKE_STROBE_MS;
+constexpr uint32_t INDICATOR_PERIOD_MS = TWIN_INDICATOR_PERIOD_MS;
+constexpr uint32_t INDICATOR_ON_MS = TWIN_INDICATOR_ON_MS;
+constexpr uint32_t SWEEP_DURATION_MS = TWIN_SWEEP_DURATION_MS;
+constexpr uint32_t INDICATOR_FADE_MS = TWIN_INDICATOR_FADE_MS;
+constexpr uint32_t BRAKE_STROBE_MS = TWIN_BRAKE_STROBE_MS;
 constexpr uint32_t BRAKE_STROBE_STEP_MS = TWIN_BRAKE_STROBE_STEP_MS;
-constexpr uint32_t STARTUP_COMET_MS     = TWIN_STARTUP_COMET_MS;
-constexpr uint32_t STARTUP_FILL_MS      = TWIN_STARTUP_FILL_MS;
-constexpr uint32_t STARTUP_SETTLE_MS    = TWIN_STARTUP_SETTLE_MS;
-constexpr uint32_t FRAME_INTERVAL_MS    = TWIN_FRAME_INTERVAL_MS;
-constexpr uint32_t DEBOUNCE_MS          = TWIN_DEBOUNCE_MS;
+constexpr uint32_t STARTUP_COMET_MS = TWIN_STARTUP_COMET_MS;
+constexpr uint32_t STARTUP_FILL_MS = TWIN_STARTUP_FILL_MS;
+constexpr uint32_t STARTUP_SETTLE_MS = TWIN_STARTUP_SETTLE_MS;
+constexpr uint32_t FRAME_INTERVAL_MS = TWIN_FRAME_INTERVAL_MS;
+constexpr uint32_t DEBOUNCE_MS = TWIN_DEBOUNCE_MS;
 
 // Behaviour switches.
 #ifndef TWIN_RUN_STARTUP_ANIMATION
@@ -165,25 +165,25 @@ constexpr uint32_t DEBOUNCE_MS          = TWIN_DEBOUNCE_MS;
 #ifndef TWIN_SKIP_STARTUP_ON_BRAKE
 #define TWIN_SKIP_STARTUP_ON_BRAKE true
 #endif
-constexpr bool RUN_STARTUP_ANIMATION = TWIN_RUN_STARTUP_ANIMATION; // false: boot straight to tail light
-constexpr bool SKIP_STARTUP_ON_BRAKE = TWIN_SKIP_STARTUP_ON_BRAKE; // holding BRAKE skips the animation
+constexpr bool RUN_STARTUP_ANIMATION = TWIN_RUN_STARTUP_ANIMATION;  // false: boot straight to tail light
+constexpr bool SKIP_STARTUP_ON_BRAKE = TWIN_SKIP_STARTUP_ON_BRAKE;  // holding BRAKE skips the animation
 
 #ifndef TWIN_COMET_TAIL_FRACTION
-#define TWIN_COMET_TAIL_FRACTION 0.225f // comet tail length as a fraction of the strip
+#define TWIN_COMET_TAIL_FRACTION 0.225f  // comet tail length as a fraction of the strip
 #endif
 #ifndef TWIN_BRIGHTNESS
-#define TWIN_BRIGHTNESS 220             // master brightness (0..255)
+#define TWIN_BRIGHTNESS 220  // master brightness (25..255)
 #endif
-constexpr float COMET_TAIL_FRACTION   = TWIN_COMET_TAIL_FRACTION;
-constexpr uint8_t BRIGHTNESS          = TWIN_BRIGHTNESS;
+constexpr float COMET_TAIL_FRACTION = TWIN_COMET_TAIL_FRACTION;
+constexpr uint8_t BRIGHTNESS = TWIN_BRIGHTNESS;
 
 // Palette. The sweep, strobe, tail and startup animation all derive from
 // these, so recolour everything from here.
-const uint32_t COLOR_RED       = Adafruit_NeoPixel::Color(255, 0, 0);
-const uint32_t COLOR_TAIL      = Adafruit_NeoPixel::Color(128, 0, 0); // 50% running light
-const uint32_t COLOR_AMBER     = Adafruit_NeoPixel::Color(255, 105, 0);
+const uint32_t COLOR_RED = Adafruit_NeoPixel::Color(255, 0, 0);
+const uint32_t COLOR_TAIL = Adafruit_NeoPixel::Color(128, 0, 0);  // 50% running light
+const uint32_t COLOR_AMBER = Adafruit_NeoPixel::Color(255, 105, 0);
 const uint32_t COLOR_BRAKE_LOW = Adafruit_NeoPixel::Color(35, 0, 0);  // strobe low phase
-const uint32_t COLOR_BLACK     = Adafruit_NeoPixel::Color(0, 0, 0);
+const uint32_t COLOR_BLACK = Adafruit_NeoPixel::Color(0, 0, 0);
 
 // ---------------------------------------------------------------------------
 // Compile-time configuration checks
@@ -202,13 +202,11 @@ static_assert(SWEEP_DURATION_MS + INDICATOR_FADE_MS <= INDICATOR_ON_MS,
               "sweep + fade must fit inside the indicator ON window "
               "(the sweep would otherwise be cut short mid-travel)");
 static_assert(COMET_TAIL_FRACTION > 0.0f, "COMET_TAIL_FRACTION must be positive (divide by zero)");
-static_assert(LEFT_STRIP_CONFIG.pixelCount > 0 && RIGHT_STRIP_CONFIG.pixelCount > 0,
-              "strip pixel counts must be at least 1");
-static_assert(Pins::LEFT_STRIP != Pins::RIGHT_STRIP &&
-              Pins::LEFT_STRIP != Pins::BRAKE && Pins::RIGHT_STRIP != Pins::BRAKE &&
-              Pins::LEFT_STRIP != Pins::LEFT_SWITCH && Pins::LEFT_STRIP != Pins::RIGHT_SWITCH &&
-              Pins::RIGHT_STRIP != Pins::LEFT_SWITCH && Pins::RIGHT_STRIP != Pins::RIGHT_SWITCH &&
-              Pins::BRAKE != Pins::LEFT_SWITCH && Pins::BRAKE != Pins::RIGHT_SWITCH,
+static_assert(isValidTwinSignalLedCount(LEFT_STRIP_CONFIG.pixelCount) && isValidTwinSignalLedCount(RIGHT_STRIP_CONFIG.pixelCount),
+              "strip pixel counts must be one of 12, 14, 16, 18, 20, 22, 24");
+static_assert(BRIGHTNESS >= TWINSIGNAL_MIN_BRIGHTNESS,
+              "BRIGHTNESS must be at least TWINSIGNAL_MIN_BRIGHTNESS (25)");
+static_assert(Pins::LEFT_STRIP != Pins::RIGHT_STRIP && Pins::LEFT_STRIP != Pins::BRAKE && Pins::RIGHT_STRIP != Pins::BRAKE && Pins::LEFT_STRIP != Pins::LEFT_SWITCH && Pins::LEFT_STRIP != Pins::RIGHT_SWITCH && Pins::RIGHT_STRIP != Pins::LEFT_SWITCH && Pins::RIGHT_STRIP != Pins::RIGHT_SWITCH && Pins::BRAKE != Pins::LEFT_SWITCH && Pins::BRAKE != Pins::RIGHT_SWITCH,
               "pin assignment conflict: each function needs its own GPIO");
 
 Adafruit_NeoPixel leftStrip(LEFT_STRIP_CONFIG.pixelCount, LEFT_STRIP_CONFIG.pin, LEFT_STRIP_CONFIG.colorOrder);
@@ -231,17 +229,17 @@ TwinSignalRuntimeConfig g_cfg{
   SKIP_STARTUP_ON_BRAKE,
   1u
 };
-StripConfig g_leftStripCfg  = LEFT_STRIP_CONFIG;
+StripConfig g_leftStripCfg = LEFT_STRIP_CONFIG;
 StripConfig g_rightStripCfg = RIGHT_STRIP_CONFIG;
 uint32_t g_brakeEdges = 0;
 uint32_t g_brakeRawEdges = 0;
-uint32_t g_leftEdges  = 0;
+uint32_t g_leftEdges = 0;
 uint32_t g_rightEdges = 0;
 bool g_lastRawBrakeActive = false;
 bool g_brakePinHigh = true;
 bool g_forceStripRefresh = true;
 
-void applyRuntimeConfig(const TwinSignalRuntimeConfig& cfg) {
+void applyRuntimeConfig(const TwinSignalRuntimeConfig &cfg) {
   g_leftStripCfg.pixelCount = cfg.leftPixelCount;
   g_leftStripCfg.reverseSweep = cfg.leftReverseSweep;
   g_rightStripCfg.pixelCount = cfg.rightPixelCount;
@@ -272,29 +270,29 @@ struct Inputs {
 
 // Non-blocking input debounce state.
 struct InputTracker {
-  bool stable;             // debounced logical state (true = input active)
-  bool lastRaw;            // last raw logical reading
+  bool stable;   // debounced logical state (true = input active)
+  bool lastRaw;  // last raw logical reading
   uint32_t lastRawChangeMs;
 };
 
-InputTracker brakeTracker{false, false, 0};
-InputTracker leftTracker{false, false, 0};
-InputTracker rightTracker{false, false, 0};
+InputTracker brakeTracker{ false, false, 0 };
+InputTracker leftTracker{ false, false, 0 };
+InputTracker rightTracker{ false, false, 0 };
 uint32_t indicatorEpoch = 0;
 uint32_t brakeEpoch = 0;
 uint32_t lastFrame = 0;
-uint32_t leftSignature = 0;   // content last pushed to each strip
+uint32_t leftSignature = 0;  // content last pushed to each strip
 uint32_t rightSignature = 0;
 
 // Startup animation state machine (replaces the old blocking while(true)/delay loop).
 enum class StartupPhase : uint8_t {
-  CometOut, // outward red comet (0 -> N-1)
-  CometIn,  // bounce comet back inward (N-1 -> 0)
-  Fill,     // smooth outward fill to 100% red
-  Settle,   // smooth settle from 100% red down to 50% running light
+  CometOut,  // outward red comet (0 -> N-1)
+  CometIn,   // bounce comet back inward (N-1 -> 0)
+  Fill,      // smooth outward fill to 100% red
+  Settle,    // smooth settle from 100% red down to 50% running light
   Done
 };
-StartupPhase startupPhase = StartupPhase::Done; // setup() arms it
+StartupPhase startupPhase = StartupPhase::Done;  // setup() arms it
 uint32_t startupPhaseStart = 0;
 
 // ---------------------------------------------------------------------------
@@ -402,15 +400,69 @@ bool updateTracker(InputTracker &tracker, bool rawActive, uint32_t now) {
 // Rendering
 // ---------------------------------------------------------------------------
 
+uint32_t toNeoColor(const TwinSignalRgb &c) {
+  return Adafruit_NeoPixel::Color(c.r, c.g, c.b);
+}
+
+uint32_t scaledColor(const TwinSignalRgb &c, uint8_t num, uint8_t den) {
+  if (den == 0u) return COLOR_BLACK;
+  const uint8_t r = static_cast<uint8_t>((static_cast<uint16_t>(c.r) * num) / den);
+  const uint8_t g = static_cast<uint8_t>((static_cast<uint16_t>(c.g) * num) / den);
+  const uint8_t b = static_cast<uint8_t>((static_cast<uint16_t>(c.b) * num) / den);
+  return Adafruit_NeoPixel::Color(r, g, b);
+}
+
+uint32_t tailNeoColor() {
+  return toNeoColor(g_cfg.tailColor);
+}
+
+uint32_t brakeNeoColor() {
+  return toNeoColor(g_cfg.brakeColor);
+}
+
+uint32_t brakeLowNeoColor() {
+  return scaledColor(g_cfg.brakeColor, 35u, 255u);
+}
+
+uint32_t startupNeoColor() {
+  return toNeoColor(g_cfg.startupColor);
+}
+
+uint32_t indicatorNeoColor(bool isLeft) {
+  return toNeoColor(isLeft ? g_cfg.leftIndicatorColor : g_cfg.rightIndicatorColor);
+}
+
+uint32_t scaleDurationBySpeed(uint32_t baseMs) {
+  const uint32_t speed = g_cfg.animationSpeedPct < TWINSIGNAL_MIN_ANIMATION_SPEED_PCT
+                           ? TWINSIGNAL_DEFAULT_ANIMATION_SPEED_PCT
+                           : g_cfg.animationSpeedPct;
+  const uint32_t scaled = (baseMs * 100u + (speed / 2u)) / speed;
+  return scaled == 0u ? 1u : scaled;
+}
+
 uint32_t currentBrakeColor(uint32_t brakeElapsedMs) {
+  const uint32_t fullColor = brakeNeoColor();
+  if (g_cfg.brakeEffect == TS_BRAKE_EFFECT_SOLID) {
+    return fullColor;
+  }
   if (brakeElapsedMs < g_cfg.brakeStrobeMs) {
+    const uint32_t lowColor = brakeLowNeoColor();
+    const uint32_t stepMs = scaleDurationBySpeed(g_cfg.brakeStrobeStepMs);
+    if (g_cfg.brakeEffect == TS_BRAKE_EFFECT_PULSE_HOLD) {
+      const uint32_t cycle = stepMs * 2u;
+      const uint32_t pos = brakeElapsedMs % cycle;
+      const float half = static_cast<float>(stepMs);
+      const float t = (pos < stepMs) ? (static_cast<float>(pos) / half)
+                                     : (1.0f - static_cast<float>(pos - stepMs) / half);
+      return lerpColor(lowColor, fullColor, smoothstep(t));
+    }
     // 3 crisp sportbike brake pulses (100% <-> low red) before solid 100% red.
-    const uint32_t step = brakeElapsedMs / g_cfg.brakeStrobeStepMs;
+    const uint32_t step = brakeElapsedMs / stepMs;
     const bool highPhase = (step % 2) == 0;
-    return highPhase ? COLOR_RED : COLOR_BRAKE_LOW;
+    return highPhase ? fullColor : lowColor;
   }
 
-  return COLOR_RED;
+  return fullColor;
 }
 
 void renderBrake(Adafruit_NeoPixel &strip, uint32_t brakeElapsedMs) {
@@ -431,76 +483,103 @@ uint16_t brakeZoneCount(uint16_t totalPixels) {
   return static_cast<uint16_t>(totalPixels / 2u);
 }
 
-// Smooth sub-pixel amber sweep across [startLogical, startLogical + zoneCount),
+// Smooth sub-pixel indicator animation across [startLogical, startLogical + zoneCount),
 // with a clean fade-out at the end of the ON pulse.
-void setAmberSweepRange(Adafruit_NeoPixel &strip, const StripConfig &cfg,
-                        uint32_t pulseElapsedMs, uint16_t startLogical, uint16_t zoneCount) {
+void setIndicatorRange(Adafruit_NeoPixel &strip, const StripConfig &cfg,
+                       uint32_t indicatorColor, uint32_t pulseElapsedMs,
+                       uint16_t startLogical, uint16_t zoneCount) {
   if (zoneCount == 0u) return;
   const uint16_t count = strip.numPixels();
-  const uint32_t fadeStartMs = static_cast<uint32_t>(g_cfg.indicatorOnMs) -
-                               static_cast<uint32_t>(g_cfg.indicatorFadeMs);
+  const uint32_t fadeStartMs = static_cast<uint32_t>(g_cfg.indicatorOnMs) - static_cast<uint32_t>(g_cfg.indicatorFadeMs);
 
   if (pulseElapsedMs >= fadeStartMs) {
     const float fadeT = static_cast<float>(
-        pulseElapsedMs - fadeStartMs) / static_cast<float>(g_cfg.indicatorFadeMs);
-    const uint32_t fadeColor = lerpColor(COLOR_AMBER, COLOR_BLACK, smoothstep(fadeT));
+                          pulseElapsedMs - fadeStartMs)
+                        / static_cast<float>(g_cfg.indicatorFadeMs);
+    const uint32_t fadeColor = lerpColor(indicatorColor, COLOR_BLACK, smoothstep(fadeT));
     for (uint16_t i = 0; i < zoneCount; ++i) {
       strip.setPixelColor(
-          physicalPixelIndex(static_cast<uint16_t>(startLogical + i), count, cfg.reverseSweep),
-          fadeColor);
+        physicalPixelIndex(static_cast<uint16_t>(startLogical + i), count, cfg.reverseSweep),
+        fadeColor);
     }
     return;
   }
 
-  const float progress = smoothstep(
-      static_cast<float>(pulseElapsedMs) / g_cfg.sweepDurationMs);
-  const float head = progress * zoneCount;
+  if (g_cfg.indicatorEffect == TS_IND_EFFECT_SOLID) {
+    for (uint16_t i = 0; i < zoneCount; ++i) {
+      strip.setPixelColor(
+        physicalPixelIndex(static_cast<uint16_t>(startLogical + i), count, cfg.reverseSweep),
+        indicatorColor);
+    }
+    return;
+  }
 
+  uint32_t effectiveSweepMs = scaleDurationBySpeed(g_cfg.sweepDurationMs);
+  if (fadeStartMs > 0u && effectiveSweepMs > fadeStartMs) {
+    effectiveSweepMs = fadeStartMs;
+  }
+  if (effectiveSweepMs == 0u) effectiveSweepMs = 1u;
+
+  const float progress = smoothstep(
+    static_cast<float>(pulseElapsedMs) / static_cast<float>(effectiveSweepMs));
+
+  if (g_cfg.indicatorEffect == TS_IND_EFFECT_PULSE) {
+    const uint32_t pulseColor = lerpColor(COLOR_BLACK, indicatorColor, progress);
+    for (uint16_t i = 0; i < zoneCount; ++i) {
+      strip.setPixelColor(
+        physicalPixelIndex(static_cast<uint16_t>(startLogical + i), count, cfg.reverseSweep),
+        pulseColor);
+    }
+    return;
+  }
+
+  const float head = progress * zoneCount;
   for (uint16_t i = 0; i < zoneCount; ++i) {
     const uint16_t pixel = physicalPixelIndex(
-        static_cast<uint16_t>(startLogical + i), count, cfg.reverseSweep);
-    strip.setPixelColor(pixel, lerpColor(COLOR_BLACK, COLOR_AMBER, clamp01(head - static_cast<float>(i))));
+      static_cast<uint16_t>(startLogical + i), count, cfg.reverseSweep);
+    strip.setPixelColor(pixel, lerpColor(COLOR_BLACK, indicatorColor, clamp01(head - static_cast<float>(i))));
   }
 }
 
 void setAmberSweep(Adafruit_NeoPixel &strip, const StripConfig &cfg, uint32_t pulseElapsedMs) {
-  setAmberSweepRange(strip, cfg, pulseElapsedMs, 0u, strip.numPixels());
+  setIndicatorRange(strip, cfg, indicatorNeoColor(true), pulseElapsedMs, 0u, strip.numPixels());
 }
 
-void renderStrip(Adafruit_NeoPixel &strip, const StripConfig &cfg,
+void renderStrip(Adafruit_NeoPixel &strip, const StripConfig &cfg, bool isLeft,
                  bool brake, uint32_t brakeElapsedMs,
                  bool indicatorSelected, bool indicatorPulse, uint32_t pulseElapsedMs) {
   const uint16_t count = strip.numPixels();
   if (!indicatorSelected) {
-    // No indicator on this side: brake strobe/solid red, or 50% tail light.
+    // No indicator on this side: brake strobe/solid, or configured tail light.
     if (brake) renderBrake(strip, brakeElapsedMs);
-    else fillStrip(strip, COLOR_TAIL);
+    else fillStrip(strip, tailNeoColor());
     return;
   }
 
   if (!indicatorPulse) {
-    // Indicator's OFF interval: full-strip brake red when braking, else OFF for crisp contrast.
+    // Indicator's OFF interval: full-strip brake when braking, else OFF for crisp contrast.
     if (brake) renderBrake(strip, brakeElapsedMs);
     else fillStrip(strip, COLOR_BLACK);
     return;
   }
 
+  const uint32_t indColor = indicatorNeoColor(isLeft);
   // Indicator's ON interval:
   if (!brake) {
-    setAmberSweepRange(strip, cfg, pulseElapsedMs, 0u, count);
+    setIndicatorRange(strip, cfg, indColor, pulseElapsedMs, 0u, count);
     return;
   }
 
   // Simultaneous brake + indicator: brake has priority on the inner brake zone
-  // (strobe -> solid red, never suppressed), while outer pixels sweep amber on
-  // multi-pixel strips. On 1-pixel strips, innerBrakeCount == 1 so red wins.
+  // (strobe -> solid, never suppressed), while outer pixels animate indicator on
+  // multi-pixel strips. On 1-pixel strips, innerBrakeCount == 1 so brake wins.
   const uint16_t innerBrakeCount = brakeZoneCount(count);
   const uint32_t brakeColor = currentBrakeColor(brakeElapsedMs);
   for (uint16_t i = 0; i < innerBrakeCount; ++i) {
     strip.setPixelColor(physicalPixelIndex(i, count, cfg.reverseSweep), brakeColor);
   }
   const uint16_t outerIndicatorCount = static_cast<uint16_t>(count - innerBrakeCount);
-  setAmberSweepRange(strip, cfg, pulseElapsedMs, innerBrakeCount, outerIndicatorCount);
+  setIndicatorRange(strip, cfg, indColor, pulseElapsedMs, innerBrakeCount, outerIndicatorCount);
 }
 
 // ---------------------------------------------------------------------------
@@ -511,12 +590,32 @@ void renderCometStrip(Adafruit_NeoPixel &strip, float norm) {
   const float count = static_cast<float>(strip.numPixels());
   const float head = norm * (count - 1.0f);
   const float tailWidth = COMET_TAIL_FRACTION * count;
+  const uint32_t baseColor = startupNeoColor();
 
   for (uint16_t i = 0; i < strip.numPixels(); ++i) {
     const float dist = fabsf(static_cast<float>(i) - head);
     const float intensity = clamp01(1.0f - (dist / tailWidth));
-    strip.setPixelColor(i, lerpColor(COLOR_BLACK, COLOR_RED, intensity * intensity));
+    strip.setPixelColor(i, lerpColor(COLOR_BLACK, baseColor, intensity * intensity));
   }
+}
+
+void renderCenterExpandStrip(Adafruit_NeoPixel &strip, float progress) {
+  const uint16_t n = strip.numPixels();
+  const float center = (static_cast<float>(n) - 1.0f) * 0.5f;
+  const float maxRadius = center + 0.5f;
+  const float reach = smoothstep(progress) * maxRadius;
+  const uint32_t baseColor = startupNeoColor();
+  for (uint16_t i = 0; i < n; ++i) {
+    const float dist = fabsf(static_cast<float>(i) - center);
+    const float cov = clamp01(reach - dist + 0.5f);
+    strip.setPixelColor(i, lerpColor(COLOR_BLACK, baseColor, cov));
+  }
+}
+
+void renderPulseWaveStrip(Adafruit_NeoPixel &strip, float phase) {
+  const uint32_t baseColor = startupNeoColor();
+  const float intensity = 0.5f - 0.5f * cosf(phase * 6.2831853f);
+  fillStrip(strip, lerpColor(COLOR_BLACK, baseColor, smoothstep(intensity)));
 }
 
 void renderCometFrame(float norm) {
@@ -526,9 +625,10 @@ void renderCometFrame(float norm) {
 
 void fillOutward(Adafruit_NeoPixel &strip, float t) {
   const float head = t * strip.numPixels();
+  const uint32_t baseColor = startupNeoColor();
   for (uint16_t i = 0; i < strip.numPixels(); ++i) {
     const float coverage = clamp01(head - static_cast<float>(i));
-    strip.setPixelColor(i, lerpColor(COLOR_BLACK, COLOR_RED, coverage));
+    strip.setPixelColor(i, lerpColor(COLOR_BLACK, baseColor, coverage));
   }
 }
 
@@ -538,25 +638,25 @@ void renderStartupFillFrame(float t) {
 }
 
 void renderStartupSettleFrame(float t) {
-  const uint32_t c = lerpColor(COLOR_RED, COLOR_TAIL, smoothstep(t));
+  const uint32_t c = lerpColor(startupNeoColor(), tailNeoColor(), smoothstep(t));
   fillStrip(leftStrip, c);
   fillStrip(rightStrip, c);
 }
 
-// Land on the 50% tail light no matter how the animation ended.
+// Land on the configured tail light no matter how the animation ended.
 void finishStartup() {
-  fillStrip(leftStrip, COLOR_TAIL);
-  fillStrip(rightStrip, COLOR_TAIL);
+  fillStrip(leftStrip, tailNeoColor());
+  fillStrip(rightStrip, tailNeoColor());
   presentStrips();
 }
 
 uint32_t startupPhaseDurationMs(StartupPhase phase) {
   switch (phase) {
     case StartupPhase::CometOut:
-    case StartupPhase::CometIn:   return STARTUP_COMET_MS;
-    case StartupPhase::Fill:      return STARTUP_FILL_MS;
-    case StartupPhase::Settle:    return STARTUP_SETTLE_MS;
-    case StartupPhase::Done:      return 0;
+    case StartupPhase::CometIn: return scaleDurationBySpeed(STARTUP_COMET_MS);
+    case StartupPhase::Fill: return scaleDurationBySpeed(STARTUP_FILL_MS);
+    case StartupPhase::Settle: return scaleDurationBySpeed(STARTUP_SETTLE_MS);
+    case StartupPhase::Done: return 0;
   }
   return 0;
 }
@@ -564,19 +664,59 @@ uint32_t startupPhaseDurationMs(StartupPhase phase) {
 StartupPhase startupNextPhase(StartupPhase phase) {
   switch (phase) {
     case StartupPhase::CometOut: return StartupPhase::CometIn;
-    case StartupPhase::CometIn:  return StartupPhase::Fill;
-    case StartupPhase::Fill:     return StartupPhase::Settle;
-    default:                     return StartupPhase::Done;
+    case StartupPhase::CometIn: return StartupPhase::Fill;
+    case StartupPhase::Fill: return StartupPhase::Settle;
+    default: return StartupPhase::Done;
   }
 }
 
 void renderStartupFrame(StartupPhase phase, float t) {
+  if (g_cfg.startupEffect == TS_STARTUP_EFFECT_CENTER_EXPAND) {
+    switch (phase) {
+      case StartupPhase::CometOut:
+        {
+          renderCenterExpandStrip(leftStrip, t);
+          renderCenterExpandStrip(rightStrip, t);
+          break;
+        }
+      case StartupPhase::CometIn:
+        {
+          renderCenterExpandStrip(leftStrip, 1.0f - t);
+          renderCenterExpandStrip(rightStrip, 1.0f - t);
+          break;
+        }
+      case StartupPhase::Fill:
+        {
+          renderCenterExpandStrip(leftStrip, t);
+          renderCenterExpandStrip(rightStrip, t);
+          break;
+        }
+      case StartupPhase::Settle: renderStartupSettleFrame(t); break;
+      case StartupPhase::Done: break;
+    }
+    return;
+  }
+  if (g_cfg.startupEffect == TS_STARTUP_EFFECT_PULSE_WAVE) {
+    switch (phase) {
+      case StartupPhase::CometOut:
+      case StartupPhase::CometIn:
+      case StartupPhase::Fill:
+        {
+          renderPulseWaveStrip(leftStrip, t);
+          renderPulseWaveStrip(rightStrip, t);
+          break;
+        }
+      case StartupPhase::Settle: renderStartupSettleFrame(t); break;
+      case StartupPhase::Done: break;
+    }
+    return;
+  }
   switch (phase) {
     case StartupPhase::CometOut: renderCometFrame(smoothstep(t)); break;
-    case StartupPhase::CometIn:  renderCometFrame(1.0f - smoothstep(t)); break;
-    case StartupPhase::Fill:     renderStartupFillFrame(t); break;
-    case StartupPhase::Settle:   renderStartupSettleFrame(t); break;
-    case StartupPhase::Done:     break;
+    case StartupPhase::CometIn: renderCometFrame(1.0f - smoothstep(t)); break;
+    case StartupPhase::Fill: renderStartupFillFrame(t); break;
+    case StartupPhase::Settle: renderStartupSettleFrame(t); break;
+    case StartupPhase::Done: break;
   }
 }
 
@@ -624,9 +764,12 @@ void printBrakeDiag(int rawPinLevel, bool rawActive, bool debouncedActive) {
 }
 
 void printState(const Inputs &in) {
-  Serial.print("BRAKE="); Serial.print(in.brake ? "ON" : "OFF");
-  Serial.print(" | LEFT="); Serial.print(in.left ? "ON" : "OFF");
-  Serial.print(" | RIGHT="); Serial.print(in.right ? "ON" : "OFF");
+  Serial.print("BRAKE=");
+  Serial.print(in.brake ? "ON" : "OFF");
+  Serial.print(" | LEFT=");
+  Serial.print(in.left ? "ON" : "OFF");
+  Serial.print(" | RIGHT=");
+  Serial.print(in.right ? "ON" : "OFF");
   if (in.left && in.right) Serial.println(" | MODE=HAZARD");
   else if (in.left) Serial.println(" | MODE=LEFT");
   else if (in.right) Serial.println(" | MODE=RIGHT");
@@ -660,7 +803,7 @@ void setup() {
   fillStrip(rightStrip, COLOR_BLACK);
   leftStrip.show();
   rightStrip.show();
-  leftSignature = stripSignature(leftStrip);   // the black clear is already on the wire
+  leftSignature = stripSignature(leftStrip);  // the black clear is already on the wire
   rightSignature = stripSignature(rightStrip);
 
   // Arm the non-blocking startup animation; loop() advances it from here.
@@ -684,9 +827,9 @@ void setup() {
 
   indicatorEpoch = now;
   brakeEpoch = now;
-  lastFrame = now - FRAME_INTERVAL_MS; // render the first frame immediately
+  lastFrame = now - FRAME_INTERVAL_MS;  // render the first frame immediately
 
-  const Inputs in{brakeTracker.stable, leftTracker.stable, rightTracker.stable};
+  const Inputs in{ brakeTracker.stable, leftTracker.stable, rightTracker.stable };
   printState(in);
   printBrakeDiag(initialBrakePin, initialBrakeActive, brakeTracker.stable);
 
@@ -705,7 +848,7 @@ void loop() {
   // timestamped accurately and never missed between render frames.
   const int rawBrakePin = digitalRead(Pins::BRAKE);
   const bool rawBrakeActive = (rawBrakePin == BRAKE_ACTIVE_LEVEL);
-  const bool rawLeftActive  = (digitalRead(Pins::LEFT_SWITCH) == SWITCH_ACTIVE_LEVEL);
+  const bool rawLeftActive = (digitalRead(Pins::LEFT_SWITCH) == SWITCH_ACTIVE_LEVEL);
   const bool rawRightActive = (digitalRead(Pins::RIGHT_SWITCH) == SWITCH_ACTIVE_LEVEL);
   g_brakePinHigh = (rawBrakePin == HIGH);
 
@@ -716,14 +859,14 @@ void loop() {
   }
 
   const bool brakeChanged = updateTracker(brakeTracker, rawBrakeActive, now);
-  const bool leftChanged  = updateTracker(leftTracker, rawLeftActive, now);
+  const bool leftChanged = updateTracker(leftTracker, rawLeftActive, now);
   const bool rightChanged = updateTracker(rightTracker, rawRightActive, now);
 
   if (brakeChanged) {
     ++g_brakeEdges;
     printBrakeDiag(rawBrakePin, rawBrakeActive, brakeTracker.stable);
   }
-  if (leftChanged)  ++g_leftEdges;
+  if (leftChanged) ++g_leftEdges;
   if (rightChanged) ++g_rightEdges;
 
   // Reset strobe / indicator epochs BEFORE startup handling so activations during
@@ -743,7 +886,7 @@ void loop() {
 
   const bool wasStartupRunning = (startupPhase != StartupPhase::Done);
   const bool startupDone = advanceStartupState(now, brakeTracker.stable);
-  const Inputs in{brakeTracker.stable, leftTracker.stable, rightTracker.stable};
+  const Inputs in{ brakeTracker.stable, leftTracker.stable, rightTracker.stable };
 
   if (wasStartupRunning && startupDone && (in.left || in.right) && !(leftChanged || rightChanged)) {
     indicatorEpoch = now;
@@ -762,14 +905,13 @@ void loop() {
     renderStartupFrame(startupPhase, t);
     presentStrips();
     TwinSignalBle::poll(
-        now,
-        in.brake, rawBrakeActive, g_brakePinHigh, (BRAKE_ACTIVE_LEVEL == HIGH),
-        in.left, rawLeftActive,
-        in.right, rawRightActive,
-        false, static_cast<uint8_t>(startupPhase),
-        g_brakeEdges, g_leftEdges, g_rightEdges,
-        g_cfg, applyRuntimeConfig
-    );
+      now,
+      in.brake, rawBrakeActive, g_brakePinHigh, (BRAKE_ACTIVE_LEVEL == HIGH),
+      in.left, rawLeftActive,
+      in.right, rawRightActive,
+      false, static_cast<uint8_t>(startupPhase),
+      g_brakeEdges, g_leftEdges, g_rightEdges,
+      g_cfg, applyRuntimeConfig);
     return;
   }
 
@@ -780,18 +922,17 @@ void loop() {
   const uint32_t pulseElapsed = indicatorPulse ? phase : 0;
   const uint32_t brakeElapsed = in.brake ? (now - brakeEpoch) : 0;
 
-  renderStrip(leftStrip, g_leftStripCfg, in.brake, brakeElapsed, in.left, indicatorPulse, pulseElapsed);
-  renderStrip(rightStrip, g_rightStripCfg, in.brake, brakeElapsed, in.right, indicatorPulse, pulseElapsed);
+  renderStrip(leftStrip, g_leftStripCfg, true, in.brake, brakeElapsed, in.left, indicatorPulse, pulseElapsed);
+  renderStrip(rightStrip, g_rightStripCfg, false, in.brake, brakeElapsed, in.right, indicatorPulse, pulseElapsed);
 
   presentStrips();
 
   TwinSignalBle::poll(
-      now,
-      in.brake, rawBrakeActive, g_brakePinHigh, (BRAKE_ACTIVE_LEVEL == HIGH),
-      in.left, rawLeftActive,
-      in.right, rawRightActive,
-      indicatorPulse, static_cast<uint8_t>(startupPhase),
-      g_brakeEdges, g_leftEdges, g_rightEdges,
-      g_cfg, applyRuntimeConfig
-  );
+    now,
+    in.brake, rawBrakeActive, g_brakePinHigh, (BRAKE_ACTIVE_LEVEL == HIGH),
+    in.left, rawLeftActive,
+    in.right, rawRightActive,
+    indicatorPulse, static_cast<uint8_t>(startupPhase),
+    g_brakeEdges, g_leftEdges, g_rightEdges,
+    g_cfg, applyRuntimeConfig);
 }

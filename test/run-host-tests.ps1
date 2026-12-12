@@ -64,9 +64,9 @@ if ((Build-Run 'main' @()) -ne 0) { Write-Host 'RESULT: main suite FAILED'; $ok 
 
 # --- 2. LED count boundaries: same suite, different strip sizes ------------------
 $boundaryVariants = @(
-  @{ tag = 'px1';    defines = @('TWIN_LEFT_PIXELS=1', 'TWIN_RIGHT_PIXELS=1') },
-  @{ tag = 'px7_33'; defines = @('TWIN_LEFT_PIXELS=7', 'TWIN_RIGHT_PIXELS=33') },
-  @{ tag = 'px60';   defines = @('TWIN_LEFT_PIXELS=60', 'TWIN_RIGHT_PIXELS=60') }
+  @{ tag = 'px12';    defines = @('TWIN_LEFT_PIXELS=12', 'TWIN_RIGHT_PIXELS=12') },
+  @{ tag = 'px14_22'; defines = @('TWIN_LEFT_PIXELS=14', 'TWIN_RIGHT_PIXELS=22') },
+  @{ tag = 'px24';    defines = @('TWIN_LEFT_PIXELS=24', 'TWIN_RIGHT_PIXELS=24') }
 )
 foreach ($v in $boundaryVariants) {
   if ((Build-Run $v.tag $v.defines) -ne 0) { Write-Host "RESULT: boundary variant $($v.defines -join ' ') FAILED"; $ok = $false }
@@ -103,7 +103,14 @@ if ($r.code -ne 0 -or -not (Test-Path $policyExe)) {
 # (guards against false passes when the toolchain itself is broken).
 $badConfigs = @(
   @{ defines = @('TWIN_LEFT_PIXELS=0');            why = 'zero-pixel strip' },
+  @{ defines = @('TWIN_LEFT_PIXELS=10');           why = 'below minimum 12 pixels' },
+  @{ defines = @('TWIN_LEFT_PIXELS=13');           why = 'odd pixel count rejected' },
+  @{ defines = @('TWIN_LEFT_PIXELS=26');           why = 'above maximum 24 pixels' },
   @{ defines = @('TWIN_RIGHT_PIXELS=0');           why = 'zero-pixel strip' },
+  @{ defines = @('TWIN_RIGHT_PIXELS=11');          why = 'below minimum 12 pixels' },
+  @{ defines = @('TWIN_RIGHT_PIXELS=15');          why = 'odd pixel count rejected' },
+  @{ defines = @('TWIN_RIGHT_PIXELS=25');          why = 'above maximum 24 pixels' },
+  @{ defines = @('TWIN_BRIGHTNESS=10');            why = 'below minimum safe brightness' },
   @{ defines = @('TWIN_INDICATOR_ON_MS=2000');     why = 'ON window larger than period' },
   @{ defines = @('TWIN_INDICATOR_ON_MS=0');        why = 'zero ON window' },
   @{ defines = @('TWIN_INDICATOR_FADE_MS=600');    why = 'fade not shorter than ON' },
