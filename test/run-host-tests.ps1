@@ -61,6 +61,7 @@ function Build-Run([string]$tag, [string[]]$defines) {
 
 # --- 1. main suite -------------------------------------------------------------
 if ((Build-Run 'main' @()) -ne 0) { Write-Host 'RESULT: main suite FAILED'; $ok = $false }
+if ((Build-Run 'debug_diag' @('TWINSIGNAL_DEBUG_LIGHTING=1')) -ne 0) { Write-Host 'RESULT: debug_diag suite FAILED'; $ok = $false }
 
 # --- 2. LED count boundaries: same suite, different strip sizes ------------------
 $boundaryVariants = @(

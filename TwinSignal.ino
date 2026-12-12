@@ -177,17 +177,21 @@ constexpr bool SKIP_STARTUP_ON_BRAKE = TWIN_SKIP_STARTUP_ON_BRAKE;  // holding B
 constexpr float COMET_TAIL_FRACTION = TWIN_COMET_TAIL_FRACTION;
 constexpr uint8_t BRIGHTNESS = TWIN_BRIGHTNESS;
 
+#ifndef TWINSIGNAL_DEBUG_LIGHTING
+#define TWINSIGNAL_DEBUG_LIGHTING 0
+#endif
+
 // Separate 8-bit brightness levels for running tail vs. active brake so idle
 // WS2812B output stays visibly dim while brake hits full intensity.
-constexpr uint8_t TAIL_BRIGHTNESS_LEVEL = 64u;       // 25% scale applied to g_cfg.tailColor (default 128 -> 32)
-constexpr uint8_t TAIL_MIN_RED_LEVEL = 16u;          // keeps tail lit at TWINSIGNAL_MIN_BRIGHTNESS (25)
+constexpr uint8_t TAIL_BRIGHTNESS_LEVEL = 36u;       // ~14% cap applied to g_cfg.tailColor (default 128 -> 18)
+constexpr uint8_t TAIL_MIN_RED_LEVEL = 12u;          // keeps tail lit at TWINSIGNAL_MIN_BRIGHTNESS (25)
 constexpr uint8_t BRAKE_BRIGHTNESS_LEVEL = 255u;     // 100% scale applied to g_cfg.brakeColor (default 255 -> 255)
 constexpr uint8_t BRAKE_LOW_BRIGHTNESS_LEVEL = 35u;  // strobe low phase (~14% of brake)
 
 // Palette. The sweep, strobe, tail and startup animation all derive from
 // these, so recolour everything from here.
 const uint32_t COLOR_RED = Adafruit_NeoPixel::Color(255, 0, 0);
-const uint32_t COLOR_TAIL = Adafruit_NeoPixel::Color(32, 0, 0);   // dim idle tail (128 * 64 / 255)
+const uint32_t COLOR_TAIL = Adafruit_NeoPixel::Color(18, 0, 0);   // dim idle tail (128 * 36 / 255)
 const uint32_t COLOR_AMBER = Adafruit_NeoPixel::Color(255, 105, 0);
 const uint32_t COLOR_BRAKE_LOW = Adafruit_NeoPixel::Color(35, 0, 0);  // strobe low phase
 const uint32_t COLOR_BLACK = Adafruit_NeoPixel::Color(0, 0, 0);
@@ -246,6 +250,31 @@ bool g_lastRawBrakeActive = false;
 bool g_brakePinHigh = true;
 bool g_forceStripRefresh = true;
 
+struct Inputs {
+  bool brake;
+  bool left;
+  bool right;
+};
+
+// Startup animation state machine (replaces the old blocking while(true)/delay loop).
+enum class StartupPhase : uint8_t {
+  CometOut,  // outward red comet (0 -> N-1)
+  CometIn,   // bounce comet back inward (N-1 -> 0)
+  Fill,      // smooth outward fill to 100% red
+  Settle,    // smooth settle from 100% red down to dim tail running light
+  Done
+};
+
+enum class FrameRenderer : uint8_t {
+  None = 0,
+  Startup,
+  Tail,
+  Brake,
+  Indicator,
+  IndicatorOffBlack,
+  BrakeAndIndicator
+};
+
 void applyRuntimeConfig(const TwinSignalRuntimeConfig &cfg) {
   g_leftStripCfg.pixelCount = cfg.leftPixelCount;
   g_leftStripCfg.reverseSweep = cfg.leftReverseSweep;
@@ -269,12 +298,6 @@ void applyRuntimeConfig(const TwinSignalRuntimeConfig &cfg) {
 // host test harness - works without Arduino's injected prototypes)
 // ---------------------------------------------------------------------------
 
-struct Inputs {
-  bool brake;
-  bool left;
-  bool right;
-};
-
 // Non-blocking input debounce state.
 struct InputTracker {
   bool stable;   // debounced logical state (true = input active)
@@ -291,16 +314,13 @@ uint32_t lastFrame = 0;
 uint32_t leftSignature = 0;  // content last pushed to each strip
 uint32_t rightSignature = 0;
 
-// Startup animation state machine (replaces the old blocking while(true)/delay loop).
-enum class StartupPhase : uint8_t {
-  CometOut,  // outward red comet (0 -> N-1)
-  CometIn,   // bounce comet back inward (N-1 -> 0)
-  Fill,      // smooth outward fill to 100% red
-  Settle,    // smooth settle from 100% red down to 50% running light
-  Done
-};
 StartupPhase startupPhase = StartupPhase::Done;  // setup() arms it
 uint32_t startupPhaseStart = 0;
+
+FrameRenderer g_lastLeftRenderer = FrameRenderer::None;
+FrameRenderer g_lastRightRenderer = FrameRenderer::None;
+uint32_t g_lastLightingDebugMs = 0;
+uint32_t g_lastDebugSignature = 0;
 
 // ---------------------------------------------------------------------------
 // Small helpers
@@ -560,17 +580,28 @@ void renderStrip(Adafruit_NeoPixel &strip, const StripConfig &cfg, bool isLeft,
                  bool brake, uint32_t brakeElapsedMs,
                  bool indicatorSelected, bool indicatorPulse, uint32_t pulseElapsedMs) {
   const uint16_t count = strip.numPixels();
+  FrameRenderer &rendererOut = isLeft ? g_lastLeftRenderer : g_lastRightRenderer;
   if (!indicatorSelected) {
     // No indicator on this side: brake strobe/solid, or configured tail light.
-    if (brake) renderBrake(strip, brakeElapsedMs);
-    else fillStrip(strip, tailNeoColor());
+    if (brake) {
+      renderBrake(strip, brakeElapsedMs);
+      rendererOut = FrameRenderer::Brake;
+    } else {
+      fillStrip(strip, tailNeoColor());
+      rendererOut = FrameRenderer::Tail;
+    }
     return;
   }
 
   if (!indicatorPulse) {
     // Indicator's OFF interval: full-strip brake when braking, else OFF for crisp contrast.
-    if (brake) renderBrake(strip, brakeElapsedMs);
-    else fillStrip(strip, COLOR_BLACK);
+    if (brake) {
+      renderBrake(strip, brakeElapsedMs);
+      rendererOut = FrameRenderer::Brake;
+    } else {
+      fillStrip(strip, COLOR_BLACK);
+      rendererOut = FrameRenderer::IndicatorOffBlack;
+    }
     return;
   }
 
@@ -578,6 +609,7 @@ void renderStrip(Adafruit_NeoPixel &strip, const StripConfig &cfg, bool isLeft,
   // Indicator's ON interval:
   if (!brake) {
     setIndicatorRange(strip, cfg, indColor, pulseElapsedMs, 0u, count);
+    rendererOut = FrameRenderer::Indicator;
     return;
   }
 
@@ -591,6 +623,7 @@ void renderStrip(Adafruit_NeoPixel &strip, const StripConfig &cfg, bool isLeft,
   }
   const uint16_t outerIndicatorCount = static_cast<uint16_t>(count - innerBrakeCount);
   setIndicatorRange(strip, cfg, indColor, pulseElapsedMs, innerBrakeCount, outerIndicatorCount);
+  rendererOut = FrameRenderer::BrakeAndIndicator;
 }
 
 // ---------------------------------------------------------------------------
@@ -682,6 +715,8 @@ StartupPhase startupNextPhase(StartupPhase phase) {
 }
 
 void renderStartupFrame(StartupPhase phase, float t) {
+  g_lastLeftRenderer = FrameRenderer::Startup;
+  g_lastRightRenderer = FrameRenderer::Startup;
   if (g_cfg.startupEffect == TS_STARTUP_EFFECT_CENTER_EXPAND) {
     switch (phase) {
       case StartupPhase::CometOut:
@@ -788,6 +823,112 @@ void printState(const Inputs &in) {
   else Serial.println(" | MODE=IDLE");
 }
 
+#if TWINSIGNAL_DEBUG_LIGHTING
+const char *rendererName(FrameRenderer r) {
+  switch (r) {
+    case FrameRenderer::Startup: return "STARTUP_RENDERER";
+    case FrameRenderer::Tail: return "TAIL_RENDERER";
+    case FrameRenderer::Brake: return "BRAKE_RENDERER";
+    case FrameRenderer::Indicator: return "IND_RENDERER";
+    case FrameRenderer::IndicatorOffBlack: return "IND_OFF_BLACK";
+    case FrameRenderer::BrakeAndIndicator: return "BRAKE_IND_RENDERER";
+    default: return "NONE";
+  }
+}
+
+const char *startupPhaseName(StartupPhase p) {
+  switch (p) {
+    case StartupPhase::CometOut: return "CometOut";
+    case StartupPhase::CometIn: return "CometIn";
+    case StartupPhase::Fill: return "Fill";
+    case StartupPhase::Settle: return "Settle";
+    case StartupPhase::Done: return "Done";
+  }
+  return "Unknown";
+}
+
+uint8_t scaledOutputChannel(uint8_t logicalChannel, uint8_t masterBrightness) {
+  if (masterBrightness == 255u) return logicalChannel;
+  const uint16_t b = static_cast<uint16_t>(masterBrightness) + 1u;
+  return static_cast<uint8_t>((static_cast<uint16_t>(logicalChannel) * b) >> 8);
+}
+
+void emitLightingDebugDiag(uint32_t nowMs, const Inputs &in, int rawBrakePin, bool rawBrakeActive) {
+  const uint32_t lp0 = leftStrip.getPixelColor(0);
+  const uint32_t rp0 = rightStrip.getPixelColor(0);
+  const uint32_t sig = (static_cast<uint32_t>(in.brake) << 0) |
+                       (static_cast<uint32_t>(rawBrakeActive) << 1) |
+                       (static_cast<uint32_t>(startupPhase) << 2) |
+                       (static_cast<uint32_t>(g_lastLeftRenderer) << 6) |
+                       (lp0 ^ rp0 ^ g_cfg.brightness);
+  const bool changed = (sig != g_lastDebugSignature);
+  if (!changed && (nowMs - g_lastLightingDebugMs < 1000u)) return;
+  g_lastLightingDebugMs = nowMs;
+  g_lastDebugSignature = sig;
+
+  const uint8_t lr = static_cast<uint8_t>((lp0 >> 16) & 0xFFu);
+  const uint8_t lg = static_cast<uint8_t>((lp0 >> 8) & 0xFFu);
+  const uint8_t lb = static_cast<uint8_t>(lp0 & 0xFFu);
+  const uint8_t rr = static_cast<uint8_t>((rp0 >> 16) & 0xFFu);
+  const uint8_t rg = static_cast<uint8_t>((rp0 >> 8) & 0xFFu);
+  const uint8_t rb = static_cast<uint8_t>(rp0 & 0xFFu);
+  const uint8_t hwLr = scaledOutputChannel(lr, leftStrip.getBrightness());
+  const uint8_t hwLg = scaledOutputChannel(lg, leftStrip.getBrightness());
+  const uint8_t hwLb = scaledOutputChannel(lb, leftStrip.getBrightness());
+
+  const char *stateLabel = in.brake ? ((in.left || in.right) ? "BRAKE+IND" : "BRAKE")
+                         : (in.left && in.right) ? "HAZARD"
+                         : in.left ? "LEFT"
+                         : in.right ? "RIGHT"
+                         : (startupPhase != StartupPhase::Done ? "STARTUP" : "IDLE");
+
+  Serial.print("LIGHTING_DIAG state=");
+  Serial.print(stateLabel);
+  Serial.print(" raw_gpio3=");
+  Serial.print(rawBrakePin == HIGH ? "HIGH" : "LOW");
+  Serial.print(" raw_brk=");
+  Serial.print(static_cast<uint32_t>(rawBrakeActive ? 1u : 0u));
+  Serial.print(" deb_brk=");
+  Serial.print(static_cast<uint32_t>(in.brake ? 1u : 0u));
+  Serial.print(" startup=");
+  Serial.print(startupPhaseName(startupPhase));
+  Serial.print(" anim=ind:");
+  Serial.print(static_cast<uint32_t>(g_cfg.indicatorEffect));
+  Serial.print(",brk:");
+  Serial.print(static_cast<uint32_t>(g_cfg.brakeEffect));
+  Serial.print(",start:");
+  Serial.print(static_cast<uint32_t>(g_cfg.startupEffect));
+  Serial.print(",spd:");
+  Serial.print(static_cast<uint32_t>(g_cfg.animationSpeedPct));
+  Serial.print(" sel_tail=(");
+  Serial.print(static_cast<uint32_t>(g_cfg.tailColor.r)); Serial.print(",");
+  Serial.print(static_cast<uint32_t>(g_cfg.tailColor.g)); Serial.print(",");
+  Serial.print(static_cast<uint32_t>(g_cfg.tailColor.b));
+  Serial.print(") sel_brk=(");
+  Serial.print(static_cast<uint32_t>(g_cfg.brakeColor.r)); Serial.print(",");
+  Serial.print(static_cast<uint32_t>(g_cfg.brakeColor.g)); Serial.print(",");
+  Serial.print(static_cast<uint32_t>(g_cfg.brakeColor.b));
+  Serial.print(") buf_L0=(");
+  Serial.print(static_cast<uint32_t>(lr)); Serial.print(",");
+  Serial.print(static_cast<uint32_t>(lg)); Serial.print(",");
+  Serial.print(static_cast<uint32_t>(lb));
+  Serial.print(") hw_L0=(");
+  Serial.print(static_cast<uint32_t>(hwLr)); Serial.print(",");
+  Serial.print(static_cast<uint32_t>(hwLg)); Serial.print(",");
+  Serial.print(static_cast<uint32_t>(hwLb));
+  Serial.print(") buf_R0=(");
+  Serial.print(static_cast<uint32_t>(rr)); Serial.print(",");
+  Serial.print(static_cast<uint32_t>(rg)); Serial.print(",");
+  Serial.print(static_cast<uint32_t>(rb));
+  Serial.print(") master=");
+  Serial.print(static_cast<uint32_t>(g_cfg.brightness));
+  Serial.print(" rendererL=");
+  Serial.print(rendererName(g_lastLeftRenderer));
+  Serial.print(" rendererR=");
+  Serial.println(rendererName(g_lastRightRenderer));
+}
+#endif
+
 // ---------------------------------------------------------------------------
 // Main
 // ---------------------------------------------------------------------------
@@ -844,6 +985,21 @@ void setup() {
   printState(in);
   printBrakeDiag(initialBrakePin, initialBrakeActive, brakeTracker.stable);
 
+  Serial.print("TwinSignal FW v");
+  Serial.print(static_cast<uint32_t>(TWINSIGNAL_FW_VERSION_MAJOR));
+  Serial.print(".");
+  Serial.print(static_cast<uint32_t>(TWINSIGNAL_FW_VERSION_MINOR));
+  Serial.print(".");
+  Serial.print(static_cast<uint32_t>(TWINSIGNAL_FW_VERSION_PATCH));
+  Serial.print(" (proto v");
+  Serial.print(static_cast<uint32_t>(TWINSIGNAL_BLE_PROTOCOL_MAJOR));
+  Serial.print(".");
+  Serial.print(static_cast<uint32_t>(TWINSIGNAL_BLE_PROTOCOL_MINOR));
+  Serial.print(", tail_cap=");
+  Serial.print(static_cast<uint32_t>(TAIL_BRIGHTNESS_LEVEL));
+  Serial.print(", brake_cap=");
+  Serial.print(static_cast<uint32_t>(BRAKE_BRIGHTNESS_LEVEL));
+  Serial.println(") ready.");
   Serial.println("TwinSignal brake + indicator controller ready.");
   Serial.println("Press BRAKE; switch LEFT / RIGHT on; enable both for hazards.");
   if (SKIP_STARTUP_ON_BRAKE) {
@@ -915,6 +1071,9 @@ void loop() {
     const float t = (duration == 0) ? 1.0f : clamp01(static_cast<float>(elapsed) / duration);
     renderStartupFrame(startupPhase, t);
     presentStrips();
+#if TWINSIGNAL_DEBUG_LIGHTING
+    emitLightingDebugDiag(now, in, rawBrakePin, rawBrakeActive);
+#endif
     TwinSignalBle::poll(
       now,
       in.brake, rawBrakeActive, g_brakePinHigh, (BRAKE_ACTIVE_LEVEL == HIGH),
@@ -937,6 +1096,9 @@ void loop() {
   renderStrip(rightStrip, g_rightStripCfg, false, in.brake, brakeElapsed, in.right, indicatorPulse, pulseElapsed);
 
   presentStrips();
+#if TWINSIGNAL_DEBUG_LIGHTING
+  emitLightingDebugDiag(now, in, rawBrakePin, rawBrakeActive);
+#endif
 
   TwinSignalBle::poll(
     now,
