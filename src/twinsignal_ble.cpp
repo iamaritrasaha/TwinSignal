@@ -54,6 +54,7 @@ NimBLECharacteristic* s_authProofChar = nullptr;
 NimBLECharacteristic* s_authStatusChar = nullptr;
 NimBLECharacteristic* s_authDevicesChar = nullptr;
 NimBLECharacteristic* s_lightingExtChar = nullptr;
+NimBLECharacteristic* s_previewStateChar = nullptr;
 
 std::atomic<bool> s_connected{false};
 std::atomic<uint16_t> s_connHandle{BLE_HS_CONN_HANDLE_NONE};
@@ -61,14 +62,21 @@ std::atomic<bool> s_liveSub{false};
 std::atomic<bool> s_diagSub{false};
 std::atomic<bool> s_resSub{false};
 std::atomic<bool> s_authSub{false};
+std::atomic<bool> s_previewSub{false};
+std::atomic<bool> s_previewDisconnectPending{false};
+std::atomic<bool> s_previewConnectionResetPending{false};
 
 struct QueuedCmd {
   uint8_t data[244];
   uint8_t len;
   uint16_t connHandle;
   uint32_t counter;
+  uint32_t receivedAtMs;
   uint8_t rejectionStatus;
 };
+
+TwinSignalPreviewSession s_previewSession;
+bool s_previewBrakeInputEnabled = false;
 
 portMUX_TYPE s_queueMux = portMUX_INITIALIZER_UNLOCKED;
 QueuedCmd s_cmdQueue[CMD_QUEUE_CAP];
@@ -883,7 +891,7 @@ static void publishSnapshotAndCaps(const TwinSignalRuntimeConfig& cfg) {
     TwinSignalCapabilitiesPacket caps{};
     caps.version = TWINSIGNAL_BLE_PROTOCOL_MAJOR;
     caps.hardwareFamily = TWINSIGNAL_HARDWARE_FAMILY;
-    caps.featureMask = TS_FEATURE_MASK_V3_3;
+    caps.featureMask = TS_FEATURE_MASK_V3_4;
     caps.configRevision = cfg.configRevision;
     caps.firmwareMajor = TWINSIGNAL_FW_VERSION_MAJOR;
     caps.firmwareMinor = TWINSIGNAL_FW_VERSION_MINOR;
@@ -905,14 +913,50 @@ static void publishSnapshotAndCaps(const TwinSignalRuntimeConfig& cfg) {
   }
 }
 
-static void sendResult(uint8_t opcode, uint32_t counter, uint8_t status, uint32_t rev) {
+static uint8_t previewAckPayload(uint32_t nowMs, uint8_t* out) {
+  const TwinSignalPreviewStatePacket state = twinsignalPreviewStatePacket(
+      s_previewSession, nowMs, s_previewBrakeInputEnabled);
+  out[0] = state.version;
+  out[1] = state.state;
+  out[2] = state.scenario;
+  out[3] = state.endReason;
+  out[4] = static_cast<uint8_t>(state.sequence & 0xFFu);
+  out[5] = static_cast<uint8_t>((state.sequence >> 8) & 0xFFu);
+  out[6] = state.safetyFlags;
+  out[7] = 0;
+  return 8;
+}
+
+static void publishPreviewState(uint32_t nowMs, bool notify) {
+  if (!s_previewStateChar) return;
+  const TwinSignalPreviewStatePacket state = twinsignalPreviewStatePacket(
+      s_previewSession, nowMs, s_previewBrakeInputEnabled);
+  s_previewStateChar->setValue(reinterpret_cast<const uint8_t*>(&state), sizeof(state));
+  const uint16_t conn = s_connHandle.load(std::memory_order_acquire);
+  if (notify && s_connected.load(std::memory_order_acquire) &&
+      s_previewSub.load(std::memory_order_acquire) && conn != BLE_HS_CONN_HANDLE_NONE) {
+    s_previewStateChar->notify(reinterpret_cast<const uint8_t*>(&state), sizeof(state), conn);
+  }
+}
+
+static void sendResult(
+    uint8_t opcode,
+    uint32_t counter,
+    uint8_t status,
+    uint32_t rev,
+    const uint8_t* payload = nullptr,
+    uint8_t payloadLength = 0
+) {
   TwinSignalConfigResultPacketV2 res{};
   res.version = TWINSIGNAL_BLE_PROTOCOL_MAJOR;
   res.respondedOpcode = opcode;
   res.counter = counter;
   res.status = status;
   res.activeRevision = rev;
-  res.payloadLength = 0;
+  res.payloadLength = payloadLength > sizeof(res.payload) ? sizeof(res.payload) : payloadLength;
+  if (payload != nullptr && res.payloadLength > 0) {
+    memcpy(res.payload, payload, res.payloadLength);
+  }
   if (s_resChar) {
     s_resChar->setValue(reinterpret_cast<const uint8_t*>(&res), sizeof(res));
     const uint16_t conn = s_connHandle.load(std::memory_order_acquire);
@@ -921,6 +965,16 @@ static void sendResult(uint8_t opcode, uint32_t counter, uint8_t status, uint32_
         conn != BLE_HS_CONN_HANDLE_NONE) {
       s_resChar->notify(reinterpret_cast<const uint8_t*>(&res), sizeof(res), conn);
     }
+  }
+}
+
+static void sendCommandResult(uint8_t opcode, uint32_t counter, uint8_t status, uint32_t rev, uint32_t nowMs) {
+  if (opcode == TS_OP_HARDWARE_PREVIEW) {
+    uint8_t payload[8] = {0};
+    const uint8_t payloadLength = previewAckPayload(nowMs, payload);
+    sendResult(opcode, counter, status, rev, payload, payloadLength);
+  } else {
+    sendResult(opcode, counter, status, rev);
   }
 }
 
@@ -941,6 +995,7 @@ class ServerCb : public NimBLEServerCallbacks {
     portEXIT_CRITICAL(&s_queueMux);
     s_connHandle.store(connInfo.getConnHandle(), std::memory_order_release);
     s_connected.store(true, std::memory_order_release);
+    s_previewConnectionResetPending.store(true, std::memory_order_release);
     pServer->updateConnParams(connInfo.getConnHandle(), 16, 32, 0, 200);
   }
   void onDisconnect(NimBLEServer*, NimBLEConnInfo&, int) override {
@@ -952,6 +1007,7 @@ class ServerCb : public NimBLEServerCallbacks {
 
     s_connected.store(false, std::memory_order_release);
     s_connHandle.store(BLE_HS_CONN_HANDLE_NONE, std::memory_order_release);
+    s_previewDisconnectPending.store(true, std::memory_order_release);
     s_liveSub.store(false, std::memory_order_release);
     s_diagSub.store(false, std::memory_order_release);
     s_resSub.store(false, std::memory_order_release);
@@ -1031,6 +1087,7 @@ class CmdCb : public NimBLECharacteristicCallbacks {
       memcpy(slot.data, val.data(), slot.len);
       slot.connHandle = conn;
       slot.counter = counter;
+      slot.receivedAtMs = millis();
       slot.rejectionStatus = rejectionStatus;
       s_qTail = (s_qTail + 1) % CMD_QUEUE_CAP;
       ++s_qCount;
@@ -1320,6 +1377,7 @@ SubCb s_liveCb(s_liveSub);
 SubCb s_diagCb(s_diagSub);
 SubCb s_resCb(s_resSub);
 SubCb s_authCb(s_authSub);
+SubCb s_previewStateCb(s_previewSub);
 CmdCb s_cmdCb;
 AuthChallengeCb s_authChallengeCb;
 AuthProofCb s_authProofCb;
@@ -1912,7 +1970,11 @@ static void processPendingAuth(uint32_t nowMs, const TwinSignalRuntimeConfig& cf
 
 } // namespace
 
-void begin(TwinSignalRuntimeConfig& cfg, ConfigApplyFn onConfigApplied) {
+void begin(TwinSignalRuntimeConfig& cfg, ConfigApplyFn onConfigApplied, bool brakeInputEnabled) {
+  s_previewSession = TwinSignalPreviewSession{};
+  s_previewBrakeInputEnabled = brakeInputEnabled;
+  s_previewDisconnectPending.store(false, std::memory_order_release);
+  s_previewConnectionResetPending.store(false, std::memory_order_release);
   if (s_authMux == nullptr) {
     s_authMux = xSemaphoreCreateMutex();
   }
@@ -1957,10 +2019,13 @@ void begin(TwinSignalRuntimeConfig& cfg, ConfigApplyFn onConfigApplied) {
   s_authStatusChar = svc->createCharacteristic(TWINSIGNAL_CHAR_AUTH_STATUS_UUID, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
   s_authDevicesChar = svc->createCharacteristic(TWINSIGNAL_CHAR_AUTH_DEVICES_UUID, NIMBLE_PROPERTY::READ);
   s_lightingExtChar = svc->createCharacteristic(TWINSIGNAL_CHAR_LIGHTING_EXT_UUID, NIMBLE_PROPERTY::READ);
+  s_previewStateChar = svc->createCharacteristic(
+      TWINSIGNAL_CHAR_PREVIEW_STATE_UUID, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
   if (s_authChallengeChar) s_authChallengeChar->setCallbacks(&s_authChallengeCb);
   if (s_authProofChar) s_authProofChar->setCallbacks(&s_authProofCb);
   if (s_authStatusChar) s_authStatusChar->setCallbacks(&s_authCb);
   if (s_authDevicesChar) s_authDevicesChar->setCallbacks(&s_authDevicesCb);
+  if (s_previewStateChar) s_previewStateChar->setCallbacks(&s_previewStateCb);
 
   if (s_identChar) {
     TwinSignalDeviceIdentityPacket id{};
@@ -1976,6 +2041,7 @@ void begin(TwinSignalRuntimeConfig& cfg, ConfigApplyFn onConfigApplied) {
   }
 
   publishSnapshotAndCaps(cfg);
+  publishPreviewState(millis(), false);
   svc->start();
 
   NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
@@ -1985,6 +2051,56 @@ void begin(TwinSignalRuntimeConfig& cfg, ConfigApplyFn onConfigApplied) {
   adv->start();
   s_lastAdvCheckMs = millis();
   Serial.println("TSAUTH READY");
+}
+
+void maintainPreview(
+    uint32_t nowMs,
+    bool brakeInputEnabled,
+    bool brakeActive,
+    bool leftActive,
+    bool rightActive,
+    TwinSignalRuntimeConfig& cfg,
+    ConfigApplyFn onConfigApplied
+) {
+  s_previewBrakeInputEnabled = brakeInputEnabled;
+  const bool resetForConnection = s_previewConnectionResetPending.exchange(false, std::memory_order_acq_rel);
+  const bool disconnectPending = s_previewDisconnectPending.exchange(false, std::memory_order_acq_rel);
+  bool ended = false;
+
+  if (resetForConnection && s_previewSession.state != TS_PREVIEW_INACTIVE) {
+    ended = twinsignalMaintainPreview(
+        s_previewSession, nowMs, false, brakeActive, leftActive, rightActive);
+  } else if (twinsignalMaintainPreview(
+                 s_previewSession,
+                 nowMs,
+                 s_connected.load(std::memory_order_acquire) && !disconnectPending,
+                 brakeActive,
+                 leftActive,
+                 rightActive)) {
+    ended = true;
+  }
+
+  if (resetForConnection) {
+    s_previewSession.hasSequence = false;
+    s_previewSession.lastSequence = 0;
+    if (s_previewSession.state == TS_PREVIEW_INACTIVE) {
+      s_previewSession.endReason = TS_PREVIEW_END_NONE;
+    }
+  }
+  if (ended && onConfigApplied) onConfigApplied(cfg);
+  if (ended || resetForConnection) {
+    publishPreviewState(nowMs, s_connected.load(std::memory_order_acquire));
+  }
+}
+
+bool previewSnapshot(uint32_t nowMs, PreviewSnapshot& out) {
+  if (s_previewSession.state == TS_PREVIEW_INACTIVE) return false;
+  out.state = s_previewSession.state;
+  out.scenario = s_previewSession.scenario;
+  out.endReason = s_previewSession.endReason;
+  out.elapsedMs = twinsignalPreviewElapsedMs(s_previewSession, nowMs);
+  out.config = s_previewSession.config;
+  return true;
 }
 
 void poll(
@@ -1999,12 +2115,14 @@ void poll(
     bool rightRawActive,
     bool indicatorPulse,
     uint8_t startupPhase,
+    bool brakeInputEnabled,
     uint32_t brakeEdges,
     uint32_t leftEdges,
     uint32_t rightEdges,
     TwinSignalRuntimeConfig& cfg,
     ConfigApplyFn onConfigApplied
 ) {
+  s_previewBrakeInputEnabled = brakeInputEnabled;
   refreshEnrollmentWindow(nowMs);
   pollSerialAuth(nowMs);
   processPendingAuth(nowMs, cfg);
@@ -2051,14 +2169,14 @@ void poll(
     const uint8_t* p = &item.data[TWINSIGNAL_CMD_V3_HEADER_BYTES];
 
     if (item.rejectionStatus != TS_STATUS_OK) {
-      sendResult(op, counter, item.rejectionStatus, cfg.configRevision);
+      sendCommandResult(op, counter, item.rejectionStatus, cfg.configRevision, nowMs);
       continue;
     }
 
     if (ver != TWINSIGNAL_BLE_PROTOCOL_MAJOR ||
         plen > TWINSIGNAL_CMD_V3_MAX_PAYLOAD ||
         static_cast<size_t>(TWINSIGNAL_CMD_V3_HEADER_BYTES + plen + TWINSIGNAL_AUTH_CMD_MAC_BYTES) != item.len) {
-      sendResult(op, counter, TS_STATUS_VERSION_MISMATCH, cfg.configRevision);
+      sendCommandResult(op, counter, TS_STATUS_VERSION_MISMATCH, cfg.configRevision, nowMs);
       continue;
     }
 
@@ -2076,7 +2194,7 @@ void poll(
     // both Normal and Protected modes. In Normal mode, basic configuration ops
     // remain available without a PIN session.
     if (!twinsignalAuthorizeCommand(activeAuthMode, sessionAuthorized, isOwnerSession, op)) {
-      sendResult(op, counter, TS_STATUS_UNAUTHORIZED, cfg.configRevision);
+      sendCommandResult(op, counter, TS_STATUS_UNAUTHORIZED, cfg.configRevision, nowMs);
       continue;
     }
 
@@ -2158,6 +2276,35 @@ void poll(
         if (!validateTwinSignalConfig(next)) { status = TS_STATUS_INVALID_PARAM; break; }
         cfg = next;
         changed = true;
+        break;
+      }
+      case TS_OP_HARDWARE_PREVIEW: {
+        if (plen == 0u || p[0] != TWINSIGNAL_PREVIEW_PROTOCOL_VERSION) {
+          status = plen == 0u ? TS_STATUS_INVALID_PARAM : TS_STATUS_VERSION_MISMATCH;
+          break;
+        }
+        TwinSignalPreviewCommand previewCommand{};
+        if (!twinsignalDecodePreviewCommand(p, plen, cfg, previewCommand)) {
+          status = TS_STATUS_INVALID_PARAM;
+          break;
+        }
+        bool previewConfigChanged = false;
+        bool previewStateChanged = false;
+        status = twinsignalApplyPreviewCommand(
+            s_previewSession,
+            previewCommand,
+            nowMs,
+            item.receivedAtMs,
+            brakeActive,
+            leftActive,
+            rightActive,
+            previewConfigChanged,
+            previewStateChanged
+        );
+        if (previewConfigChanged && onConfigApplied) {
+          onConfigApplied(twinsignalEffectiveRuntimeConfig(s_previewSession, cfg));
+        }
+        publishPreviewState(nowMs, previewStateChanged || status != TS_STATUS_OK);
         break;
       }
       case TS_OP_SAVE_CONFIG: {
@@ -2487,13 +2634,13 @@ void poll(
 
     if (changed) {
       ++cfg.configRevision;
-      if (onConfigApplied) onConfigApplied(cfg);
+      if (onConfigApplied) onConfigApplied(twinsignalEffectiveRuntimeConfig(s_previewSession, cfg));
       publishSnapshotAndCaps(cfg);
     } else if (s_authConfigChanged) {
       s_authConfigChanged = false;
       publishSnapshotAndCaps(cfg);
     }
-    sendResult(op, counter, status, cfg.configRevision);
+    sendCommandResult(op, counter, status, cfg.configRevision, nowMs);
   }
 
   const uint16_t conn = s_connHandle.load(std::memory_order_acquire);
@@ -2526,7 +2673,8 @@ void poll(
                          (brakePinHigh ? TS_LIVE_DIAG_BRAKE_PIN_HIGH : 0x00) |
                          (brakeActiveLevelHigh ? TS_LIVE_DIAG_BRAKE_ACTIVE_HIGH : 0x00) |
                          (leftRawActive ? TS_LIVE_DIAG_LEFT_RAW_ACTIVE : 0x00) |
-                         (rightRawActive ? TS_LIVE_DIAG_RIGHT_RAW_ACTIVE : 0x00);
+                         (rightRawActive ? TS_LIVE_DIAG_RIGHT_RAW_ACTIVE : 0x00) |
+                         ((s_previewSession.state != TS_PREVIEW_INACTIVE) ? TS_LIVE_DIAG_PREVIEW_ACTIVE : 0x00);
     if (s_liveChar) {
       s_liveChar->setValue(reinterpret_cast<const uint8_t*>(&pkt), sizeof(pkt));
       if (s_liveSub.load(std::memory_order_acquire)) {
@@ -2547,7 +2695,8 @@ void poll(
     diag.nvsSaveCount = s_nvsSaveCount;
     diag.nvsErrorCount = s_nvsErrorCount;
     diag.otaActiveSlot = activeOtaSlot();
-    diag.otaFlags = computeOtaFlags();
+    diag.otaFlags = computeOtaFlags() |
+                    ((s_previewSession.state != TS_PREVIEW_INACTIVE) ? TS_DIAG_PREVIEW_ACTIVE : 0x00);
     if (s_diagChar) {
       s_diagChar->setValue(reinterpret_cast<const uint8_t*>(&diag), sizeof(diag));
       if (s_diagSub.load(std::memory_order_acquire)) {

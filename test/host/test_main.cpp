@@ -1161,13 +1161,13 @@ static size_t buildV3CommandFrame(
 static void sc_twin_signal_v3_2_unified_auth() {
   using namespace TwinSignalSecurity;
 
-  // 1. Protocol constants: major 3 unchanged, minor bumped to 3 (v3.3 Stage 2).
+  // 1. Protocol constants: major 3 unchanged, minor 4 adds the hardware preview.
   CHECK(TWINSIGNAL_BLE_PROTOCOL_MAJOR == 3);
-  CHECK(TWINSIGNAL_BLE_PROTOCOL_MINOR == 3);
+  CHECK(TWINSIGNAL_BLE_PROTOCOL_MINOR == 4);
   CHECK(TWINSIGNAL_FW_VERSION_MAJOR == 1);
   CHECK(TWINSIGNAL_FW_VERSION_MINOR == 3);
 
-  // 2. Identity packet (the negotiation anchor, spec Section 8) reports 3.3.
+  // 2. Identity packet (the negotiation anchor, spec Section 8) reports 3.4.
   //    Fields filled exactly as TwinSignalBle::begin() fills them.
   {
     TwinSignalDeviceIdentityPacket id{};
@@ -1183,9 +1183,9 @@ static void sc_twin_signal_v3_2_unified_auth() {
     CHECK(id.productId == 0x0002);
     CHECK(id.hardwareFamily == 0x02);
     CHECK(id.protocolMajor == 3);
-    CHECK(id.protocolMinor == 3);
+    CHECK(id.protocolMinor == 4);
     CHECK(sizeof(TwinSignalDeviceIdentityPacket) == 16);
-    CHECK(sizeof(TwinSignalCapabilitiesPacket) == 20); // v3.3 keeps 20B layout
+    CHECK(sizeof(TwinSignalCapabilitiesPacket) == 20); // v3.4 keeps 20B layout
     CHECK(sizeof(TwinSignalLightingExtPacket) == 32);
   }
 
@@ -2042,7 +2042,7 @@ static void sc_twin_signal_v3_2_security_review() {
     const uint8_t capsFlags = TS_SECURITY_AUTH_REQUIRED | TS_SECURITY_OTA_OWNER_ONLY |
                               TS_SECURITY_OWNER_CLAIMED;
     CHECK((capsFlags & TS_SECURITY_OTA_OWNER_ONLY) == 0x40u);
-    CHECK(TWINSIGNAL_BLE_PROTOCOL_MINOR == 3);
+    CHECK(TWINSIGNAL_BLE_PROTOCOL_MINOR == 4);
     CHECK(TS_STATUS_VERSION_MISMATCH == 0x07);
 
     struct ClientRun { uint16_t conn; uint8_t role; bool expectOtaAllowed; };
@@ -2267,7 +2267,8 @@ static void sc_twin_signal_v3_3_migration_and_optional_auth() {
           opcode == TS_OP_SET_INDICATOR_TIME || opcode == TS_OP_SET_BRAKE_STROBE ||
           opcode == TS_OP_SET_STARTUP_OPTIONS || opcode == TS_OP_SET_RGB_CONFIG ||
           opcode == TS_OP_SET_ANIMATION_CONFIG || opcode == TS_OP_SAVE_CONFIG ||
-          opcode == TS_OP_RESTORE_DEFAULTS || opcode == TS_OP_RESTART_DEVICE;
+          opcode == TS_OP_RESTORE_DEFAULTS || opcode == TS_OP_RESTART_DEVICE ||
+          opcode == TS_OP_HARDWARE_PREVIEW;
       const bool isOwnerOnly =
           opcode == TS_OP_SET_ENROLLMENT_WIN || opcode == TS_OP_REVOKE_DEVICE ||
           opcode == TS_OP_REVOKE_OTHER_DEVICES || opcode == TS_OP_RENAME_DEVICE ||
@@ -2535,6 +2536,367 @@ static void sc_brake_input_disabled() {
   CHECK(g_delayCalls == 0);
 }
 
+static std::array<uint8_t, TWINSIGNAL_PREVIEW_COMMAND_BYTES> previewPacket(
+    uint8_t action,
+    uint8_t scenario,
+    uint16_t sequence,
+    const TwinSignalRuntimeConfig& cfg
+) {
+  std::array<uint8_t, TWINSIGNAL_PREVIEW_COMMAND_BYTES> packet{};
+  const auto put16 = [&packet](size_t offset, uint16_t value) {
+    packet[offset] = static_cast<uint8_t>(value & 0xFFu);
+    packet[offset + 1] = static_cast<uint8_t>((value >> 8) & 0xFFu);
+  };
+  packet[0] = TWINSIGNAL_PREVIEW_PROTOCOL_VERSION;
+  packet[1] = action;
+  packet[2] = scenario;
+  put16(3, sequence);
+  packet[5] = cfg.brightness;
+  put16(6, cfg.leftPixelCount);
+  put16(8, cfg.rightPixelCount);
+  packet[10] = (cfg.leftReverseSweep ? 0x01u : 0u) |
+               (cfg.rightReverseSweep ? 0x02u : 0u) |
+               (cfg.runStartupAnimation ? 0x04u : 0u);
+  put16(11, cfg.indicatorPeriodMs);
+  put16(13, cfg.indicatorOnMs);
+  put16(15, cfg.sweepDurationMs);
+  put16(17, cfg.indicatorFadeMs);
+  put16(19, cfg.brakeStrobeMs);
+  put16(21, cfg.brakeStrobeStepMs);
+  packet[23] = cfg.animationSpeedPct;
+  packet[24] = cfg.indicatorEffect;
+  packet[25] = cfg.brakeEffect;
+  packet[26] = cfg.startupEffect;
+  packet[27] = cfg.passEffect;
+  const TwinSignalRgb colors[] = {
+      cfg.tailColor, cfg.brakeColor, cfg.leftIndicatorColor,
+      cfg.rightIndicatorColor, cfg.passColor, cfg.startupColor};
+  size_t offset = 28;
+  for (const TwinSignalRgb& color : colors) {
+    packet[offset++] = color.r;
+    packet[offset++] = color.g;
+    packet[offset++] = color.b;
+  }
+  return packet;
+}
+
+static uint8_t applyPreviewPacket(
+    TwinSignalPreviewSession& session,
+    const std::array<uint8_t, TWINSIGNAL_PREVIEW_COMMAND_BYTES>& packet,
+    uint32_t now,
+    uint32_t received,
+    bool brake,
+    bool left,
+    bool right,
+    bool* configChangedOut = nullptr,
+    bool* stateChangedOut = nullptr
+) {
+  TwinSignalPreviewCommand command{};
+  const bool decoded = twinsignalDecodePreviewCommand(packet.data(), packet.size(), g_cfg, command);
+  CHECK(decoded);
+  if (!decoded) return TS_STATUS_INVALID_PARAM;
+  bool configChanged = false;
+  bool stateChanged = false;
+  const uint8_t result = twinsignalApplyPreviewCommand(
+      session, command, now, received, brake, left, right, configChanged, stateChanged);
+  if (configChangedOut != nullptr) *configChangedOut = configChanged;
+  if (stateChangedOut != nullptr) *stateChangedOut = stateChanged;
+  return result;
+}
+
+static void sc_preview_protocol_and_lifecycle() {
+  CHECK(TWINSIGNAL_BLE_PROTOCOL_MINOR == 4);
+  CHECK(TWINSIGNAL_PREVIEW_PROTOCOL_VERSION == 1u);
+  CHECK(sizeof(TwinSignalPreviewStatePacket) == 12u);
+  CHECK(twinsignalAuthorizeCommand(TS_AUTH_MODE_NORMAL, false, false, TS_OP_HARDWARE_PREVIEW));
+  CHECK(!twinsignalAuthorizeCommand(TS_AUTH_MODE_PROTECTED, false, false, TS_OP_HARDWARE_PREVIEW));
+  CHECK(twinsignalAuthorizeCommand(TS_AUTH_MODE_PROTECTED, true, false, TS_OP_HARDWARE_PREVIEW));
+
+  TwinSignalRuntimeConfig cfg = g_cfg;
+  const auto validPacket = previewPacket(TS_PREVIEW_ENTER, TS_PREVIEW_IDLE, 10u, cfg);
+  TwinSignalPreviewCommand decoded{};
+  CHECK(twinsignalDecodePreviewCommand(validPacket.data(), validPacket.size(), cfg, decoded));
+  CHECK(decoded.action == TS_PREVIEW_ENTER);
+  CHECK(decoded.scenario == TS_PREVIEW_IDLE);
+  CHECK(decoded.sequence == 10u);
+  CHECK(decoded.config.leftPixelCount == cfg.leftPixelCount);
+  CHECK(decoded.config.rightPixelCount == cfg.rightPixelCount);
+
+  CHECK(!twinsignalDecodePreviewCommand(validPacket.data(), validPacket.size() - 1u, cfg, decoded));
+  auto bad = validPacket;
+  bad[0] = 2u;
+  CHECK(!twinsignalDecodePreviewCommand(bad.data(), bad.size(), cfg, decoded));
+  bad = validPacket;
+  bad[1] = 8u;
+  CHECK(!twinsignalDecodePreviewCommand(bad.data(), bad.size(), cfg, decoded));
+  bad = validPacket;
+  bad[2] = TWINSIGNAL_PREVIEW_SCENARIO_COUNT;
+  CHECK(!twinsignalDecodePreviewCommand(bad.data(), bad.size(), cfg, decoded));
+  bad = validPacket;
+  bad[10] = 0x80u;
+  CHECK(!twinsignalDecodePreviewCommand(bad.data(), bad.size(), cfg, decoded));
+  bad = validPacket;
+  bad[5] = 0u;
+  CHECK(!twinsignalDecodePreviewCommand(bad.data(), bad.size(), cfg, decoded));
+  bad = validPacket;
+  bad[6] = 13u;
+  bad[7] = 0u;
+  CHECK(!twinsignalDecodePreviewCommand(bad.data(), bad.size(), cfg, decoded));
+
+  // Every renderer mode has a stable protocol ID (0..9) and decodes back.
+  for (uint8_t scenario = 0; scenario < TWINSIGNAL_PREVIEW_SCENARIO_COUNT; ++scenario) {
+    const auto scenarioPacket = previewPacket(TS_PREVIEW_SELECT, scenario, static_cast<uint16_t>(20u + scenario), cfg);
+    CHECK(twinsignalDecodePreviewCommand(scenarioPacket.data(), scenarioPacket.size(), cfg, decoded));
+    CHECK(decoded.scenario == scenario);
+  }
+
+  TwinSignalPreviewSession session{};
+  bool configChanged = false;
+  bool stateChanged = false;
+  CHECK(applyPreviewPacket(session, validPacket, 100u, 100u, false, false, false,
+                           &configChanged, &stateChanged) == TS_STATUS_OK);
+  CHECK(configChanged && stateChanged);
+  CHECK(session.state == TS_PREVIEW_READY);
+  CHECK(twinsignalEffectiveRuntimeConfig(session, cfg).leftPixelCount == session.config.leftPixelCount);
+  CHECK(cfg.configRevision == g_cfg.configRevision);
+  CHECK(!twinsignalMaintainPreview(session, 100u, true, false, false, false));
+
+  auto duplicate = previewPacket(TS_PREVIEW_ENTER, TS_PREVIEW_HAZARD, 10u, cfg);
+  configChanged = true;
+  stateChanged = true;
+  CHECK(applyPreviewPacket(session, duplicate, 120u, 120u, false, false, false,
+                           &configChanged, &stateChanged) == TS_STATUS_OK);
+  CHECK(!configChanged && !stateChanged);
+  CHECK(session.scenario == TS_PREVIEW_IDLE);
+
+  CHECK(applyPreviewPacket(session,
+      previewPacket(TS_PREVIEW_SELECT, TS_PREVIEW_LEFT_INDICATOR, 11u, cfg),
+      200u, 200u, false, false, false) == TS_STATUS_OK);
+  CHECK(session.state == TS_PREVIEW_READY);
+  CHECK(session.scenario == TS_PREVIEW_LEFT_INDICATOR);
+  CHECK(twinsignalPreviewElapsedMs(session, 300u) == 0u);
+
+  CHECK(applyPreviewPacket(session, previewPacket(TS_PREVIEW_PLAY, TS_PREVIEW_LEFT_INDICATOR, 12u, cfg),
+                           250u, 250u, false, false, false) == TS_STATUS_OK);
+  CHECK(session.state == TS_PREVIEW_PLAYING);
+  CHECK(twinsignalPreviewElapsedMs(session, 300u) == 50u);
+
+  CHECK(applyPreviewPacket(session, previewPacket(TS_PREVIEW_PAUSE, TS_PREVIEW_LEFT_INDICATOR, 13u, cfg),
+                           350u, 350u, false, false, false) == TS_STATUS_OK);
+  CHECK(session.state == TS_PREVIEW_PAUSED);
+  CHECK(twinsignalPreviewElapsedMs(session, 800u) == 100u);
+  CHECK(applyPreviewPacket(session,
+      previewPacket(TS_PREVIEW_SELECT, TS_PREVIEW_RIGHT_INDICATOR, 14u, cfg),
+      800u, 800u, false, false, false) == TS_STATUS_OK);
+  CHECK(session.state == TS_PREVIEW_PAUSED);
+  CHECK(session.scenario == TS_PREVIEW_RIGHT_INDICATOR);
+  CHECK(twinsignalPreviewElapsedMs(session, 800u) == 0u);
+  CHECK(applyPreviewPacket(session, previewPacket(TS_PREVIEW_PLAY, TS_PREVIEW_RIGHT_INDICATOR, 15u, cfg),
+                           800u, 800u, false, false, false) == TS_STATUS_OK);
+  CHECK(session.state == TS_PREVIEW_PLAYING);
+  CHECK(twinsignalPreviewElapsedMs(session, 850u) == 50u);
+  CHECK(applyPreviewPacket(session, previewPacket(TS_PREVIEW_REPLAY, TS_PREVIEW_RIGHT_INDICATOR, 16u, cfg),
+                           900u, 900u, false, false, false) == TS_STATUS_OK);
+  CHECK(twinsignalPreviewElapsedMs(session, 900u) == 0u);
+
+  TwinSignalRuntimeConfig changedCfg = cfg;
+  changedCfg.brightness = cfg.brightness > TWINSIGNAL_MIN_BRIGHTNESS
+      ? static_cast<uint8_t>(cfg.brightness - 1u) : cfg.brightness;
+  CHECK(applyPreviewPacket(session,
+      previewPacket(TS_PREVIEW_SELECT, TS_PREVIEW_BRAKE_HAZARD, 17u, changedCfg),
+      1000u, 1000u, false, false, false, &configChanged, &stateChanged) == TS_STATUS_OK);
+  CHECK(configChanged && stateChanged);
+  CHECK(session.scenario == TS_PREVIEW_BRAKE_HAZARD);
+  CHECK(session.state == TS_PREVIEW_PLAYING);
+  CHECK(twinsignalPreviewElapsedMs(session, 1050u) == 50u);
+  CHECK(session.config.brightness == changedCfg.brightness);
+  CHECK(applyPreviewPacket(session,
+      previewPacket(TS_PREVIEW_UPDATE, TS_PREVIEW_BRAKE_HAZARD, 18u, cfg),
+      1010u, 1010u, false, false, false, &configChanged, &stateChanged) == TS_STATUS_OK);
+  CHECK(configChanged && stateChanged);
+  CHECK(session.config.brightness == cfg.brightness);
+  CHECK(cfg.configRevision == g_cfg.configRevision);
+  CHECK(applyPreviewPacket(session,
+      previewPacket(TS_PREVIEW_KEEPALIVE, TS_PREVIEW_BRAKE_HAZARD, 19u, cfg),
+      1020u, 1020u, false, false, false, &configChanged, &stateChanged) == TS_STATUS_OK);
+  CHECK(!configChanged && !stateChanged);
+  CHECK(applyPreviewPacket(session,
+      previewPacket(TS_PREVIEW_SELECT, TS_PREVIEW_IDLE, 18u, cfg),
+      1030u, 1030u, false, false, false) == TS_STATUS_REPLAY);
+
+  CHECK(applyPreviewPacket(session, previewPacket(TS_PREVIEW_EXIT, TS_PREVIEW_IDLE, 20u, cfg),
+                           1100u, 1100u, false, false, false, &configChanged, &stateChanged) == TS_STATUS_OK);
+  CHECK(session.state == TS_PREVIEW_INACTIVE);
+  CHECK(session.endReason == TS_PREVIEW_END_USER_EXIT);
+  CHECK(configChanged && stateChanged);
+  CHECK(&twinsignalEffectiveRuntimeConfig(session, cfg) == &cfg);
+  CHECK(applyPreviewPacket(session, previewPacket(TS_PREVIEW_ENTER, TS_PREVIEW_IDLE, 21u, cfg),
+                           1200u, 1100u, false, false, false) == TS_STATUS_REPLAY);
+  CHECK(applyPreviewPacket(session, previewPacket(TS_PREVIEW_ENTER, TS_PREVIEW_IDLE, 22u, cfg),
+                           1201u, 1201u, false, false, false) == TS_STATUS_OK);
+
+  TwinSignalPreviewSession wrap{};
+  wrap.hasSequence = true;
+  wrap.lastSequence = 0xFFFFu;
+  CHECK(twinsignalPreviewAcceptSequence(wrap, 0u) == TS_PREVIEW_SEQUENCE_NEW);
+  CHECK(twinsignalPreviewAcceptSequence(wrap, 0u) == TS_PREVIEW_SEQUENCE_DUPLICATE);
+  CHECK(twinsignalPreviewAcceptSequence(wrap, 0xFFFFu) == TS_PREVIEW_SEQUENCE_STALE);
+
+  const TwinSignalPreviewStatePacket disabledSafety = twinsignalPreviewStatePacket(session, 1202u, false);
+  const TwinSignalPreviewStatePacket enabledSafety = twinsignalPreviewStatePacket(session, 1202u, true);
+  CHECK(disabledSafety.safetyFlags == 0u);
+  CHECK(enabledSafety.safetyFlags == (TS_PREVIEW_BRAKE_INPUT_ENABLED | TS_PREVIEW_BRAKE_ROAD_READY));
+
+  // Actual vehicle inputs always terminate preview, with brake then hazard then side priority.
+  const auto expectOverride = [&cfg](bool brake, bool left, bool right, uint8_t reason) {
+    TwinSignalPreviewSession active{};
+    CHECK(applyPreviewPacket(active,
+        previewPacket(TS_PREVIEW_ENTER, TS_PREVIEW_HAZARD, 1u, cfg),
+        2000u, 2000u, false, false, false) == TS_STATUS_OK);
+    CHECK(twinsignalMaintainPreview(active, 2001u, true, brake, left, right));
+    CHECK(active.state == TS_PREVIEW_INACTIVE);
+    CHECK(active.endReason == reason);
+  };
+  expectOverride(true, false, false, TS_PREVIEW_END_BRAKE_OVERRIDE);
+  expectOverride(false, true, true, TS_PREVIEW_END_HAZARD_OVERRIDE);
+  expectOverride(false, true, false, TS_PREVIEW_END_LEFT_OVERRIDE);
+  expectOverride(false, false, true, TS_PREVIEW_END_RIGHT_OVERRIDE);
+
+  TwinSignalPreviewSession disconnected{};
+  CHECK(applyPreviewPacket(disconnected,
+      previewPacket(TS_PREVIEW_ENTER, TS_PREVIEW_IDLE, 1u, cfg),
+      3000u, 3000u, false, false, false) == TS_STATUS_OK);
+  CHECK(twinsignalMaintainPreview(disconnected, 3001u, false, false, false, false));
+  CHECK(disconnected.endReason == TS_PREVIEW_END_DISCONNECT);
+
+  TwinSignalPreviewSession timeout{};
+  CHECK(applyPreviewPacket(timeout,
+      previewPacket(TS_PREVIEW_ENTER, TS_PREVIEW_IDLE, 1u, cfg),
+      4000u, 4000u, false, false, false) == TS_STATUS_OK);
+  CHECK(!twinsignalMaintainPreview(timeout, 4000u + TWINSIGNAL_PREVIEW_TIMEOUT_MS - 1u,
+                                    true, false, false, false));
+  CHECK(twinsignalMaintainPreview(timeout, 4000u + TWINSIGNAL_PREVIEW_TIMEOUT_MS,
+                                  true, false, false, false));
+  CHECK(timeout.endReason == TS_PREVIEW_END_TIMEOUT);
+}
+
+static void sc_preview_renderer_and_recovery() {
+  TwinSignalRuntimeConfig cfg = g_cfg;
+  cfg.leftPixelCount = static_cast<uint16_t>(leftStrip.numPixels());
+  cfg.rightPixelCount = static_cast<uint16_t>(rightStrip.numPixels());
+  cfg.brightness = 100u;
+  cfg.indicatorPeriodMs = 1000u;
+  cfg.indicatorOnMs = 500u;
+  cfg.sweepDurationMs = 260u;
+  cfg.indicatorFadeMs = 80u;
+  cfg.brakeStrobeMs = 360u;
+  cfg.brakeStrobeStepMs = 60u;
+  cfg.animationSpeedPct = 100u;
+  cfg.indicatorEffect = TS_IND_EFFECT_SOLID;
+  cfg.brakeEffect = TS_BRAKE_EFFECT_SOLID;
+  cfg.startupEffect = TS_STARTUP_EFFECT_COMET_FILL;
+  cfg.passEffect = TS_PASS_EFFECT_DOUBLE_FLASH;
+  cfg.runStartupAnimation = true;
+  cfg.tailColor = TwinSignalRgb{100u, 30u, 10u};
+  cfg.brakeColor = TwinSignalRgb{220u, 0u, 0u};
+  cfg.leftIndicatorColor = TwinSignalRgb{0u, 210u, 10u};
+  cfg.rightIndicatorColor = TwinSignalRgb{0u, 10u, 220u};
+  cfg.passColor = TwinSignalRgb{0u, 220u, 220u};
+  cfg.startupColor = TwinSignalRgb{220u, 0u, 220u};
+  CHECK(leftStrip.numPixels() == cfg.leftPixelCount);
+  CHECK(rightStrip.numPixels() == cfg.rightPixelCount);
+  const uint32_t tail = previewTailColor(cfg);
+  const uint32_t brake = toNeoColor(cfg.brakeColor);
+  const uint32_t leftInd = toNeoColor(cfg.leftIndicatorColor);
+  const uint32_t rightInd = toNeoColor(cfg.rightIndicatorColor);
+  const uint32_t pass = toNeoColor(cfg.passColor);
+
+  renderPreviewFrame(cfg, TS_PREVIEW_IDLE, 0u);
+  CHECK(g_lastLeftRenderer == FrameRenderer::Preview && g_lastRightRenderer == FrameRenderer::Preview);
+  CHECK(allPixelsAre(leftStrip, tail) && allPixelsAre(rightStrip, tail));
+
+  renderPreviewFrame(cfg, TS_PREVIEW_LEFT_INDICATOR, 100u);
+  CHECK(allPixelsAre(leftStrip, leftInd));
+  CHECK(allPixelsAre(rightStrip, tail));
+  renderPreviewFrame(cfg, TS_PREVIEW_RIGHT_INDICATOR, 100u);
+  CHECK(allPixelsAre(leftStrip, tail));
+  CHECK(allPixelsAre(rightStrip, rightInd));
+  renderPreviewFrame(cfg, TS_PREVIEW_HAZARD, 100u);
+  CHECK(allPixelsAre(leftStrip, leftInd) && allPixelsAre(rightStrip, rightInd));
+
+  renderPreviewFrame(cfg, TS_PREVIEW_BRAKE, 0u);
+  CHECK(allPixelsAre(leftStrip, brake) && allPixelsAre(rightStrip, brake));
+  renderPreviewFrame(cfg, TS_PREVIEW_BRAKE_LEFT, 100u);
+  const uint16_t leftBrakeZone = brakeZoneCount(leftStrip.numPixels());
+  for (uint16_t i = 0; i < leftStrip.numPixels(); ++i) {
+    const uint16_t logical = cfg.leftReverseSweep
+        ? static_cast<uint16_t>(leftStrip.numPixels() - 1u - i) : i;
+    CHECK(leftStrip.getPixelColor(logical) == (i < leftBrakeZone ? brake : leftInd));
+  }
+  CHECK(allPixelsAre(rightStrip, brake));
+  renderPreviewFrame(cfg, TS_PREVIEW_BRAKE_RIGHT, 100u);
+  CHECK(allPixelsAre(leftStrip, brake));
+  const uint16_t rightBrakeZone = brakeZoneCount(rightStrip.numPixels());
+  for (uint16_t i = 0; i < rightStrip.numPixels(); ++i) {
+    const uint16_t logical = cfg.rightReverseSweep
+        ? static_cast<uint16_t>(rightStrip.numPixels() - 1u - i) : i;
+    CHECK(rightStrip.getPixelColor(logical) == (i < rightBrakeZone ? brake : rightInd));
+  }
+  renderPreviewFrame(cfg, TS_PREVIEW_BRAKE_HAZARD, 100u);
+  for (uint16_t i = 0; i < leftStrip.numPixels(); ++i) {
+    const uint16_t logical = cfg.leftReverseSweep
+        ? static_cast<uint16_t>(leftStrip.numPixels() - 1u - i) : i;
+    CHECK(leftStrip.getPixelColor(logical) == (i < brakeZoneCount(leftStrip.numPixels()) ? brake : leftInd));
+  }
+  for (uint16_t i = 0; i < rightStrip.numPixels(); ++i) {
+    const uint16_t logical = cfg.rightReverseSweep
+        ? static_cast<uint16_t>(rightStrip.numPixels() - 1u - i) : i;
+    CHECK(rightStrip.getPixelColor(logical) == (i < brakeZoneCount(rightStrip.numPixels()) ? brake : rightInd));
+  }
+
+  renderPreviewFrame(cfg, TS_PREVIEW_PASS, 100u);
+  CHECK(allPixelsAre(leftStrip, pass) && allPixelsAre(rightStrip, pass));
+  renderPreviewFrame(cfg, TS_PREVIEW_STARTUP, 100u);
+  CHECK(g_lastLeftRenderer == FrameRenderer::Preview && g_lastRightRenderer == FrameRenderer::Preview);
+  CHECK(!allPixelsAre(leftStrip, tail));
+  cfg.runStartupAnimation = false;
+  renderPreviewFrame(cfg, TS_PREVIEW_STARTUP, 100u);
+  CHECK(allPixelsAre(leftStrip, tail) && allPixelsAre(rightStrip, tail));
+
+  cfg.runStartupAnimation = true;
+  cfg.indicatorEffect = TS_IND_EFFECT_PULSE;
+  renderPreviewFrame(cfg, TS_PREVIEW_LEFT_INDICATOR, 420u);
+  CHECK(leftStrip.getPixelColor(0) == leftInd);
+  renderPreviewFrame(cfg, TS_PREVIEW_LEFT_INDICATOR, 499u);
+  CHECK(leftStrip.getPixelColor(0) == COLOR_BLACK);
+  renderPreviewFrame(cfg, TS_PREVIEW_LEFT_INDICATOR, 500u);
+  CHECK(allPixelsAre(leftStrip, COLOR_BLACK));
+
+  cfg.brakeEffect = TS_BRAKE_EFFECT_STROBE_SOLID;
+  renderPreviewFrame(cfg, TS_PREVIEW_BRAKE, 60u);
+  const uint32_t lowBrake = scaledColor(cfg.brakeColor, BRAKE_LOW_BRIGHTNESS_LEVEL, 255u);
+  CHECK(allPixelsAre(leftStrip, lowBrake) && allPixelsAre(rightStrip, lowBrake));
+  renderPreviewFrame(cfg, TS_PREVIEW_BRAKE, 360u);
+  CHECK(allPixelsAre(leftStrip, brake) && allPixelsAre(rightStrip, brake));
+
+  // Preview brightness follows the existing master brightness scaler.
+  leftStrip.setBrightness(cfg.brightness);
+  renderPreviewFrame(cfg, TS_PREVIEW_BRAKE, 400u);
+  presentStrips();
+  CHECK(leftStrip.getBrightness() == 100u);
+  CHECK(effectiveRed(leftStrip, 0u) == static_cast<uint16_t>((220u * 101u) >> 8));
+  const int txBeforeSameFrame = txCount(static_cast<uint8_t>(leftStrip.pinNumber()));
+  renderPreviewFrame(cfg, TS_PREVIEW_BRAKE, 400u);
+  presentStrips();
+  CHECK(txCount(static_cast<uint8_t>(leftStrip.pinNumber())) == txBeforeSameFrame);
+
+  // A terminated preview returns to stored-config idle rendering.
+  renderStrip(leftStrip, g_leftStripCfg, true, false, 0u, false, false, 0u);
+  renderStrip(rightStrip, g_rightStripCfg, false, false, 0u, false, false, 0u);
+  CHECK(g_lastLeftRenderer == FrameRenderer::Tail && g_lastRightRenderer == FrameRenderer::Tail);
+  CHECK(allPixelsAre(leftStrip, COLOR_TAIL) && allPixelsAre(rightStrip, COLOR_TAIL));
+}
+
 int main() {
   std::printf("TwinSignal host tests (pixels: left=%d right=%d, startup=%d, brk_en=%d)\n",
               static_cast<int>(LEFT_STRIP_CONFIG.pixelCount),
@@ -2558,6 +2920,8 @@ int main() {
   runScenario("TwinSignal configuration range and zero-sweep validation", sc_twin_signal_config_validation);
   runScenario("TwinSignal v3.3 NVS migration & optional auth permission matrix", sc_twin_signal_v3_3_migration_and_optional_auth);
   runScenario("TwinSignal v3.3 custom RGB, animation speed & effect rendering", sc_twin_signal_v3_3_rgb_and_effects);
+  runScenario("TwinSignal v3.4 preview protocol, transitions, authorization, timeout and input arbitration", sc_preview_protocol_and_lifecycle);
+  runScenario("TwinSignal preview renderer scenarios, color, brightness, timing and idle recovery", sc_preview_renderer_and_recovery);
   if (RUN_STARTUP_ANIMATION) {
     runScenario("TwinSignal idle vs brake RGB brightness and state transitions", sc_idle_vs_brake_rgb_brightness);
   }
