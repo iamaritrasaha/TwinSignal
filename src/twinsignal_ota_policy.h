@@ -47,4 +47,18 @@ inline SignatureMode classifyTrailer(uint8_t flags, uint16_t sigLen,
   return sigLen == 64 ? SignatureMode::Signed : SignatureMode::Malformed;
 }
 
+#ifndef TWINSIGNAL_ALLOW_UNSIGNED_OTA
+#define TWINSIGNAL_ALLOW_UNSIGNED_OTA 0
+#endif
+
+// Unsigned OTA images are rejected in production builds unless explicitly enabled
+// at compile time for local bench testing.
+inline bool isSignatureModeAllowed(SignatureMode mode) {
+  if (mode == SignatureMode::Signed) return true;
+#if TWINSIGNAL_ALLOW_UNSIGNED_OTA != 0
+  if (mode == SignatureMode::Unsigned) return true;
+#endif
+  return false;
+}
+
 } // namespace twinsignal_ota

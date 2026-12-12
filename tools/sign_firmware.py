@@ -23,8 +23,11 @@ from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 TRAILER_MAGIC = b"TSOT" # TwinSignal OTA
 TRAILER_VERSION = 1
 TRAILER_SIZE = 76 # 4 magic + 1 ver + 1 flags + 4 crc32 + 2 sig_len + 64 sig
+MAX_SLOT_SIZE = 0x140000 # 1,280 KiB OTA slot
+MIN_IMAGE_SIZE = 65536 # Minimum valid ESP32-C3 application image size
 ESP_IMAGE_HEADER_MAGIC = 0xE9 # Espressif standard image header magic byte
-ESP32C3_CHIP_ID = 0x05 # ESP image header chip id byte (offset 12)
+ESP32C3_CHIP_ID_BYTES = bytes((0x05, 0x00)) # Little-endian ESP32-C3 chip id (offset 12..14)
+ESP_APP_DESC_MAGIC = b"\x32\x54\xcd\xab" # Little-endian esp_app_desc_t magic (offset 32..36)
 
 # Signature mode flags (byte 5 of the trailer):
 #   0x00: signed (ECDSA P-256 over SHA-256, sigLen 64)
@@ -58,6 +61,7 @@ def generate_key(key_path: str, public_header_path: str = None):
 
     with open(key_path, "wb") as f:
         f.write(pem_data)
+    os.chmod(key_path, 0o600)
     print(f"Private signing key written to: {key_path}")
     print("CRITICAL: Keep this private key strictly outside git and secure.")
 
@@ -89,6 +93,42 @@ def generate_key(key_path: str, public_header_path: str = None):
         print("\nC Header Snippet:")
         print(header_content)
 
+def _validate_esp_image(image_data: bytes):
+    max_app_size = MAX_SLOT_SIZE - TRAILER_SIZE
+    if not (MIN_IMAGE_SIZE <= len(image_data) <= max_app_size):
+        print(
+            f"Error: Application image size {len(image_data)} bytes is outside valid bounds "
+            f"[{MIN_IMAGE_SIZE}, {max_app_size}].",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    if image_data[0] != ESP_IMAGE_HEADER_MAGIC:
+        print(
+            f"Error: Invalid binary magic byte 0x{image_data[0]:02X}. "
+            f"Expected 0x{ESP_IMAGE_HEADER_MAGIC:02X} (ESP32 image header).",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    if image_data[12:14] != ESP32C3_CHIP_ID_BYTES:
+        chip_id = int.from_bytes(image_data[12:14], "little")
+        print(
+            f"Error: Image header chip id 0x{chip_id:04X} is not ESP32-C3 (0x0005). "
+            f"Refusing a package the device would reject.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    if image_data[32:36] != ESP_APP_DESC_MAGIC:
+        print(
+            f"Error: Unexpected esp_app_desc_t magic {image_data[32:36].hex()} at offset 32..36. "
+            f"Expected {ESP_APP_DESC_MAGIC.hex()}.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+
 def sign_binary(key_path: str, input_bin: str, output_bin: str, unsigned: bool = False):
     if not unsigned and not key_path:
         print("Error: --key is required unless --unsigned is given.", file=sys.stderr)
@@ -104,21 +144,16 @@ def sign_binary(key_path: str, input_bin: str, output_bin: str, unsigned: bool =
     if not unsigned:
         with open(key_path, "rb") as f:
             private_key = serialization.load_pem_private_key(f.read(), password=None)
+        if not isinstance(private_key, ec.EllipticCurvePrivateKey) or not isinstance(
+            private_key.curve, ec.SECP256R1
+        ):
+            print("Error: Signing key must be a NIST P-256 (secp256r1) ECDSA private key.", file=sys.stderr)
+            sys.exit(1)
 
     with open(input_bin, "rb") as f:
         image_data = f.read()
 
-    # Safety: enforce Espressif ESP_IMAGE_HEADER_MAGIC (0xE9)
-    if len(image_data) < 1 or image_data[0] != ESP_IMAGE_HEADER_MAGIC:
-        magic_val = image_data[0] if image_data else 0
-        print(f"Error: Invalid binary magic byte 0x{magic_val:02X}. Expected 0x{ESP_IMAGE_HEADER_MAGIC:02X} (ESP32 image header).", file=sys.stderr)
-        sys.exit(1)
-
-    # Safety: enforce the ESP32-C3 chip id in the image header (offset 12).
-    if len(image_data) >= 13 and image_data[12] != ESP32C3_CHIP_ID:
-        print(f"Error: Image header chip id 0x{image_data[12]:02X} is not ESP32-C3 (0x{ESP32C3_CHIP_ID:02X}). "
-              f"Refusing to build a package the device would reject.", file=sys.stderr)
-        sys.exit(1)
+    _validate_esp_image(image_data)
 
     # Compute CRC32
     crc32_val = zlib.crc32(image_data) & 0xFFFFFFFF
@@ -157,6 +192,11 @@ def sign_binary(key_path: str, input_bin: str, output_bin: str, unsigned: bool =
 
     if unsigned:
         print("=== Unsigned Package Built (TSOT flags 0x01) ===")
+        print(
+            "WARNING: Production firmware rejects unsigned OTA packages unless compiled "
+            "with -DTWINSIGNAL_ALLOW_UNSIGNED_OTA=1.",
+            file=sys.stderr,
+        )
         print(f"Payload Size   : {len(image_data)} bytes")
         print(f"Total Package  : {len(signed_data)} bytes (includes {TRAILER_SIZE}-byte TSOT trailer)")
         print(f"CRC32          : 0x{crc32_val:08X}")
@@ -175,18 +215,53 @@ def sign_binary(key_path: str, input_bin: str, output_bin: str, unsigned: bool =
 def load_verify_public_key(pubkey_input: str):
     # Load public key (supports public key PEM, private key PEM from which public key is extracted, or raw hex)
     if os.path.exists(pubkey_input):
+        if os.path.isdir(pubkey_input):
+            print(f"Error: Public key path is a directory: '{pubkey_input}'.", file=sys.stderr)
+            sys.exit(1)
         with open(pubkey_input, "rb") as f:
             data = f.read()
+        try:
             if b"BEGIN PUBLIC KEY" in data:
                 return serialization.load_pem_public_key(data)
-            elif b"BEGIN PRIVATE KEY" in data or b"BEGIN EC PRIVATE KEY" in data:
+            if b"BEGIN PRIVATE KEY" in data or b"BEGIN EC PRIVATE KEY" in data:
                 priv = serialization.load_pem_private_key(data, password=None)
                 return priv.public_key()
-            else:
-                return ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), data)
-    # Try raw hex (65 bytes uncompressed: 130 hex chars)
-    raw_bytes = bytes.fromhex(pubkey_input.strip())
-    return ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), raw_bytes)
+            return ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), data)
+        except Exception as exc:
+            print(f"Error: Failed to parse public key file '{pubkey_input}': {exc}", file=sys.stderr)
+            sys.exit(1)
+
+    looks_like_path = (
+        any(sep in pubkey_input for sep in ("/", "\\"))
+        or pubkey_input.startswith((".", "~"))
+        or os.path.splitext(pubkey_input)[1].lower() in (".pem", ".pub", ".key", ".der", ".crt", ".txt")
+    )
+    if looks_like_path:
+        print(f"Error: Public key file not found at '{pubkey_input}'.", file=sys.stderr)
+        sys.exit(1)
+
+    candidate = pubkey_input.strip()
+    try:
+        raw_bytes = bytes.fromhex(candidate)
+    except ValueError:
+        print(
+            f"Error: Invalid public key '{pubkey_input}': not an existing file path and not a valid hex string.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    if len(raw_bytes) != 65:
+        print(
+            f"Error: Invalid raw public key hex length ({len(raw_bytes)} bytes / {len(candidate)} hex chars); "
+            "expected 65-byte uncompressed SEC1 P-256 point (130 hex chars).",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    try:
+        return ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), raw_bytes)
+    except ValueError as exc:
+        print(f"Error: Invalid SEC1 P-256 public key point: {exc}", file=sys.stderr)
+        sys.exit(1)
 
 def verify_binary(pubkey_input: str, input_bin: str):
     if not os.path.exists(input_bin):
@@ -217,14 +292,8 @@ def verify_binary(pubkey_input: str, input_bin: str):
         print(f"Error: Unsupported trailer flags: 0x{flags:02X}. Expected 0x00 (signed) or 0x01 (unsigned).", file=sys.stderr)
         sys.exit(1)
 
-    # Verify ESP32 image header magic and the ESP32-C3 chip id
-    if len(image_data) < 1 or image_data[0] != ESP_IMAGE_HEADER_MAGIC:
-        magic_val = image_data[0] if image_data else 0
-        print(f"Error: Invalid binary magic byte 0x{magic_val:02X}. Expected 0x{ESP_IMAGE_HEADER_MAGIC:02X} (ESP32 image header).", file=sys.stderr)
-        sys.exit(1)
-    if len(image_data) >= 13 and image_data[12] != ESP32C3_CHIP_ID:
-        print(f"Error: Image header chip id 0x{image_data[12]:02X} is not ESP32-C3 (0x{ESP32C3_CHIP_ID:02X}).", file=sys.stderr)
-        sys.exit(1)
+    # Verify ESP32 image bounds, header magic, ESP32-C3 chip id, and app descriptor magic
+    _validate_esp_image(image_data)
 
     # Verify CRC32 (applies to signed and unsigned packages alike)
     crc32_actual = zlib.crc32(image_data) & 0xFFFFFFFF

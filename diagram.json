@@ -4,8 +4,8 @@
   "editor": "wokwi",
   "parts": [
     { "type": "board-aitewinrobot-esp32c3-supermini", "id": "esp", "top": -55, "left": 40, "attrs": {} },
-    { "type": "wokwi-led-strip", "id": "leftStrip", "top": -180, "left": 310, "attrs": { "pixels": "20", "pixelShape": "square" } },
-    { "type": "wokwi-led-strip", "id": "rightStrip", "top": -80, "left": 310, "attrs": { "pixels": "20", "pixelShape": "square" } },
+    { "type": "wokwi-led-strip", "id": "leftStrip", "top": -180, "left": 310, "attrs": { "pixels": "12", "pixelShape": "square" } },
+    { "type": "wokwi-led-strip", "id": "rightStrip", "top": -80, "left": 310, "attrs": { "pixels": "12", "pixelShape": "square" } },
     { "type": "wokwi-pushbutton", "id": "brake", "top": 175, "left": 70, "attrs": { "color": "red", "label": "BRAKE", "key": "B", "bounce": "0" } },
     { "type": "wokwi-slide-switch", "id": "leftSwitch", "top": 155, "left": 270, "attrs": { "value": "", "bounce": "0" } },
     { "type": "wokwi-slide-switch", "id": "rightSwitch", "top": 235, "left": 270, "attrs": { "value": "", "bounce": "0" } },

@@ -16,13 +16,13 @@
 //   9. Simultaneous input changes            (sc_simultaneous_changes)
 //  10. Startup animation interruption        (sc_startup_interrupt / sc_startup_completes)
 //  11. Invalid configuration values          (compile-fail cases in run-host-tests.ps1)
-//  12. LED count boundaries                  (variant builds 1/1, 7/33, 60/60 px)
+//  12. LED count boundaries                  (variant builds 12..24 px)
 //  plus: polarity-derived pin modes, non-blocking operation (no delay()),
 //        transmission dedup, brightness/config refresh, dual-zone brake priority,
 //        raw vs debounced brake diagnostics, RUN_STARTUP_ANIMATION=false boot path,
-//        and Protocol v3 PBKDF2/throttle/device-table/HMAC-session security tests,
-//        plus Protocol v3.2 unified-auth alignment (owner-gated OTA write path,
-//        TS_SECURITY_OTA_OWNER_ONLY capability bit, protocol minor 3.2 identity,
+//        and Protocol v3 PBKDF2/throttle/device-table/HMAC session security tests,
+//        plus Protocol v3.2/v3.4 unified-auth alignment (owner-gated OTA write path,
+//        TS_SECURITY_OTA_OWNER_ONLY capability bit, hardware preview,
 //        unsupported-version VERSION_MISMATCH handling), plus the v3.2 security
 //        review suite (malformed/boundary-length frames, per-product header
 //        layout lock, auth-proof shape dispatch, wrong-owner/wrong-device/
@@ -160,9 +160,9 @@ static void resetFixture() {
   g_lastRawBrakeActive = false;
   g_brakePinHigh = (BRAKE_IDLE == HIGH);
   g_forceStripRefresh = true;
-  brakeTracker = InputTracker{false, false, 0};
-  leftTracker = InputTracker{false, false, 0};
-  rightTracker = InputTracker{false, false, 0};
+  brakeTracker = InputTracker{false, false, 0, 0, 0};
+  leftTracker = InputTracker{false, false, 0, 0, 0};
+  rightTracker = InputTracker{false, false, 0, 0, 0};
   indicatorEpoch = 0;
   brakeEpoch = 0;
   lastFrame = 0;
@@ -2262,13 +2262,14 @@ static void sc_twin_signal_v3_3_migration_and_optional_auth() {
   {
     for (int op = 0; op <= 255; ++op) {
       const uint8_t opcode = static_cast<uint8_t>(op);
+      const bool openRestartAllowed = (TWINSIGNAL_ALLOW_OPEN_RESTART != 0);
       const bool isBasicConfig =
           opcode == TS_OP_SET_BRIGHTNESS || opcode == TS_OP_SET_STRIP_CONFIG ||
           opcode == TS_OP_SET_INDICATOR_TIME || opcode == TS_OP_SET_BRAKE_STROBE ||
           opcode == TS_OP_SET_STARTUP_OPTIONS || opcode == TS_OP_SET_RGB_CONFIG ||
           opcode == TS_OP_SET_ANIMATION_CONFIG || opcode == TS_OP_SAVE_CONFIG ||
-          opcode == TS_OP_RESTORE_DEFAULTS || opcode == TS_OP_RESTART_DEVICE ||
-          opcode == TS_OP_HARDWARE_PREVIEW;
+          opcode == TS_OP_RESTORE_DEFAULTS || opcode == TS_OP_HARDWARE_PREVIEW ||
+          (openRestartAllowed && opcode == TS_OP_RESTART_DEVICE);
       const bool isOwnerOnly =
           opcode == TS_OP_SET_ENROLLMENT_WIN || opcode == TS_OP_REVOKE_DEVICE ||
           opcode == TS_OP_REVOKE_OTHER_DEVICES || opcode == TS_OP_RENAME_DEVICE ||
@@ -2276,7 +2277,7 @@ static void sc_twin_signal_v3_3_migration_and_optional_auth() {
           opcode == TS_OP_OTA_BEGIN || opcode == TS_OP_OTA_DATA ||
           opcode == TS_OP_OTA_END || opcode == TS_OP_OTA_CONFIRM;
 
-      // Normal mode, unauthenticated: ONLY basic config allowed; all owner/OTA ops denied.
+      // Normal mode, unauthenticated: ONLY basic config allowed; restart/owner/OTA ops denied by default.
       CHECK(twinsignalAuthorizeCommand(TS_AUTH_MODE_NORMAL, false, false, opcode) == isBasicConfig);
       // Normal mode, DEVICE session: non-owner ops allowed, owner-only ops still denied.
       CHECK(twinsignalAuthorizeCommand(TS_AUTH_MODE_NORMAL, true, false, opcode) == !isOwnerOnly);
@@ -2897,6 +2898,84 @@ static void sc_preview_renderer_and_recovery() {
   CHECK(allPixelsAre(leftStrip, COLOR_TAIL) && allPixelsAre(rightStrip, COLOR_TAIL));
 }
 
+static void sc_brake_chatter_and_boot_diag() {
+  if (ENABLE_BRAKE_INPUT) {
+    // Active brake at boot triggers BRAKE_DIAG WARNING without crashing.
+    g_millis = 0;
+    g_pinLevel[Pins::BRAKE] = BRAKE_ACTIVE;
+    g_pinLevel[Pins::LEFT_SWITCH] = SWITCH_IDLE;
+    g_pinLevel[Pins::RIGHT_SWITCH] = SWITCH_IDLE;
+    Serial.buf.clear();
+    setup();
+    CHECK(brakeTracker.stable);
+    CHECK(Serial.buf.find("BRAKE_DIAG WARNING") != std::string::npos);
+
+    // Return to idle cleanly, then test EMI chatter immunity:
+    // periodic 2 ms active spikes every 15 ms must NOT permanently latch brake ON.
+    setInput(Pins::BRAKE, BRAKE_IDLE);
+    pump(60);
+    CHECK(!brakeTracker.stable);
+
+    setInput(Pins::BRAKE, BRAKE_ACTIVE);
+    pump(40);
+    CHECK(brakeTracker.stable);
+
+    for (int cycle = 0; cycle < 8; ++cycle) {
+      setInput(Pins::BRAKE, BRAKE_IDLE);
+      pump(13);
+      setInput(Pins::BRAKE, BRAKE_ACTIVE);
+      pump(2);
+    }
+    setInput(Pins::BRAKE, BRAKE_IDLE);
+    pump(10);
+    CHECK(!brakeTracker.stable);
+    CHECK(allPixelsAre(leftStrip, COLOR_TAIL));
+    CHECK(allPixelsAre(rightStrip, COLOR_TAIL));
+  }
+  CHECK(g_delayCalls == 0);
+}
+
+static void sc_preview_live_parity_and_throttle_wrap() {
+  // 1. Live vs preview PULSE_HOLD brake and PULSE_WAVE startup match identically.
+  TwinSignalRuntimeConfig cfg = g_cfg;
+  cfg.brakeEffect = TS_BRAKE_EFFECT_PULSE_HOLD;
+  cfg.startupEffect = TS_STARTUP_EFFECT_PULSE_WAVE;
+  cfg.runStartupAnimation = true;
+  cfg.animationSpeedPct = 100u;
+
+  for (uint32_t t : {0u, 30u, 60u, 90u, 120u, 400u}) {
+    const uint32_t liveBrake = currentBrakeColor(cfg, t);
+    renderPreviewFrame(cfg, TS_PREVIEW_BRAKE, t);
+    CHECK(allPixelsAre(leftStrip, liveBrake));
+    CHECK(allPixelsAre(rightStrip, liveBrake));
+  }
+
+  renderStartupFrame(leftStrip, rightStrip, cfg, StartupPhase::CometOut, 0.5f);
+  const uint32_t liveWave = leftStrip.getPixelColor(0);
+  renderPreviewFrame(cfg, TS_PREVIEW_STARTUP, 170u); // 170 / 340 = 0.5f
+  CHECK(leftStrip.getPixelColor(0) == liveWave);
+
+  // 2. Preview replay guard works even when endedAtMs == 0.
+  TwinSignalPreviewSession sess{};
+  const auto enter0 = previewPacket(TS_PREVIEW_ENTER, TS_PREVIEW_IDLE, 1u, cfg);
+  CHECK(applyPreviewPacket(sess, enter0, 0u, 0u, false, false, false) == TS_STATUS_OK);
+  CHECK(applyPreviewPacket(sess, previewPacket(TS_PREVIEW_EXIT, TS_PREVIEW_IDLE, 2u, cfg),
+                           0u, 0u, false, false, false) == TS_STATUS_OK);
+  CHECK(sess.hasEnded);
+  CHECK(applyPreviewPacket(sess, previewPacket(TS_PREVIEW_ENTER, TS_PREVIEW_IDLE, 3u, cfg),
+                           10u, 0u, false, false, false) == TS_STATUS_REPLAY);
+
+  // 3. PinThrottleState::refresh() clears lockout across 49.7-day wraparound.
+  TwinSignalSecurity::PinThrottleState throttle;
+  for (int i = 0; i < 4; ++i) {
+    throttle.recordFailure(UINT32_MAX - 1000u);
+  }
+  CHECK(throttle.isLockedOut(UINT32_MAX - 500u));
+  throttle.refresh(100000u);
+  CHECK(!throttle.isLockedOut(100000u));
+  CHECK(!throttle.isLockedOut(100000u + 0x80000000u));
+}
+
 int main() {
   std::printf("TwinSignal host tests (pixels: left=%d right=%d, startup=%d, brk_en=%d)\n",
               static_cast<int>(LEFT_STRIP_CONFIG.pixelCount),
@@ -2905,23 +2984,18 @@ int main() {
               ENABLE_BRAKE_INPUT ? 1 : 0);
 
   runScenario("setup: polarity-derived pin modes + boot banner", sc_setup_config);
-  g_scenarioName = "TwinSignal v3 PBKDF2/throttle/device-table/HMAC auth checks";
-  sc_twin_signal_auth_v3();
-  if (g_scenarioFails == 0) std::printf("PASS: TwinSignal v3 PBKDF2/throttle/device-table/HMAC auth checks\n");
-  g_scenarioName = "";
-  g_scenarioName = "TwinSignal v3.2 unified-auth alignment (owner-gated OTA, security flags, minor 3.2, version handling)";
-  sc_twin_signal_v3_2_unified_auth();
-  if (g_scenarioFails == 0) std::printf("PASS: TwinSignal v3.2 unified-auth alignment (owner-gated OTA, security flags, minor 3.2, version handling)\n");
-  g_scenarioName = "";
-  g_scenarioName = "TwinSignal v3.2 security review (malformed/boundary frames, layout lock, replay, challenge TTL, cross-version OTA parity, gate sweep)";
-  sc_twin_signal_v3_2_security_review();
-  if (g_scenarioFails == 0) std::printf("PASS: TwinSignal v3.2 security review (malformed/boundary frames, layout lock, replay, challenge TTL, cross-version OTA parity, gate sweep)\n");
-  g_scenarioName = "";
+  runScenario("TwinSignal v3 PBKDF2/throttle/device-table/HMAC auth checks", sc_twin_signal_auth_v3);
+  runScenario("TwinSignal v3.2 unified-auth alignment (owner-gated OTA, security flags, version handling)", sc_twin_signal_v3_2_unified_auth);
+  runScenario("TwinSignal v3.2 security review (malformed/boundary frames, layout lock, replay, challenge TTL, cross-version OTA parity, gate sweep)", sc_twin_signal_v3_2_security_review);
   runScenario("TwinSignal configuration range and zero-sweep validation", sc_twin_signal_config_validation);
   runScenario("TwinSignal v3.3 NVS migration & optional auth permission matrix", sc_twin_signal_v3_3_migration_and_optional_auth);
   runScenario("TwinSignal v3.3 custom RGB, animation speed & effect rendering", sc_twin_signal_v3_3_rgb_and_effects);
   runScenario("TwinSignal v3.4 preview protocol, transitions, authorization, timeout and input arbitration", sc_preview_protocol_and_lifecycle);
   runScenario("TwinSignal preview renderer scenarios, color, brightness, timing and idle recovery", sc_preview_renderer_and_recovery);
+  runScenario("TwinSignal preview/live rendering parity & throttle wraparound", sc_preview_live_parity_and_throttle_wrap);
+  if (ENABLE_BRAKE_INPUT) {
+    runScenario("TwinSignal brake EMI chatter recovery & boot-active diagnostic warning", sc_brake_chatter_and_boot_diag);
+  }
   if (RUN_STARTUP_ANIMATION) {
     runScenario("TwinSignal idle vs brake RGB brightness and state transitions", sc_idle_vs_brake_rgb_brightness);
   }

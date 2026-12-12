@@ -29,16 +29,20 @@ if ($vcvars) { Write-Host "Compiler: MSVC via $vcvars" } else { Write-Host "Comp
 # Runs a command line inside a temp batch file (avoids nested-quoting issues),
 # tees its output to the console, and returns the exit code.
 function Invoke-BuildCmd([string]$cmdLine) {
-  $bat = Join-Path $env:TEMP 'twinsignal_build.cmd'
-  if ($vcvars) {
-    Set-Content -Path $bat -Value "@echo off`r`ncall `"$vcvars`" >nul 2>&1`r`n$cmdLine`r`nexit /b %ERRORLEVEL%`r`n"
-  } else {
-    Set-Content -Path $bat -Value "@echo off`r`n$cmdLine`r`nexit /b %ERRORLEVEL%`r`n"
+  $bat = Join-Path $env:TEMP "twinsignal_build_$PID.cmd"
+  try {
+    if ($vcvars) {
+      Set-Content -Path $bat -Value "@echo off`r`ncall `"$vcvars`" >nul 2>&1`r`n$cmdLine`r`nexit /b %ERRORLEVEL%`r`n"
+    } else {
+      Set-Content -Path $bat -Value "@echo off`r`n$cmdLine`r`nexit /b %ERRORLEVEL%`r`n"
+    }
+    $out = & cmd /c $bat 2>&1
+    $code = $LASTEXITCODE
+    $out | ForEach-Object { if ($_ -ne $null -and "$_".Trim()) { Write-Host "    $_" } }
+    return @{ code = $code; output = ($out -join "`n") }
+  } finally {
+    Remove-Item -Path $bat -Force -ErrorAction SilentlyContinue
   }
-  $out = & cmd /c $bat 2>&1
-  $code = $LASTEXITCODE
-  $out | ForEach-Object { if ($_ -ne $null -and "$_".Trim()) { Write-Host "    $_" } }
-  return @{ code = $code; output = ($out -join "`n") }
 }
 
 function Build-Run([string]$tag, [string[]]$defines) {
@@ -85,8 +89,8 @@ if ((Build-Run 'brake_high' @('TWIN_BRAKE_ACTIVE_LEVEL=HIGH', 'TWIN_ENABLE_BRAKE
 
 # --- 4b. OTA trailer signature-mode policy suite --------------------------------
 # Compiles the exact twinsignal_ota_policy.h the firmware uses for TSOT
-# packages and asserts the signed/unsigned acceptance rules.
-Write-Host '==> build + run: OTA trailer policy suite'
+# packages and asserts both production signed-only (default) and opt-in unsigned builds.
+Write-Host '==> build + run: OTA trailer policy suite (production signed-only default)'
 $policyExe = Join-Path $hostDir 'twinsignal_ota_policy_tests.exe'
 if ($vcvars) {
   $r = Invoke-BuildCmd "cl /nologo /EHsc /std:c++17 /W3 /I `"$hostDir`" /Fe:`"$policyExe`" /Fo:`"$hostDir\ota_policy.obj`" `"$hostDir\test_ota_policy.cpp`""
@@ -99,6 +103,21 @@ if ($r.code -ne 0 -or -not (Test-Path $policyExe)) {
   $run = & $policyExe
   $run | ForEach-Object { Write-Host "    $_" }
   if ($LASTEXITCODE -ne 0) { Write-Host 'RESULT: OTA trailer policy suite FAILED'; $ok = $false }
+}
+
+Write-Host '==> build + run: OTA trailer policy suite (dev unsigned enabled)'
+$policyUnsignedExe = Join-Path $hostDir 'twinsignal_ota_policy_unsigned_tests.exe'
+if ($vcvars) {
+  $r = Invoke-BuildCmd "cl /nologo /EHsc /std:c++17 /W3 /I `"$hostDir`" /DTWINSIGNAL_ALLOW_UNSIGNED_OTA=1 /Fe:`"$policyUnsignedExe`" /Fo:`"$hostDir\ota_policy_u.obj`" `"$hostDir\test_ota_policy.cpp`""
+} else {
+  $r = Invoke-BuildCmd "g++ -std=c++17 -Wall -I `"$hostDir`" -DTWINSIGNAL_ALLOW_UNSIGNED_OTA=1 -o `"$policyUnsignedExe`" `"$hostDir\test_ota_policy.cpp`""
+}
+if ($r.code -ne 0 -or -not (Test-Path $policyUnsignedExe)) {
+  Write-Host 'RESULT: OTA trailer policy unsigned suite FAILED (build)'; $ok = $false
+} else {
+  $run = & $policyUnsignedExe
+  $run | ForEach-Object { Write-Host "    $_" }
+  if ($LASTEXITCODE -ne 0) { Write-Host 'RESULT: OTA trailer policy unsigned suite FAILED'; $ok = $false }
 }
 
 # --- 5. invalid configuration values: must FAIL to compile ----------------------
@@ -139,7 +158,7 @@ foreach ($case in $badConfigs) {
 
 # --- cleanup (keep the main-suite exe for reference) -----------------------------
 Get-ChildItem $hostDir -File -ErrorAction SilentlyContinue |
-  Where-Object { $_.Name -match '\.(obj|o)$' -or $_.Name -like 'bad.*' -or ($_.Name -like 'twinsignal_tests_*.exe' -and $_.Name -ne 'twinsignal_tests_main.exe') -or $_.Name -eq 'twinsignal_ota_policy_tests.exe' } |
+  Where-Object { $_.Name -match '\.(obj|o)$' -or $_.Name -like 'bad.*' -or ($_.Name -like 'twinsignal_tests_*.exe' -and $_.Name -ne 'twinsignal_tests_main.exe') -or $_.Name -eq 'twinsignal_ota_policy_tests.exe' -or $_.Name -eq 'twinsignal_ota_policy_unsigned_tests.exe' } |
   Remove-Item -Force -ErrorAction SilentlyContinue
 
 if ($ok) { Write-Host 'RESULT: ALL HOST TESTS PASSED' }

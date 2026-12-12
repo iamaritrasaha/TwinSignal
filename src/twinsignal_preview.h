@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
 #include "twinsignal_ble_protocol.h"
 
 constexpr uint8_t TWINSIGNAL_PREVIEW_PROTOCOL_VERSION = 1u;
@@ -73,10 +76,39 @@ struct TwinSignalPreviewSession {
   uint32_t pausedElapsedMs = 0;
   uint32_t lastActivityMs = 0;
   uint32_t endedAtMs = 0;
+  bool hasEnded = false;
   TwinSignalRuntimeConfig config{};
 };
 
 #pragma pack(push, 1)
+struct TwinSignalPreviewCommandPacket {
+  uint8_t  version;
+  uint8_t  action;
+  uint8_t  scenario;
+  uint16_t sequence;
+  uint8_t  brightness;
+  uint16_t leftPixelCount;
+  uint16_t rightPixelCount;
+  uint8_t  flags;
+  uint16_t indicatorPeriodMs;
+  uint16_t indicatorOnMs;
+  uint16_t sweepDurationMs;
+  uint16_t indicatorFadeMs;
+  uint16_t brakeStrobeMs;
+  uint16_t brakeStrobeStepMs;
+  uint8_t  animationSpeedPct;
+  uint8_t  indicatorEffect;
+  uint8_t  brakeEffect;
+  uint8_t  startupEffect;
+  uint8_t  passEffect;
+  TwinSignalRgb tailColor;
+  TwinSignalRgb brakeColor;
+  TwinSignalRgb leftIndicatorColor;
+  TwinSignalRgb rightIndicatorColor;
+  TwinSignalRgb passColor;
+  TwinSignalRgb startupColor;
+};
+
 struct TwinSignalPreviewStatePacket {
   uint8_t version;       // 1
   uint8_t state;         // TwinSignalPreviewStateCode
@@ -89,6 +121,8 @@ struct TwinSignalPreviewStatePacket {
 };
 #pragma pack(pop)
 
+static_assert(sizeof(TwinSignalPreviewCommandPacket) == TWINSIGNAL_PREVIEW_COMMAND_BYTES,
+              "Preview command packet must be 46 bytes");
 static_assert(sizeof(TwinSignalPreviewStatePacket) == 12, "Preview state packet must be 12 bytes");
 
 enum TwinSignalPreviewSequenceResult : uint8_t {
@@ -103,46 +137,45 @@ inline bool twinsignalDecodePreviewCommand(
     const TwinSignalRuntimeConfig& baseConfig,
     TwinSignalPreviewCommand& out
 ) {
-  if (bytes == nullptr || length != TWINSIGNAL_PREVIEW_COMMAND_BYTES ||
-      bytes[0] != TWINSIGNAL_PREVIEW_PROTOCOL_VERSION ||
-      bytes[1] > TS_PREVIEW_KEEPALIVE || bytes[2] >= TWINSIGNAL_PREVIEW_SCENARIO_COUNT ||
-      (bytes[10] & 0xF8u) != 0u) {
+  if (bytes == nullptr || length != TWINSIGNAL_PREVIEW_COMMAND_BYTES) return false;
+  TwinSignalPreviewCommandPacket pkt{};
+  memcpy(&pkt, bytes, sizeof(pkt));
+  if (pkt.version != TWINSIGNAL_PREVIEW_PROTOCOL_VERSION ||
+      pkt.action > TS_PREVIEW_KEEPALIVE ||
+      pkt.scenario >= TWINSIGNAL_PREVIEW_SCENARIO_COUNT ||
+      (pkt.flags & 0xF8u) != 0u) {
     return false;
   }
 
-  auto readU16 = [](const uint8_t* p) -> uint16_t {
-    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
-  };
-
   TwinSignalRuntimeConfig cfg = baseConfig;
-  cfg.brightness = bytes[5];
-  cfg.leftPixelCount = readU16(&bytes[6]);
-  cfg.rightPixelCount = readU16(&bytes[8]);
-  cfg.leftReverseSweep = (bytes[10] & 0x01u) != 0u;
-  cfg.rightReverseSweep = (bytes[10] & 0x02u) != 0u;
-  cfg.runStartupAnimation = (bytes[10] & 0x04u) != 0u;
-  cfg.indicatorPeriodMs = readU16(&bytes[11]);
-  cfg.indicatorOnMs = readU16(&bytes[13]);
-  cfg.sweepDurationMs = readU16(&bytes[15]);
-  cfg.indicatorFadeMs = readU16(&bytes[17]);
-  cfg.brakeStrobeMs = readU16(&bytes[19]);
-  cfg.brakeStrobeStepMs = readU16(&bytes[21]);
-  cfg.animationSpeedPct = bytes[23];
-  cfg.indicatorEffect = bytes[24];
-  cfg.brakeEffect = bytes[25];
-  cfg.startupEffect = bytes[26];
-  cfg.passEffect = bytes[27];
-  cfg.tailColor = TwinSignalRgb{bytes[28], bytes[29], bytes[30]};
-  cfg.brakeColor = TwinSignalRgb{bytes[31], bytes[32], bytes[33]};
-  cfg.leftIndicatorColor = TwinSignalRgb{bytes[34], bytes[35], bytes[36]};
-  cfg.rightIndicatorColor = TwinSignalRgb{bytes[37], bytes[38], bytes[39]};
-  cfg.passColor = TwinSignalRgb{bytes[40], bytes[41], bytes[42]};
-  cfg.startupColor = TwinSignalRgb{bytes[43], bytes[44], bytes[45]};
+  cfg.brightness = pkt.brightness;
+  cfg.leftPixelCount = pkt.leftPixelCount;
+  cfg.rightPixelCount = pkt.rightPixelCount;
+  cfg.leftReverseSweep = (pkt.flags & 0x01u) != 0u;
+  cfg.rightReverseSweep = (pkt.flags & 0x02u) != 0u;
+  cfg.runStartupAnimation = (pkt.flags & 0x04u) != 0u;
+  cfg.indicatorPeriodMs = pkt.indicatorPeriodMs;
+  cfg.indicatorOnMs = pkt.indicatorOnMs;
+  cfg.sweepDurationMs = pkt.sweepDurationMs;
+  cfg.indicatorFadeMs = pkt.indicatorFadeMs;
+  cfg.brakeStrobeMs = pkt.brakeStrobeMs;
+  cfg.brakeStrobeStepMs = pkt.brakeStrobeStepMs;
+  cfg.animationSpeedPct = pkt.animationSpeedPct;
+  cfg.indicatorEffect = pkt.indicatorEffect;
+  cfg.brakeEffect = pkt.brakeEffect;
+  cfg.startupEffect = pkt.startupEffect;
+  cfg.passEffect = pkt.passEffect;
+  cfg.tailColor = pkt.tailColor;
+  cfg.brakeColor = pkt.brakeColor;
+  cfg.leftIndicatorColor = pkt.leftIndicatorColor;
+  cfg.rightIndicatorColor = pkt.rightIndicatorColor;
+  cfg.passColor = pkt.passColor;
+  cfg.startupColor = pkt.startupColor;
 
   if (!validateTwinSignalConfig(cfg)) return false;
-  out.action = bytes[1];
-  out.scenario = bytes[2];
-  out.sequence = readU16(&bytes[3]);
+  out.action = pkt.action;
+  out.scenario = pkt.scenario;
+  out.sequence = pkt.sequence;
   out.config = cfg;
   return true;
 }
@@ -194,7 +227,8 @@ inline uint8_t twinsignalApplyPreviewCommand(
   if (seq == TS_PREVIEW_SEQUENCE_DUPLICATE) return TS_STATUS_OK;
   if (seq == TS_PREVIEW_SEQUENCE_STALE) return TS_STATUS_REPLAY;
   if (command.action == TS_PREVIEW_ENTER && session.state == TS_PREVIEW_INACTIVE &&
-      session.endedAtMs != 0u && static_cast<int32_t>(receivedAtMs - session.endedAtMs) <= 0) {
+      (session.hasEnded || session.endedAtMs != 0u) &&
+      static_cast<uint32_t>(session.endedAtMs - receivedAtMs) < (static_cast<uint32_t>(TWINSIGNAL_PREVIEW_TIMEOUT_MS) * 2u)) {
     return TS_STATUS_REPLAY;
   }
 
@@ -213,6 +247,7 @@ inline uint8_t twinsignalApplyPreviewCommand(
       session.startedAtMs = nowMs;
       session.pausedElapsedMs = 0;
       session.lastActivityMs = nowMs;
+      session.hasEnded = false;
       configChanged = true;
       stateChanged = true;
       return TS_STATUS_OK;
@@ -272,6 +307,7 @@ inline uint8_t twinsignalApplyPreviewCommand(
         session.endReason = TS_PREVIEW_END_USER_EXIT;
         session.pausedElapsedMs = 0;
         session.endedAtMs = nowMs;
+        session.hasEnded = true;
         configChanged = true;
         stateChanged = true;
       }
@@ -318,6 +354,7 @@ inline bool twinsignalMaintainPreview(
   session.endReason = reason;
   session.pausedElapsedMs = 0;
   session.endedAtMs = nowMs;
+  session.hasEnded = true;
   return true;
 }
 

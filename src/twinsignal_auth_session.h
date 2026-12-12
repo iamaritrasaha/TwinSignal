@@ -550,6 +550,17 @@ public:
     }
   }
 
+  bool refresh(uint32_t nowMs) {
+    if (!lockedOut_) return false;
+    if (static_cast<uint32_t>(nowMs - lockoutStartMs_) >= lockoutDurationMs_) {
+      lockedOut_ = false;
+      lockoutStartMs_ = 0u;
+      lockoutDurationMs_ = 0u;
+      return true;
+    }
+    return false;
+  }
+
   bool isLockedOut(uint32_t nowMs) const {
     if (!lockedOut_) return false;
     return static_cast<uint32_t>(nowMs - lockoutStartMs_) < lockoutDurationMs_;
@@ -564,6 +575,7 @@ public:
   }
 
   uint32_t recordFailure(uint32_t nowMs) {
+    refresh(nowMs);
     if (failedAttempts_ < 255u) ++failedAttempts_;
     const uint32_t cd = cooldownMsForFailures(failedAttempts_);
     if (cd > 0u) {
@@ -602,13 +614,22 @@ struct AuthorizedDeviceRecord {
   uint8_t labelLen = 0;
   uint8_t label[LABEL_MAX_BYTES]{};
   uint8_t deviceKey[KEY_BYTES]{};
+
+  void reset() {
+    occupied = false;
+    role = TS_ROLE_DEVICE;
+    memset(clientId, 0, sizeof(clientId));
+    labelLen = 0;
+    memset(label, 0, sizeof(label));
+    memset(deviceKey, 0, sizeof(deviceKey));
+  }
 };
 
 class AuthorizedDeviceTable {
 public:
   void clear() {
     for (size_t i = 0; i < MAX_DEVICES; ++i) {
-      memset(&slots_[i], 0, sizeof(slots_[i]));
+      slots_[i].reset();
     }
   }
 
@@ -739,7 +760,7 @@ public:
     const int slot = findSlot(clientId);
     if (slot < 0) return false;
     if (slots_[slot].role == TS_ROLE_OWNER) return false;
-    memset(&slots_[slot], 0, sizeof(slots_[slot]));
+    slots_[slot].reset();
     if (outClearedSlot) *outClearedSlot = slot;
     return true;
   }
@@ -748,7 +769,7 @@ public:
     size_t removed = 0;
     for (size_t i = 0; i < MAX_DEVICES; ++i) {
       if (slots_[i].occupied && slots_[i].role != TS_ROLE_OWNER) {
-        memset(&slots_[i], 0, sizeof(slots_[i]));
+        slots_[i].reset();
         ++removed;
       }
     }
@@ -768,6 +789,13 @@ public:
     uint8_t serverPub[PUBKEY_BYTES]{};
     uint32_t issuedAtMs = 0;
     uint16_t connHandle = INVALID_CONN;
+
+    void reset() {
+      memset(serverNonce, 0, sizeof(serverNonce));
+      memset(serverPub, 0, sizeof(serverPub));
+      issuedAtMs = 0;
+      connHandle = INVALID_CONN;
+    }
   };
 
   bool issueChallenge(
@@ -778,7 +806,10 @@ public:
   ) {
     clearChallenge();
     if (connHandle == INVALID_CONN || nonce == nullptr || serverPub == nullptr) return false;
-    if (!isNonZero(nonce, NONCE_BYTES) || serverPub[0] != 0x04) return false;
+    if (!isNonZero(nonce, NONCE_BYTES) || serverPub[0] != 0x04 ||
+        !isNonZero(serverPub + 1, PUBKEY_BYTES - 1)) {
+      return false;
+    }
     if (authorized_ && authorizedConn_ != connHandle) {
       clearAuthorization();
     }
@@ -792,14 +823,19 @@ public:
 
   bool consumeChallenge(uint16_t connHandle, uint32_t nowMs, ChallengeSnapshot& out, bool& outExpired) {
     outExpired = false;
-    if (!pending_ || pendingConn_ != connHandle) return false;
+    if (connHandle == INVALID_CONN || !pending_ || pendingConn_ != connHandle) return false;
     outExpired = static_cast<uint32_t>(nowMs - pendingAtMs_) > CHALLENGE_TTL_MS;
+    if (outExpired) {
+      out.reset();
+      clearChallenge();
+      return false;
+    }
     out.connHandle = pendingConn_;
     out.issuedAtMs = pendingAtMs_;
     memcpy(out.serverNonce, serverNonce_, NONCE_BYTES);
     memcpy(out.serverPub, serverPub_, PUBKEY_BYTES);
     clearChallenge();
-    return !outExpired;
+    return true;
   }
 
   bool authenticateToken(
@@ -826,7 +862,7 @@ public:
         (role != TS_ROLE_OWNER && role != TS_ROLE_DEVICE) ||
         clientNonce == nullptr || deviceKey == nullptr || !isNonZero(deviceKey, KEY_BYTES) ||
         hmac == nullptr || firstCounter == UINT32_MAX) {
-      memset(&ch, 0, sizeof(ch));
+      ch.reset();
       outFailureStatus = TS_AUTH_INVALID_FRAME;
       return false;
     }
@@ -839,7 +875,7 @@ public:
     memset(msg, 0, sizeof(msg));
     memset(expected, 0, sizeof(expected));
     if (!valid) {
-      memset(&ch, 0, sizeof(ch));
+      ch.reset();
       outFailureStatus = TS_AUTH_BAD_PROOF;
       return false;
     }
@@ -847,7 +883,7 @@ public:
     const bool established = establishSession(
         connHandle, deviceId, clientId, role, ch.serverNonce, clientNonce, firstCounter, deviceKey, hmac
     );
-    memset(&ch, 0, sizeof(ch));
+    ch.reset();
     if (!established) {
       outFailureStatus = TS_AUTH_INVALID_FRAME;
       return false;
@@ -868,6 +904,11 @@ public:
       HmacSha256Fn hmac
   ) {
     if (connHandle == INVALID_CONN || firstCounter == UINT32_MAX || hmac == nullptr) return false;
+    if (deviceId == nullptr || clientId == nullptr || serverNonce == nullptr ||
+        clientNonce == nullptr || deviceKey == nullptr) {
+      return false;
+    }
+    if (!isNonZero(clientId, CLIENT_ID_BYTES) || !isNonZero(deviceKey, KEY_BYTES)) return false;
     if (role != TS_ROLE_OWNER && role != TS_ROLE_DEVICE) return false;
     uint8_t macKey[KEY_BYTES]{};
     if (!deriveSessionMacKey(deviceKey, deviceId, clientId, serverNonce, clientNonce, firstCounter, hmac, macKey)) {
@@ -923,10 +964,13 @@ public:
     return isAuthorized(connHandle) && authorizedRole_ == TS_ROLE_OWNER;
   }
 
-  uint8_t authorizedRole() const { return authorized_ ? authorizedRole_ : TS_ROLE_NONE; }
+  uint8_t authorizedRole() const {
+    return authorized_ ? authorizedRole_ : static_cast<uint8_t>(TS_ROLE_NONE);
+  }
 
   bool isAuthorizedClient(const uint8_t clientId[CLIENT_ID_BYTES]) const {
-    return authorized_ && constantTimeEquals(authorizedClientId_, clientId, CLIENT_ID_BYTES);
+    return authorized_ && clientId != nullptr && isNonZero(clientId, CLIENT_ID_BYTES) &&
+           constantTimeEquals(authorizedClientId_, clientId, CLIENT_ID_BYTES);
   }
 
   const uint8_t* authorizedClientId() const { return authorizedClientId_; }

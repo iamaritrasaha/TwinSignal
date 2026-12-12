@@ -76,11 +76,11 @@ Only connect a GPIO input to board GND or 3V3 through the specified resistor. Ne
 
 ## Stage 3 — WS2812B bench test
 
-1. Use one short 8-pixel strip/segment. Power everything off while wiring.
+1. Use short 8-pixel strips/segments. Power everything off while wiring.
 2. Wire the external regulated 5 V supply to the strip's 5 V and GND pads. Fit the fuse and set a conservative current limit for the chosen segment. Place the 500–1000 µF capacitor across 5 V/GND near the strip input, observing its polarity.
-3. Wire ESP32 GPIO4 to one 74AHCT125 input; power the shifter from 5 V, tie its active-low output-enable pin to GND, and connect its output through a 330–470 Ω series resistor to the strip's **DIN**. Tie the ESP32, level shifter, strip, and supply grounds together. Add the level shifter's local bypass capacitor per its data sheet. Leave the strip's +5 V disconnected from the ESP32 board.
+3. `TwinSignalWs2812Bench` drives **both `GPIO4` (left) and `GPIO5` (right)**. Wire `GPIO4` (and `GPIO5` to test the right channel or a second strip) to 74AHCT125 inputs; power the shifter from 5 V, tie its active-low output-enable pin(s) to GND, and connect each output through a 330–470 Ω series resistor to the strip's **DIN**. Tie the ESP32, level shifter, strip, and supply grounds together. Add the level shifter's local bypass capacitor per its data sheet. Leave the strip's +5 V disconnected from the ESP32 board.
 4. Check polarity and DIN direction before applying power. Open hardware-tests/TwinSignalWs2812Bench/TwinSignalWs2812Bench.ino, compile, and upload with the ESP32 powered over USB.
-5. Power the external 5 V strip supply and observe the repeating red, green, blue, amber, amber-chase, and off patterns. The sketch uses brightness 24/255 and does not display full white.
+5. Power the external 5 V strip supply and observe the repeating red, green, blue, amber, amber-chase, and off patterns on `GPIO4` and `GPIO5`. The sketch uses low bench brightness and does not display full white.
 6. If the strip flickers, resets, or shows incorrect colors, switch both supplies off before checking ground continuity, power polarity, DIN versus DOUT, level-shifter wiring, and supply stability.
 
 Arduino CLI equivalent:
@@ -89,25 +89,26 @@ Arduino CLI equivalent:
     arduino-cli compile --fqbn $FQBN --output-dir build\verify-ws2812 hardware-tests\TwinSignalWs2812Bench
     arduino-cli upload -p COM7 --fqbn $FQBN --input-dir build\verify-ws2812
 
-A passing result applies only to this bench setup and this strip. It does not verify the main firmware's dual-strip wiring, vehicle compatibility, automotive transients, weatherproofing, or legal lighting requirements.
+A passing result applies only to this bench setup and these test strips. It does not verify vehicle compatibility, automotive transients, weatherproofing, or legal lighting requirements.
 
 ## Stage 4 — production firmware bench checks (brake diagnostics, lighting matrix & PIN auth)
 
 Only after Stages 1–3 pass:
 
-1. Compile and flash the root `TwinSignal.ino` sketch using the custom OTA partition scheme (`PartitionScheme=custom`).
+1. Compile and flash the root `TwinSignal.ino` sketch using the custom OTA partition scheme (`PartitionScheme=custom`). Note that `TWIN_ENABLE_BRAKE_INPUT` defaults to `false` to prevent floating-pin brake lock; for Wokwi or bench `GPIO3` brake button tests, compile with `-DTWIN_ENABLE_BRAKE_INPUT=true` (e.g. `--build-property "compiler.cpp.extra_flags=-DTWIN_ENABLE_BRAKE_INPUT=true"`) and fit an external `4.7 kΩ` pull-up resistor from `GPIO3` to `3V3` on physical bench hardware.
 2. Open Serial Monitor at **115200 baud** (`CDCOnBoot=cdc`) with 3.3 V test jumpers (via `1 kΩ` resistors, no 12 V!).
 3. **Verify raw vs debounced brake diagnostics:**
    - Observe `BRAKE_DIAG raw_pin=... raw=... debounced=... active_level=... raw_edges=... debounced_edges=...` on boot and on every brake pin transition.
    - Touch `GPIO3` to `GND` for `< 15 ms` -> `raw_edges` increases and `BRAKE_DIAG raw=ACTIVE debounced=OFF` logs without triggering brake LEDs.
    - Hold `GPIO3` to `GND` (`> 30 ms`) -> `debounced_edges` increments (`BRAKE=ON | MODE=BRAKE`), and strips run brake strobe (`360 ms`) then solid red.
-4. **Verify brake priority & indicator combinations on real WS2812B strips:**
-   - Check idle tail (50% red), left/right sweep, hazard sync, brake during startup animation (both `skipStartupOnBrake = true` and `false`), brake + left, brake + right, brake + hazard (inner half brake red continuously, outer half sweeping amber on ON pulse and solid red during OFF interval), and brightness updates.
-5. **Verify Owner Claim, Additional Device Authorization & Zero-Button Recovery (with Android companion app):**
+4. **Verify brake priority & indicator combinations on real WS2812B strips (default `12` pixels per strip, `12..24` even configurable over BLE, matching Wokwi `diagram.json`):**
+   - Check idle tail (`~14%` cap, `TAIL_BRIGHTNESS_LEVEL = 36`), left/right sweep, hazard sync, brake during startup animation (both `skipStartupOnBrake = true` and `false`), brake + left, brake + right, brake + hazard (inner half brake red continuously, outer half sweeping amber on ON pulse and solid red during OFF interval), and brightness updates.
+5. **Verify Owner Claim, Additional Device Authorization, Command Gating & Zero-Button Recovery (with Android companion app):**
    - Disconnect phone or confirm lighting continues identically with BLE off (including brake, indicators, hazards, and startup override).
    - On an unclaimed controller (`OWNER_CLAIMED=0`), launch PulseShift, create + confirm a 6-digit Owner PIN, record the one-time 128-bit Recovery Key displayed by the app, and confirm no secret appears on Serial. Verify a second phone cannot claim ownership once claimed (`ALREADY_CLAIMED`).
    - Kill/reopen or power-cycle the controller and verify silent owner session restoration (`TOKEN_AUTH`) works without re-entering the PIN.
    - As the Owner phone, open `"Authorize another phone"` (`OP_SET_ENROLLMENT_WIN`), pair a second phone (`role = DEVICE`), verify the second phone cannot change PIN, rename, revoke devices, or open enrollment (`OWNER_REQUIRED` / `UNAUTHORIZED`), and verify the owner can rename or revoke the secondary phone.
+   - Verify production security defaults: `TS_OP_RESTART_DEVICE` (`0x51`) requires an authenticated session (`TWINSIGNAL_ALLOW_OPEN_RESTART=0` default), and production firmware rejects unsigned OTA packages (`flags = 0x01`) unless explicitly compiled with `-DTWINSIGNAL_ALLOW_UNSIGNED_OTA=1`.
    - Test wrong PIN / wrong Recovery Key throttling (exponential cooldown after 4th failure persists across reboot) and verify an unauthenticated client cannot wipe or reset the controller over BLE.
    - Verify owner recovery via BLE using the saved 128-bit Recovery Key (`RECOVER_OWNER`): confirm old owner and paired-device tokens stop working and a rotated Recovery Key is issued once.
    - Test wired service recovery (only needed if both Owner PIN and Recovery Key are lost): run `python tools/provision_pin.py --port COM7 --service-reset --confirm` while BLE is disconnected and confirm `TSAUTH SERVICE_RESET OK`.

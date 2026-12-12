@@ -1,3 +1,9 @@
+# TwinSignal 4 MiB Dual-Slot OTA Partition Table (layout: esp32c3-supermini-4m-dual-1280k)
+# Keep app0/app1 at 0x140000 (1,280 KiB) so OTA updates remain compatible with
+# already-deployed devices and TwinSignal-OTA releases.
+# Note: spiffs (0x160000) is currently reserved/unused. Shrinking spiffs to expand
+# app0/app1 requires re-flashing via USB (PartitionScheme=custom) and assigning
+# a new OTA layout ID.
 # Name,   Type, SubType, Offset,  Size, Flags
 nvs,      data, nvs,     0x9000,  0x5000,
 otadata,  data, ota,     0xe000,  0x2000,

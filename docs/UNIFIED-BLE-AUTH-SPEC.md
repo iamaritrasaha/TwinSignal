@@ -38,15 +38,17 @@ derivations below include the product-specific domain string.
 ## 3. GATT surface (auth additions)
 
 Both products expose five auth-related characteristics beside their existing
-service characteristics. Properties and sizes are identical on both.
+service characteristics. Packet layouts and sizes are identical on both; GATT
+characteristic properties differ slightly where TwinSignal uses direct READ /
+WRITE (`AUTH_CHALLENGE` READ, `AUTH_PROOF` WRITE, `AUTH_DEVICES` READ).
 
-| Purpose | PulseShift UUID | TwinSignal UUID (existing) | Properties |
-|---|---|---|---|
-| Device identity | `fe12d21b-…` | `fe13d219-…` | READ |
-| Auth challenge | `fe12d21c-…` | `fe13d21a-…` | READ, NOTIFY |
-| Auth proof / request | `fe12d21d-…` | `fe13d21b-…` | WRITE, WRITE_NO_RSP |
-| Auth status | `fe12d21e-…` | `fe13d21c-…` | READ, NOTIFY |
-| Authorized devices | `fe12d21f-…` | `fe13d21d-…` | READ, NOTIFY |
+| Purpose | PulseShift UUID | PulseShift Properties | TwinSignal UUID (existing) | TwinSignal Properties |
+|---|---|---|---|---|
+| Device identity | `fe12d21b-…` | READ | `fe13d219-…` | READ |
+| Auth challenge | `fe12d21c-…` | READ, NOTIFY | `fe13d21a-…` | READ |
+| Auth proof / request | `fe12d21d-…` | WRITE, WRITE_NO_RSP | `fe13d21b-…` | WRITE |
+| Auth status | `fe12d21e-…` | READ, NOTIFY | `fe13d21c-…` | READ, NOTIFY |
+| Authorized devices | `fe12d21f-…` | READ, NOTIFY | `fe13d21d-…` | READ |
 
 `protocolMajor` in challenge/status packets is `3`. The unified protocol
 version is **3.2**; clients MUST accept `major == 3` and any `minor >= 1` and
@@ -252,7 +254,7 @@ header on the existing command characteristic, followed by the payload and a
 per-product and locked by each product's parser:
 
 ```
-TwinSignal : version(1=3) | opcode(1) | counter(4 LE) | payloadLength(2 LE)
+TwinSignal : version(1=3) | opcode(1) | counter(4 LE) | payloadLength(2 LE) | flags(1)
 PulseShift : version(1=3) | opcode(1) | counter(4 LE) | payloadLength(1) | flags(1) | reserved(1)
 ```
 
@@ -271,8 +273,11 @@ re-establishing the session.
 Responses use the 20-byte result packet with `version = 3`:
 
 ```
-version(1=3) | respondedOpcode(1) | counter(4 LE) | status(1) | resultFlags(1)
-activeRevision(4 LE) | payloadLength(1) | payload(7)
+TwinSignal (TwinSignalConfigResultPacketV2):
+  version(1=3) | respondedOpcode(1) | counter(4 LE) | status(1) | activeRevision(4 LE) | payloadLength(1) | payload(8)
+
+PulseShift:
+  version(1=3) | respondedOpcode(1) | counter(4 LE) | status(1) | resultFlags(1) | activeRevision(4 LE) | payloadLength(1) | payload(7)
 ```
 
 Responses are not MACed (they are advisory; commands are the trust boundary).

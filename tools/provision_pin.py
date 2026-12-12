@@ -20,17 +20,22 @@ import sys
 import time
 
 
+def _is_tsauth_reply(line: str) -> bool:
+    return line.startswith("TSAUTH ") and not line.startswith("TSAUTH READY")
+
+
 def send_serial_command(port: str, baud: int, command: str, timeout_s: float = 3.0) -> tuple[int, list[str]]:
-    """Send one TSAUTH line over USB serial and capture sanitized device responses."""
+    """Send one TSAUTH line over USB serial and capture the TSAUTH command reply."""
     try:
         import serial  # type: ignore
     except ImportError:
         print("Error: pyserial is required when using --port (install with: pip install pyserial).", file=sys.stderr)
         return 2, []
 
-    responses: list[str] = []
+    telemetry: list[str] = []
+    replies: list[str] = []
     with serial.Serial(port, baudrate=baud, timeout=0.25) as ser:
-        time.sleep(0.2)
+        time.sleep(0.5)  # Allow ESP32-C3 USB-CDC reset/enumeration to settle
         ser.reset_input_buffer()
         ser.write((command + "\n").encode("ascii"))
         ser.flush()
@@ -39,16 +44,23 @@ def send_serial_command(port: str, baud: int, command: str, timeout_s: float = 3
         while time.monotonic() < deadline:
             raw = ser.readline()
             if not raw:
-                if responses:
-                    break
                 continue
             line = raw.decode("utf-8", errors="replace").strip()
-            if line:
-                responses.append(line)
-                if line.startswith("TSAUTH ") and not line.startswith("TSAUTH READY"):
-                    break
+            if not line:
+                continue
+            if _is_tsauth_reply(line):
+                replies.append(line)
+                break
+            telemetry.append(line)
 
-    return 0, responses
+    for info_line in telemetry:
+        print(f"[device] {info_line}", file=sys.stderr)
+
+    if not replies:
+        print(f"Error: Timed out waiting for TSAUTH reply to '{command}'.", file=sys.stderr)
+        return 1, replies
+
+    return 0, replies
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -79,7 +91,7 @@ def main(argv: list[str] | None = None) -> int:
             return rc
         for line in lines:
             print(line)
-        return 0 if lines else 1
+        return 0 if any(line.startswith("TSAUTH STATUS ") for line in lines) else 1
 
     if args.service_reset:
         if not args.confirm:

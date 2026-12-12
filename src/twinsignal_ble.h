@@ -17,6 +17,24 @@ struct PreviewSnapshot {
   TwinSignalRuntimeConfig config;
 };
 
+struct LiveTelemetry {
+  uint32_t nowMs = 0;
+  bool brakeActive = false;
+  bool brakeRawActive = false;
+  bool brakePinHigh = false;
+  bool brakeActiveLevelHigh = false;
+  bool leftActive = false;
+  bool leftRawActive = false;
+  bool rightActive = false;
+  bool rightRawActive = false;
+  bool indicatorPulse = false;
+  uint8_t startupPhase = 0;
+  bool brakeInputEnabled = false;
+  uint32_t brakeEdges = 0;
+  uint32_t leftEdges = 0;
+  uint32_t rightEdges = 0;
+};
+
 #if defined(ARDUINO_ARCH_ESP32)
 void begin(TwinSignalRuntimeConfig& cfg, ConfigApplyFn onConfigApplied, bool brakeInputEnabled);
 void maintainPreview(
@@ -30,21 +48,7 @@ void maintainPreview(
 );
 bool previewSnapshot(uint32_t nowMs, PreviewSnapshot& out);
 void poll(
-    uint32_t nowMs,
-    bool brakeActive,
-    bool brakeRawActive,
-    bool brakePinHigh,
-    bool brakeActiveLevelHigh,
-    bool leftActive,
-    bool leftRawActive,
-    bool rightActive,
-    bool rightRawActive,
-    bool indicatorPulse,
-    uint8_t startupPhase,
-    bool brakeInputEnabled,
-    uint32_t brakeEdges,
-    uint32_t leftEdges,
-    uint32_t rightEdges,
+    const LiveTelemetry& telemetry,
     TwinSignalRuntimeConfig& cfg,
     ConfigApplyFn onConfigApplied
 );
@@ -52,14 +56,7 @@ void poll(
 inline void begin(TwinSignalRuntimeConfig&, ConfigApplyFn, bool) {}
 inline void maintainPreview(uint32_t, bool, bool, bool, bool, TwinSignalRuntimeConfig&, ConfigApplyFn) {}
 inline bool previewSnapshot(uint32_t, PreviewSnapshot&) { return false; }
-inline void poll(
-    uint32_t,
-    bool, bool, bool, bool,
-    bool, bool, bool, bool,
-    bool, uint8_t, bool,
-    uint32_t, uint32_t, uint32_t,
-    TwinSignalRuntimeConfig&, ConfigApplyFn
-) {}
+inline void poll(const LiveTelemetry&, TwinSignalRuntimeConfig&, ConfigApplyFn) {}
 #endif
 
 } // namespace TwinSignalBle

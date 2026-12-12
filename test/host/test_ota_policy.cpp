@@ -48,8 +48,16 @@ int main() {
                 "TwinSignal known-flag mask must match the PulseShift OTA_TRAILER_FLAG_KNOWN_MASK");
   static_assert(sizeof(TwinSignalOtaTrailer) == 76, "trailer must stay 76 bytes");
 
-  printf("PASS: TSOT trailer policy (signed accepted, unsigned accepted,\n");
-  printf("      missing/stray signature malformed, unknown flags rejected,\n");
-  printf("      flags contract identical to PulseShift PSOT)\n");
+  // Signature acceptance policy: signed always allowed, malformed always rejected,
+  // unsigned allowed only when TWINSIGNAL_ALLOW_UNSIGNED_OTA != 0.
+  assert(twinsignal_ota::isSignatureModeAllowed(SignatureMode::Signed));
+  assert(!twinsignal_ota::isSignatureModeAllowed(SignatureMode::Malformed));
+#if TWINSIGNAL_ALLOW_UNSIGNED_OTA != 0
+  assert(twinsignal_ota::isSignatureModeAllowed(SignatureMode::Unsigned));
+  printf("PASS: TSOT trailer policy (unsigned explicitly enabled for dev/bench)\n");
+#else
+  assert(!twinsignal_ota::isSignatureModeAllowed(SignatureMode::Unsigned));
+  printf("PASS: TSOT trailer policy (signed-only enforced in production; unsigned rejected)\n");
+#endif
   return 0;
 }

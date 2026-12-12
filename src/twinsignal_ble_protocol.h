@@ -264,6 +264,10 @@ inline bool twinsignalOpRequiresOwnerSession(uint8_t opcode) {
   }
 }
 
+#ifndef TWINSIGNAL_ALLOW_OPEN_RESTART
+#define TWINSIGNAL_ALLOW_OPEN_RESTART 0
+#endif
+
 // v3.3 Optional Authentication: in Normal mode (TS_AUTH_MODE_NORMAL), basic
 // configuration and maintenance commands do not require a PIN session, while
 // security management (0x30-0x34) and OTA operations (0x60-0x64) remain gated.
@@ -278,7 +282,9 @@ inline bool twinsignalOpAllowedWithoutAuthInNormalMode(uint8_t opcode) {
     case TS_OP_SET_ANIMATION_CONFIG:
     case TS_OP_SAVE_CONFIG:
     case TS_OP_RESTORE_DEFAULTS:
+#if TWINSIGNAL_ALLOW_OPEN_RESTART
     case TS_OP_RESTART_DEVICE:
+#endif
     case TS_OP_HARDWARE_PREVIEW:
       return true;
     default:
@@ -362,6 +368,38 @@ struct TwinSignalRuntimeConfig {
   TwinSignalRgb passColor           = TWINSIGNAL_DEFAULT_PASS_RGB;
   TwinSignalRgb startupColor        = TWINSIGNAL_DEFAULT_STARTUP_RGB;
 };
+
+inline constexpr bool operator==(const TwinSignalRuntimeConfig& a, const TwinSignalRuntimeConfig& b) {
+  return a.brightness == b.brightness &&
+         a.leftPixelCount == b.leftPixelCount &&
+         a.rightPixelCount == b.rightPixelCount &&
+         a.leftReverseSweep == b.leftReverseSweep &&
+         a.rightReverseSweep == b.rightReverseSweep &&
+         a.indicatorPeriodMs == b.indicatorPeriodMs &&
+         a.indicatorOnMs == b.indicatorOnMs &&
+         a.sweepDurationMs == b.sweepDurationMs &&
+         a.indicatorFadeMs == b.indicatorFadeMs &&
+         a.brakeStrobeMs == b.brakeStrobeMs &&
+         a.brakeStrobeStepMs == b.brakeStrobeStepMs &&
+         a.runStartupAnimation == b.runStartupAnimation &&
+         a.skipStartupOnBrake == b.skipStartupOnBrake &&
+         a.configRevision == b.configRevision &&
+         a.animationSpeedPct == b.animationSpeedPct &&
+         a.indicatorEffect == b.indicatorEffect &&
+         a.brakeEffect == b.brakeEffect &&
+         a.startupEffect == b.startupEffect &&
+         a.passEffect == b.passEffect &&
+         a.tailColor == b.tailColor &&
+         a.brakeColor == b.brakeColor &&
+         a.leftIndicatorColor == b.leftIndicatorColor &&
+         a.rightIndicatorColor == b.rightIndicatorColor &&
+         a.passColor == b.passColor &&
+         a.startupColor == b.startupColor;
+}
+
+inline constexpr bool operator!=(const TwinSignalRuntimeConfig& a, const TwinSignalRuntimeConfig& b) {
+  return !(a == b);
+}
 
 inline bool isValidBrakeRgb(const TwinSignalRgb& c) {
   return c.r >= 128u && c.g <= (c.r / 3u) && c.b <= (c.r / 3u);
@@ -648,6 +686,76 @@ struct TwinSignalOtaTrailer {
   uint8_t  signature[64];   // Raw NIST P-256 ECDSA r[32] || s[32], or zeros
 };
 
+struct TwinSignalCmdHeaderV3 {
+  uint8_t  version;
+  uint8_t  opcode;
+  uint32_t counter;
+  uint16_t payloadLength;
+  uint8_t  flags;
+};
+
+struct TwinSignalSetBrightnessPayload {
+  uint8_t brightness;
+};
+
+struct TwinSignalSetStripConfigPayload {
+  uint8_t  side;
+  uint16_t pixelCount;
+  uint8_t  reverseSweep;
+};
+
+struct TwinSignalSetIndicatorTimePayload {
+  uint16_t indicatorPeriodMs;
+  uint16_t indicatorOnMs;
+  uint16_t sweepDurationMs;
+  uint16_t indicatorFadeMs;
+};
+
+struct TwinSignalSetBrakeStrobePayload {
+  uint16_t brakeStrobeMs;
+  uint16_t brakeStrobeStepMs;
+};
+
+struct TwinSignalSetStartupOptionsPayload {
+  uint8_t runStartupAnimation;
+  uint8_t skipStartupOnBrake;
+};
+
+struct TwinSignalSetRgbPayload {
+  TwinSignalRgb tailColor;
+  TwinSignalRgb brakeColor;
+  TwinSignalRgb leftIndicatorColor;
+  TwinSignalRgb rightIndicatorColor;
+  TwinSignalRgb passColor;
+  TwinSignalRgb startupColor;
+};
+
+struct TwinSignalSetAnimPayload {
+  uint8_t animationSpeedPct;
+  uint8_t indicatorEffect;
+  uint8_t brakeEffect;
+  uint8_t startupEffect;
+  uint8_t passEffect;
+};
+
+struct TwinSignalSetModePayload {
+  uint8_t value;
+};
+
+struct TwinSignalRenameDevicePayload {
+  uint8_t clientId[TWINSIGNAL_AUTH_CLIENT_ID_BYTES];
+  uint8_t labelLen;
+  uint8_t label[TWINSIGNAL_AUTH_LABEL_MAX_BYTES];
+};
+
+struct TwinSignalOtaBeginPayload {
+  uint32_t totalSize;
+};
+
+struct TwinSignalOtaDataHeader {
+  uint16_t chunkIndex;
+};
+
 #pragma pack(pop)
 
 static_assert(sizeof(TwinSignalLiveStatePacket) == 20, "TwinSignalLiveStatePacket must be 20 bytes");
@@ -667,3 +775,15 @@ static_assert(sizeof(TwinSignalCapabilitiesPacket) == 20, "TwinSignalCapabilitie
 static_assert(sizeof(TwinSignalDeviceIdentityPacket) == 16, "TwinSignalDeviceIdentityPacket must be 16 bytes");
 static_assert(sizeof(TwinSignalLightingExtPacket) == 32, "TwinSignalLightingExtPacket must be 32 bytes");
 static_assert(sizeof(TwinSignalOtaTrailer) == 76, "TwinSignalOtaTrailer must be 76 bytes");
+static_assert(sizeof(TwinSignalCmdHeaderV3) == TWINSIGNAL_CMD_V3_HEADER_BYTES, "TwinSignalCmdHeaderV3 must be 9 bytes");
+static_assert(sizeof(TwinSignalSetBrightnessPayload) == 1, "TwinSignalSetBrightnessPayload must be 1 byte");
+static_assert(sizeof(TwinSignalSetStripConfigPayload) == 4, "TwinSignalSetStripConfigPayload must be 4 bytes");
+static_assert(sizeof(TwinSignalSetIndicatorTimePayload) == 8, "TwinSignalSetIndicatorTimePayload must be 8 bytes");
+static_assert(sizeof(TwinSignalSetBrakeStrobePayload) == 4, "TwinSignalSetBrakeStrobePayload must be 4 bytes");
+static_assert(sizeof(TwinSignalSetStartupOptionsPayload) == 2, "TwinSignalSetStartupOptionsPayload must be 2 bytes");
+static_assert(sizeof(TwinSignalSetRgbPayload) == 18, "TwinSignalSetRgbPayload must be 18 bytes");
+static_assert(sizeof(TwinSignalSetAnimPayload) == 5, "TwinSignalSetAnimPayload must be 5 bytes");
+static_assert(sizeof(TwinSignalSetModePayload) == 1, "TwinSignalSetModePayload must be 1 byte");
+static_assert(sizeof(TwinSignalRenameDevicePayload) == 41, "TwinSignalRenameDevicePayload must be 41 bytes");
+static_assert(sizeof(TwinSignalOtaBeginPayload) == 4, "TwinSignalOtaBeginPayload must be 4 bytes");
+static_assert(sizeof(TwinSignalOtaDataHeader) == 2, "TwinSignalOtaDataHeader must be 2 bytes");
