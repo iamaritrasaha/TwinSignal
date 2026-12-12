@@ -6,11 +6,11 @@
 #include <stddef.h>
 
 #define TWINSIGNAL_FW_VERSION_MAJOR 1
-#define TWINSIGNAL_FW_VERSION_MINOR 2
+#define TWINSIGNAL_FW_VERSION_MINOR 3
 #define TWINSIGNAL_FW_VERSION_PATCH 0
 
 #define TWINSIGNAL_BLE_PROTOCOL_MAJOR 3
-#define TWINSIGNAL_BLE_PROTOCOL_MINOR 2
+#define TWINSIGNAL_BLE_PROTOCOL_MINOR 3
 
 #define TWINSIGNAL_PRODUCT_ID       0x0002
 #define TWINSIGNAL_HARDWARE_FAMILY  0x02 // ESP32-C3
@@ -29,6 +29,7 @@
 #define TWINSIGNAL_CHAR_AUTH_PROOF_UUID      "fe13d21b-3d4f-4b9d-a21c-92782ecb4000"
 #define TWINSIGNAL_CHAR_AUTH_STATUS_UUID     "fe13d21c-3d4f-4b9d-a21c-92782ecb4000"
 #define TWINSIGNAL_CHAR_AUTH_DEVICES_UUID    "fe13d21d-3d4f-4b9d-a21c-92782ecb4000"
+#define TWINSIGNAL_CHAR_LIGHTING_EXT_UUID    "fe13d21e-3d4f-4b9d-a21c-92782ecb4000"
 
 #define TWINSIGNAL_AUTH_KEY_BYTES            32
 #define TWINSIGNAL_AUTH_SALT_BYTES           16
@@ -94,8 +95,89 @@ enum TwinSignalSecurityFlag : uint8_t {
   TS_SECURITY_LOCKED_OUT         = 0x08,
   TS_SECURITY_HAS_PAIRED_DEVICES = 0x10,
   TS_SECURITY_RECOVERY_SET       = 0x20,
-  TS_SECURITY_OTA_OWNER_ONLY     = 0x40 // new in v3.2: OTA write path is owner-gated
+  TS_SECURITY_OTA_OWNER_ONLY     = 0x40, // new in v3.2: OTA write path is owner-gated
+  TS_SECURITY_OPTIONAL_AUTH      = 0x80  // new in v3.3: Normal / Protected auth modes supported
 };
+
+enum TwinSignalAuthMode : uint8_t {
+  TS_AUTH_MODE_NORMAL    = 0,
+  TS_AUTH_MODE_PROTECTED = 1
+};
+
+enum TwinSignalFeatureMask : uint32_t {
+  TS_FEATURE_CUSTOM_RGB       = 0x00000400u,
+  TS_FEATURE_ANIMATION_CONFIG = 0x00000800u,
+  TS_FEATURE_OPTIONAL_AUTH    = 0x00001000u,
+  TS_FEATURE_LED_COUNT_12_24  = 0x00002000u,
+  TS_FEATURE_MASK_V3_3        = 0x00003FFFu
+};
+
+enum TwinSignalCommandHeaderFlag : uint8_t {
+  TS_CMD_FLAG_NONE        = 0x00,
+  TS_CMD_FLAG_OPEN_NORMAL = 0x01
+};
+
+enum TwinSignalIndicatorEffect : uint8_t {
+  TS_IND_EFFECT_SWEEP = 0,
+  TS_IND_EFFECT_SOLID = 1,
+  TS_IND_EFFECT_PULSE = 2
+};
+
+enum TwinSignalBrakeEffect : uint8_t {
+  TS_BRAKE_EFFECT_STROBE_SOLID = 0,
+  TS_BRAKE_EFFECT_SOLID        = 1,
+  TS_BRAKE_EFFECT_PULSE_HOLD   = 2
+};
+
+enum TwinSignalStartupEffect : uint8_t {
+  TS_STARTUP_EFFECT_COMET_FILL    = 0,
+  TS_STARTUP_EFFECT_CENTER_EXPAND = 1,
+  TS_STARTUP_EFFECT_PULSE_WAVE    = 2
+};
+
+enum TwinSignalPassEffect : uint8_t {
+  TS_PASS_EFFECT_DOUBLE_FLASH = 0,
+  TS_PASS_EFFECT_SWEEP_FLASH  = 1,
+  TS_PASS_EFFECT_SOLID_FLASH  = 2
+};
+
+inline constexpr uint16_t TWINSIGNAL_MIN_PIXELS = 12u;
+inline constexpr uint16_t TWINSIGNAL_MAX_PIXELS = 24u;
+inline constexpr uint16_t TWINSIGNAL_DEFAULT_PIXELS = 12u;
+inline constexpr uint8_t TWINSIGNAL_MIN_BRIGHTNESS = 25u;
+inline constexpr uint8_t TWINSIGNAL_MIN_ANIMATION_SPEED_PCT = 50u;
+inline constexpr uint8_t TWINSIGNAL_MAX_ANIMATION_SPEED_PCT = 200u;
+inline constexpr uint8_t TWINSIGNAL_DEFAULT_ANIMATION_SPEED_PCT = 100u;
+
+struct TwinSignalRgb {
+  uint8_t r;
+  uint8_t g;
+  uint8_t b;
+};
+
+inline constexpr bool operator==(const TwinSignalRgb& a, const TwinSignalRgb& b) {
+  return a.r == b.r && a.g == b.g && a.b == b.b;
+}
+
+inline constexpr bool operator!=(const TwinSignalRgb& a, const TwinSignalRgb& b) {
+  return !(a == b);
+}
+
+inline constexpr TwinSignalRgb TWINSIGNAL_DEFAULT_TAIL_RGB      = {128u, 0u, 0u};
+inline constexpr TwinSignalRgb TWINSIGNAL_DEFAULT_BRAKE_RGB     = {255u, 0u, 0u};
+inline constexpr TwinSignalRgb TWINSIGNAL_DEFAULT_INDICATOR_RGB = {255u, 105u, 0u};
+inline constexpr TwinSignalRgb TWINSIGNAL_DEFAULT_PASS_RGB      = {255u, 255u, 255u};
+inline constexpr TwinSignalRgb TWINSIGNAL_DEFAULT_STARTUP_RGB   = {255u, 0u, 0u};
+
+inline constexpr bool isValidTwinSignalLedCount(uint16_t count) {
+  return count >= TWINSIGNAL_MIN_PIXELS && count <= TWINSIGNAL_MAX_PIXELS && (count % 2u) == 0u;
+}
+
+inline uint16_t normalizeTwinSignalLedCount(uint16_t count) {
+  if (count <= TWINSIGNAL_MIN_PIXELS) return TWINSIGNAL_MIN_PIXELS;
+  if (count >= TWINSIGNAL_MAX_PIXELS) return TWINSIGNAL_MAX_PIXELS;
+  return static_cast<uint16_t>(count & ~1u);
+}
 
 enum TwinSignalAuthorizedDeviceFlag : uint8_t {
   TS_DEVICE_FLAG_CURRENT_SESSION = 0x01,
@@ -138,12 +220,15 @@ enum TwinSignalConfigOpcode : uint8_t {
   TS_OP_SET_INDICATOR_TIME   = 0x12,
   TS_OP_SET_BRAKE_STROBE     = 0x13,
   TS_OP_SET_STARTUP_OPTIONS  = 0x14,
+  TS_OP_SET_RGB_CONFIG       = 0x15, // v3.3: 18B (6 x RGB3: tail, brake, leftInd, rightInd, pass, startup)
+  TS_OP_SET_ANIMATION_CONFIG = 0x16, // v3.3: 5B (speedPct, indEffect, brakeEffect, startupEffect, passEffect)
   TS_OP_SAVE_CONFIG          = 0x20,
   TS_OP_RESTORE_DEFAULTS     = 0x21,
   TS_OP_SET_ENROLLMENT_WIN   = 0x30, // Owner-only: 1B payload (1=open 60s, 0=close)
   TS_OP_REVOKE_DEVICE        = 0x31, // Owner-only: 16B clientId (non-owner devices)
   TS_OP_REVOKE_OTHER_DEVICES = 0x32, // Owner-only: revokes all non-owner devices
   TS_OP_RENAME_DEVICE        = 0x33, // Owner-only: 16B clientId + 1B labelLen + 24B label
+  TS_OP_SET_AUTH_MODE        = 0x34, // Owner-only (v3.3): 1B mode (0=Normal, 1=Protected)
   TS_OP_RESTART_DEVICE       = 0x51,
   TS_OP_OTA_BEGIN            = 0x60,
   TS_OP_OTA_DATA             = 0x61,
@@ -155,7 +240,7 @@ enum TwinSignalConfigOpcode : uint8_t {
 // Unified BLE auth spec v3.2 (Section 11): the OTA write path (BEGIN, DATA,
 // END, CONFIRM) requires an OWNER session. OTA_ABORT and every non-owner
 // opcode stay available to any authorized session; the device-management
-// opcodes (0x30-0x33) keep their own per-case owner gates. The firmware
+// opcodes (0x30-0x34) keep their own per-case owner gates. The firmware
 // dispatcher and the host test suite evaluate this exact function so the
 // gate cannot drift between them.
 inline bool twinsignalOpRequiresOwnerSession(uint8_t opcode) {
@@ -168,6 +253,62 @@ inline bool twinsignalOpRequiresOwnerSession(uint8_t opcode) {
     default:
       return false;
   }
+}
+
+// v3.3 Optional Authentication: in Normal mode (TS_AUTH_MODE_NORMAL), basic
+// configuration and maintenance commands do not require a PIN session, while
+// security management (0x30-0x34) and OTA operations (0x60-0x64) remain gated.
+inline bool twinsignalOpAllowedWithoutAuthInNormalMode(uint8_t opcode) {
+  switch (opcode) {
+    case TS_OP_SET_BRIGHTNESS:
+    case TS_OP_SET_STRIP_CONFIG:
+    case TS_OP_SET_INDICATOR_TIME:
+    case TS_OP_SET_BRAKE_STROBE:
+    case TS_OP_SET_STARTUP_OPTIONS:
+    case TS_OP_SET_RGB_CONFIG:
+    case TS_OP_SET_ANIMATION_CONFIG:
+    case TS_OP_SAVE_CONFIG:
+    case TS_OP_RESTORE_DEFAULTS:
+    case TS_OP_RESTART_DEVICE:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// Coherent permission evaluator shared between firmware and host tests.
+inline bool twinsignalAuthorizeCommand(
+    uint8_t authMode,
+    bool sessionAuthorized,
+    bool isOwnerSession,
+    uint8_t opcode
+) {
+  if (twinsignalOpRequiresOwnerSession(opcode)) {
+    return sessionAuthorized && isOwnerSession;
+  }
+  switch (opcode) {
+    case TS_OP_SET_ENROLLMENT_WIN:
+    case TS_OP_REVOKE_DEVICE:
+    case TS_OP_REVOKE_OTHER_DEVICES:
+    case TS_OP_RENAME_DEVICE:
+    case TS_OP_SET_AUTH_MODE:
+      return sessionAuthorized && isOwnerSession;
+    case TS_OP_OTA_ABORT:
+      return sessionAuthorized;
+    default:
+      break;
+  }
+  if (sessionAuthorized) return true;
+  if (authMode == TS_AUTH_MODE_NORMAL) {
+    return twinsignalOpAllowedWithoutAuthInNormalMode(opcode);
+  }
+  return false;
+}
+
+inline uint8_t migrateLegacyAuthMode(bool ownerClaimed, bool hasStoredAuthMode, uint8_t storedAuthMode) {
+  if (!ownerClaimed) return TS_AUTH_MODE_NORMAL;
+  if (!hasStoredAuthMode) return TS_AUTH_MODE_PROTECTED;
+  return (storedAuthMode == TS_AUTH_MODE_NORMAL) ? TS_AUTH_MODE_NORMAL : TS_AUTH_MODE_PROTECTED;
 }
 
 enum TwinSignalStatusCode : uint8_t {
@@ -185,32 +326,106 @@ enum TwinSignalStatusCode : uint8_t {
 };
 
 struct TwinSignalRuntimeConfig {
-  uint8_t  brightness;
-  uint16_t leftPixelCount;
-  uint16_t rightPixelCount;
-  bool     leftReverseSweep;
-  bool     rightReverseSweep;
-  uint16_t indicatorPeriodMs;
-  uint16_t indicatorOnMs;
-  uint16_t sweepDurationMs;
-  uint16_t indicatorFadeMs;
-  uint16_t brakeStrobeMs;
-  uint16_t brakeStrobeStepMs;
-  bool     runStartupAnimation;
-  bool     skipStartupOnBrake;
-  uint32_t configRevision;
+  uint8_t       brightness;
+  uint16_t      leftPixelCount;
+  uint16_t      rightPixelCount;
+  bool          leftReverseSweep;
+  bool          rightReverseSweep;
+  uint16_t      indicatorPeriodMs;
+  uint16_t      indicatorOnMs;
+  uint16_t      sweepDurationMs;
+  uint16_t      indicatorFadeMs;
+  uint16_t      brakeStrobeMs;
+  uint16_t      brakeStrobeStepMs;
+  bool          runStartupAnimation;
+  bool          skipStartupOnBrake;
+  uint32_t      configRevision;
+  uint8_t       animationSpeedPct = TWINSIGNAL_DEFAULT_ANIMATION_SPEED_PCT;
+  uint8_t       indicatorEffect   = TS_IND_EFFECT_SWEEP;
+  uint8_t       brakeEffect       = TS_BRAKE_EFFECT_STROBE_SOLID;
+  uint8_t       startupEffect     = TS_STARTUP_EFFECT_COMET_FILL;
+  uint8_t       passEffect        = TS_PASS_EFFECT_DOUBLE_FLASH;
+  TwinSignalRgb tailColor           = TWINSIGNAL_DEFAULT_TAIL_RGB;
+  TwinSignalRgb brakeColor          = TWINSIGNAL_DEFAULT_BRAKE_RGB;
+  TwinSignalRgb leftIndicatorColor  = TWINSIGNAL_DEFAULT_INDICATOR_RGB;
+  TwinSignalRgb rightIndicatorColor = TWINSIGNAL_DEFAULT_INDICATOR_RGB;
+  TwinSignalRgb passColor           = TWINSIGNAL_DEFAULT_PASS_RGB;
+  TwinSignalRgb startupColor        = TWINSIGNAL_DEFAULT_STARTUP_RGB;
 };
 
+inline bool isValidBrakeRgb(const TwinSignalRgb& c) {
+  return c.r >= 128u && c.g <= (c.r / 3u) && c.b <= (c.r / 3u);
+}
+
+inline bool isValidTailRgb(const TwinSignalRgb& c) {
+  return c.r >= 40u && c.g <= (c.r / 3u) && c.b <= (c.r / 3u);
+}
+
+inline bool isValidIndicatorRgb(const TwinSignalRgb& c) {
+  return c.r >= 128u && c.b <= 64u;
+}
+
+inline bool isValidEffectRgb(const TwinSignalRgb& c) {
+  return c.r > 0u || c.g > 0u || c.b > 0u;
+}
+
+inline bool validateTwinSignalColors(const TwinSignalRuntimeConfig& cfg) {
+  return isValidTailRgb(cfg.tailColor) &&
+         isValidBrakeRgb(cfg.brakeColor) &&
+         isValidIndicatorRgb(cfg.leftIndicatorColor) &&
+         isValidIndicatorRgb(cfg.rightIndicatorColor) &&
+         isValidEffectRgb(cfg.passColor) &&
+         isValidEffectRgb(cfg.startupColor);
+}
+
+inline bool validateTwinSignalAnimation(const TwinSignalRuntimeConfig& cfg) {
+  if (cfg.animationSpeedPct < TWINSIGNAL_MIN_ANIMATION_SPEED_PCT ||
+      cfg.animationSpeedPct > TWINSIGNAL_MAX_ANIMATION_SPEED_PCT) {
+    return false;
+  }
+  if (cfg.indicatorEffect > TS_IND_EFFECT_PULSE) return false;
+  if (cfg.brakeEffect > TS_BRAKE_EFFECT_PULSE_HOLD) return false;
+  if (cfg.startupEffect > TS_STARTUP_EFFECT_PULSE_WAVE) return false;
+  if (cfg.passEffect > TS_PASS_EFFECT_SOLID_FLASH) return false;
+  return true;
+}
+
 inline bool validateTwinSignalConfig(const TwinSignalRuntimeConfig& cfg) {
-  if (cfg.leftPixelCount < 1 || cfg.leftPixelCount > 120) return false;
-  if (cfg.rightPixelCount < 1 || cfg.rightPixelCount > 120) return false;
+  if (cfg.brightness < TWINSIGNAL_MIN_BRIGHTNESS) return false;
+  if (!isValidTwinSignalLedCount(cfg.leftPixelCount)) return false;
+  if (!isValidTwinSignalLedCount(cfg.rightPixelCount)) return false;
   if (cfg.indicatorPeriodMs == 0 || cfg.indicatorOnMs == 0) return false;
   if (cfg.indicatorOnMs > cfg.indicatorPeriodMs) return false;
   if (cfg.indicatorFadeMs == 0 || cfg.indicatorFadeMs >= cfg.indicatorOnMs) return false;
   if (cfg.sweepDurationMs == 0) return false;
   if (static_cast<uint32_t>(cfg.sweepDurationMs) + cfg.indicatorFadeMs > cfg.indicatorOnMs) return false;
   if (cfg.brakeStrobeStepMs == 0) return false;
+  if (!validateTwinSignalAnimation(cfg)) return false;
+  if (!validateTwinSignalColors(cfg)) return false;
   return true;
+}
+
+// Safely migrates legacy NVS config fields (e.g. out-of-range pixel counts or
+// low brightness) without discarding valid timing/reversal/startup settings.
+inline bool migrateLegacyTwinSignalConfig(TwinSignalRuntimeConfig& cfg) {
+  if (cfg.brightness < TWINSIGNAL_MIN_BRIGHTNESS) cfg.brightness = TWINSIGNAL_MIN_BRIGHTNESS;
+  cfg.leftPixelCount = normalizeTwinSignalLedCount(cfg.leftPixelCount);
+  cfg.rightPixelCount = normalizeTwinSignalLedCount(cfg.rightPixelCount);
+  if (cfg.animationSpeedPct < TWINSIGNAL_MIN_ANIMATION_SPEED_PCT ||
+      cfg.animationSpeedPct > TWINSIGNAL_MAX_ANIMATION_SPEED_PCT) {
+    cfg.animationSpeedPct = TWINSIGNAL_DEFAULT_ANIMATION_SPEED_PCT;
+  }
+  if (cfg.indicatorEffect > TS_IND_EFFECT_PULSE) cfg.indicatorEffect = TS_IND_EFFECT_SWEEP;
+  if (cfg.brakeEffect > TS_BRAKE_EFFECT_PULSE_HOLD) cfg.brakeEffect = TS_BRAKE_EFFECT_STROBE_SOLID;
+  if (cfg.startupEffect > TS_STARTUP_EFFECT_PULSE_WAVE) cfg.startupEffect = TS_STARTUP_EFFECT_COMET_FILL;
+  if (cfg.passEffect > TS_PASS_EFFECT_SOLID_FLASH) cfg.passEffect = TS_PASS_EFFECT_DOUBLE_FLASH;
+  if (!isValidTailRgb(cfg.tailColor)) cfg.tailColor = TWINSIGNAL_DEFAULT_TAIL_RGB;
+  if (!isValidBrakeRgb(cfg.brakeColor)) cfg.brakeColor = TWINSIGNAL_DEFAULT_BRAKE_RGB;
+  if (!isValidIndicatorRgb(cfg.leftIndicatorColor)) cfg.leftIndicatorColor = TWINSIGNAL_DEFAULT_INDICATOR_RGB;
+  if (!isValidIndicatorRgb(cfg.rightIndicatorColor)) cfg.rightIndicatorColor = TWINSIGNAL_DEFAULT_INDICATOR_RGB;
+  if (!isValidEffectRgb(cfg.passColor)) cfg.passColor = TWINSIGNAL_DEFAULT_PASS_RGB;
+  if (!isValidEffectRgb(cfg.startupColor)) cfg.startupColor = TWINSIGNAL_DEFAULT_STARTUP_RGB;
+  return validateTwinSignalConfig(cfg);
 }
 
 #pragma pack(push, 1)
@@ -387,11 +602,28 @@ struct TwinSignalDeviceIdentityPacket {
   uint16_t productId;             // 0x0002 = TwinSignal
   uint8_t  hardwareFamily;        // 0x02 = ESP32-C3
   uint8_t  protocolMajor;         // 3
-  uint8_t  protocolMinor;         // 3.2 (TWINSIGNAL_BLE_PROTOCOL_MINOR)
+  uint8_t  protocolMinor;         // 3.3 (TWINSIGNAL_BLE_PROTOCOL_MINOR)
   uint8_t  firmwareMajor;
   uint8_t  firmwareMinor;
   uint8_t  firmwarePatch;
   uint8_t  reserved[7];
+};
+
+struct TwinSignalLightingExtPacket {
+  uint8_t  version;              // 1
+  uint8_t  animationSpeedPct;    // 50..200 (100 = 1.0x)
+  uint8_t  indicatorEffect;      // TwinSignalIndicatorEffect
+  uint8_t  brakeEffect;          // TwinSignalBrakeEffect
+  uint8_t  startupEffect;        // TwinSignalStartupEffect
+  uint8_t  passEffect;           // TwinSignalPassEffect
+  uint8_t  tailRgb[3];
+  uint8_t  brakeRgb[3];
+  uint8_t  leftIndicatorRgb[3];
+  uint8_t  rightIndicatorRgb[3];
+  uint8_t  passRgb[3];
+  uint8_t  startupRgb[3];
+  uint32_t configRevision;
+  uint8_t  reserved[4];
 };
 
 #define TWINSIGNAL_OTA_TRAILER_FLAG_UNSIGNED   0x01
@@ -423,4 +655,5 @@ static_assert(sizeof(TwinSignalAuthorizedDeviceEntry) == 42, "TwinSignalAuthoriz
 static_assert(sizeof(TwinSignalConfigSnapshotPacket) == 28, "TwinSignalConfigSnapshotPacket must be 28 bytes");
 static_assert(sizeof(TwinSignalCapabilitiesPacket) == 20, "TwinSignalCapabilitiesPacket must be 20 bytes");
 static_assert(sizeof(TwinSignalDeviceIdentityPacket) == 16, "TwinSignalDeviceIdentityPacket must be 16 bytes");
+static_assert(sizeof(TwinSignalLightingExtPacket) == 32, "TwinSignalLightingExtPacket must be 32 bytes");
 static_assert(sizeof(TwinSignalOtaTrailer) == 76, "TwinSignalOtaTrailer must be 76 bytes");

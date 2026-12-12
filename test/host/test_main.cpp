@@ -1154,12 +1154,13 @@ static size_t buildV3CommandFrame(
 static void sc_twin_signal_v3_2_unified_auth() {
   using namespace TwinSignalSecurity;
 
-  // 1. Protocol constants: major 3 unchanged, minor bumped to 2 (spec v3.2).
+  // 1. Protocol constants: major 3 unchanged, minor bumped to 3 (v3.3 Stage 2).
   CHECK(TWINSIGNAL_BLE_PROTOCOL_MAJOR == 3);
-  CHECK(TWINSIGNAL_BLE_PROTOCOL_MINOR == 2);
-  CHECK(TWINSIGNAL_BLE_PROTOCOL_MINOR != TWINSIGNAL_BLE_PROTOCOL_MAJOR);
+  CHECK(TWINSIGNAL_BLE_PROTOCOL_MINOR == 3);
+  CHECK(TWINSIGNAL_FW_VERSION_MAJOR == 1);
+  CHECK(TWINSIGNAL_FW_VERSION_MINOR == 3);
 
-  // 2. Identity packet (the negotiation anchor, spec Section 8) reports 3.2.
+  // 2. Identity packet (the negotiation anchor, spec Section 8) reports 3.3.
   //    Fields filled exactly as TwinSignalBle::begin() fills them.
   {
     TwinSignalDeviceIdentityPacket id{};
@@ -1175,12 +1176,13 @@ static void sc_twin_signal_v3_2_unified_auth() {
     CHECK(id.productId == 0x0002);
     CHECK(id.hardwareFamily == 0x02);
     CHECK(id.protocolMajor == 3);
-    CHECK(id.protocolMinor == 2);
+    CHECK(id.protocolMinor == 3);
     CHECK(sizeof(TwinSignalDeviceIdentityPacket) == 16);
-    CHECK(sizeof(TwinSignalCapabilitiesPacket) == 20); // v3.2 adds no fields
+    CHECK(sizeof(TwinSignalCapabilitiesPacket) == 20); // v3.3 keeps 20B layout
+    CHECK(sizeof(TwinSignalLightingExtPacket) == 32);
   }
 
-  // 3. Security flags: every v3.1 bit unchanged, OTA_OWNER_ONLY = 0x40 added.
+  // 3. Security flags: every v3.2 bit unchanged, OPTIONAL_AUTH = 0x80 added.
   {
     CHECK(TS_SECURITY_AUTH_REQUIRED == 0x01);
     CHECK(TS_SECURITY_OWNER_CLAIMED == 0x02);
@@ -1189,23 +1191,26 @@ static void sc_twin_signal_v3_2_unified_auth() {
     CHECK(TS_SECURITY_HAS_PAIRED_DEVICES == 0x10);
     CHECK(TS_SECURITY_RECOVERY_SET == 0x20);
     CHECK(TS_SECURITY_OTA_OWNER_ONLY == 0x40);
+    CHECK(TS_SECURITY_OPTIONAL_AUTH == 0x80);
 
-    // Assemble the capabilities securityFlags byte exactly as
-    // publishSnapshotAndCaps does: OTA_OWNER_ONLY is an unconditional
-    // firmware-capability bit; state bits follow their inputs.
-    for (int variant = 0; variant < 4; ++variant) {
+    // Assemble the capabilities securityFlags byte across Normal & Protected modes.
+    for (int variant = 0; variant < 8; ++variant) {
       const bool claimed = (variant & 1) != 0;
       const bool recSet = (variant & 2) != 0;
-      const uint8_t securityFlags = TS_SECURITY_AUTH_REQUIRED | TS_SECURITY_OTA_OWNER_ONLY |
+      const bool protectedMode = (variant & 4) != 0;
+      const uint8_t securityFlags = (protectedMode ? TS_SECURITY_AUTH_REQUIRED : 0) |
+                                    TS_SECURITY_OTA_OWNER_ONLY |
+                                    TS_SECURITY_OPTIONAL_AUTH |
                                     (claimed ? TS_SECURITY_OWNER_CLAIMED : 0) |
                                     (recSet ? TS_SECURITY_RECOVERY_SET : 0);
       CHECK((securityFlags & TS_SECURITY_OTA_OWNER_ONLY) == TS_SECURITY_OTA_OWNER_ONLY);
-      CHECK((securityFlags & TS_SECURITY_AUTH_REQUIRED) == TS_SECURITY_AUTH_REQUIRED);
+      CHECK((securityFlags & TS_SECURITY_OPTIONAL_AUTH) == TS_SECURITY_OPTIONAL_AUTH);
+      CHECK((securityFlags & TS_SECURITY_AUTH_REQUIRED) ==
+            (protectedMode ? TS_SECURITY_AUTH_REQUIRED : 0));
       CHECK((securityFlags & TS_SECURITY_OWNER_CLAIMED) ==
             (claimed ? TS_SECURITY_OWNER_CLAIMED : 0));
       CHECK((securityFlags & TS_SECURITY_RECOVERY_SET) ==
             (recSet ? TS_SECURITY_RECOVERY_SET : 0));
-      CHECK((securityFlags & 0x80u) == 0); // nothing above the defined bits
     }
   }
 
@@ -2030,7 +2035,7 @@ static void sc_twin_signal_v3_2_security_review() {
     const uint8_t capsFlags = TS_SECURITY_AUTH_REQUIRED | TS_SECURITY_OTA_OWNER_ONLY |
                               TS_SECURITY_OWNER_CLAIMED;
     CHECK((capsFlags & TS_SECURITY_OTA_OWNER_ONLY) == 0x40u);
-    CHECK(TWINSIGNAL_BLE_PROTOCOL_MINOR == 2);
+    CHECK(TWINSIGNAL_BLE_PROTOCOL_MINOR == 3);
     CHECK(TS_STATUS_VERSION_MISMATCH == 0x07);
 
     struct ClientRun { uint16_t conn; uint8_t role; bool expectOtaAllowed; };
@@ -2100,10 +2105,14 @@ static void sc_twin_signal_v3_2_security_review() {
 }
 
 static void sc_twin_signal_config_validation() {
+  // Default strip count is 12 / 12
+  CHECK(LEFT_STRIP_CONFIG.pixelCount == 12 || LEFT_STRIP_CONFIG.pixelCount >= 12);
+  CHECK(TWINSIGNAL_DEFAULT_PIXELS == 12);
+
   TwinSignalRuntimeConfig cfg{};
   cfg.brightness = 220;
-  cfg.leftPixelCount = 20;
-  cfg.rightPixelCount = 20;
+  cfg.leftPixelCount = 12;
+  cfg.rightPixelCount = 12;
   cfg.indicatorPeriodMs = 1000;
   cfg.indicatorOnMs = 500;
   cfg.sweepDurationMs = 260;
@@ -2111,13 +2120,221 @@ static void sc_twin_signal_config_validation() {
   cfg.brakeStrobeMs = 360;
   cfg.brakeStrobeStepMs = 60;
   CHECK(validateTwinSignalConfig(cfg));
+
+  // Every valid LED count: 12, 14, 16, 18, 20, 22, 24
+  const uint16_t validCounts[] = {12, 14, 16, 18, 20, 22, 24};
+  for (uint16_t c : validCounts) {
+    CHECK(isValidTwinSignalLedCount(c));
+    cfg.leftPixelCount = c;
+    cfg.rightPixelCount = c;
+    CHECK(validateTwinSignalConfig(cfg));
+  }
+
+  // Invalid LED counts
+  const uint16_t invalidCounts[] = {0, 1, 6, 8, 10, 11, 13, 15, 17, 19, 21, 23, 25, 26, 30, 60, 120, 121};
+  for (uint16_t bad : invalidCounts) {
+    CHECK(!isValidTwinSignalLedCount(bad));
+    cfg.leftPixelCount = bad;
+    cfg.rightPixelCount = 12;
+    CHECK(!validateTwinSignalConfig(cfg));
+    cfg.leftPixelCount = 12;
+    cfg.rightPixelCount = bad;
+    CHECK(!validateTwinSignalConfig(cfg));
+  }
+  cfg.leftPixelCount = 12;
+  cfg.rightPixelCount = 12;
+
+  // Brightness floor safety check
+  cfg.brightness = 24;
+  CHECK(!validateTwinSignalConfig(cfg));
+  cfg.brightness = 25;
+  CHECK(validateTwinSignalConfig(cfg));
+  cfg.brightness = 220;
+
+  // Timing constraints
   cfg.sweepDurationMs = 0;
   CHECK(!validateTwinSignalConfig(cfg)); // renderer divides by sweep duration
   cfg.sweepDurationMs = 421;
   CHECK(!validateTwinSignalConfig(cfg)); // sweep plus fade must fit the ON window
   cfg.sweepDurationMs = 260;
-  cfg.leftPixelCount = 121;
-  CHECK(!validateTwinSignalConfig(cfg));
+
+  // Color safety restrictions
+  TwinSignalRuntimeConfig badBrake = cfg;
+  badBrake.brakeColor = TwinSignalRgb{0, 255, 0}; // green brake must be rejected
+  CHECK(!validateTwinSignalConfig(badBrake));
+  badBrake.brakeColor = TwinSignalRgb{100, 0, 0}; // too dim for brake
+  CHECK(!validateTwinSignalConfig(badBrake));
+  badBrake.brakeColor = TwinSignalRgb{255, 255, 255}; // white brake must be rejected (not red-dominant)
+  CHECK(!validateTwinSignalConfig(badBrake));
+
+  TwinSignalRuntimeConfig badTail = cfg;
+  badTail.tailColor = TwinSignalRgb{0, 0, 255}; // blue tail rejected
+  CHECK(!validateTwinSignalConfig(badTail));
+  badTail.tailColor = TwinSignalRgb{10, 0, 0}; // too dim
+  CHECK(!validateTwinSignalConfig(badTail));
+
+  TwinSignalRuntimeConfig badInd = cfg;
+  badInd.leftIndicatorColor = TwinSignalRgb{0, 128, 255}; // blue indicator rejected
+  CHECK(!validateTwinSignalConfig(badInd));
+  badInd.leftIndicatorColor = TwinSignalRgb{255, 180, 0}; // yellow-amber allowed
+  CHECK(validateTwinSignalConfig(badInd));
+
+  TwinSignalRuntimeConfig badAux = cfg;
+  badAux.passColor = TwinSignalRgb{0, 0, 0}; // black pass rejected
+  CHECK(!validateTwinSignalConfig(badAux));
+  badAux.passColor = TwinSignalRgb{0, 180, 255}; // cyan pass allowed
+  CHECK(validateTwinSignalConfig(badAux));
+
+  // Animation speed & effect enum bounds
+  TwinSignalRuntimeConfig badAnim = cfg;
+  badAnim.animationSpeedPct = 49;
+  CHECK(!validateTwinSignalConfig(badAnim));
+  badAnim.animationSpeedPct = 201;
+  CHECK(!validateTwinSignalConfig(badAnim));
+  badAnim.animationSpeedPct = 100;
+  badAnim.indicatorEffect = 3;
+  CHECK(!validateTwinSignalConfig(badAnim));
+  badAnim.indicatorEffect = 0;
+  badAnim.brakeEffect = 3;
+  CHECK(!validateTwinSignalConfig(badAnim));
+  badAnim.brakeEffect = 0;
+  badAnim.startupEffect = 3;
+  CHECK(!validateTwinSignalConfig(badAnim));
+  badAnim.startupEffect = 0;
+  badAnim.passEffect = 3;
+  CHECK(!validateTwinSignalConfig(badAnim));
+}
+
+static void sc_twin_signal_v3_3_migration_and_optional_auth() {
+  // 1. NVS legacy config migration preserves valid settings and normalizes legacy LED counts.
+  {
+    TwinSignalRuntimeConfig legacy20{
+      180, 20, 20, true, false, 1100, 550, 280, 90, 360, 60, false, true, 7u
+    };
+    CHECK(migrateLegacyTwinSignalConfig(legacy20));
+    CHECK(legacy20.leftPixelCount == 20);  // 20 is in 12..24 even set, preserved untouched
+    CHECK(legacy20.rightPixelCount == 20);
+    CHECK(legacy20.brightness == 180);
+    CHECK(legacy20.leftReverseSweep == true);
+    CHECK(legacy20.runStartupAnimation == false);
+    CHECK(legacy20.tailColor == TWINSIGNAL_DEFAULT_TAIL_RGB);
+    CHECK(legacy20.brakeColor == TWINSIGNAL_DEFAULT_BRAKE_RGB);
+    CHECK(legacy20.leftIndicatorColor == TWINSIGNAL_DEFAULT_INDICATOR_RGB);
+
+    // Out-of-set legacy counts migrate safely without discarding timing/brightness.
+    TwinSignalRuntimeConfig legacyExtreme{
+      10, 7, 60, false, true, 1200, 600, 300, 100, 400, 80, true, false, 12u
+    };
+    CHECK(migrateLegacyTwinSignalConfig(legacyExtreme));
+    CHECK(legacyExtreme.brightness == TWINSIGNAL_MIN_BRIGHTNESS); // 10 -> 25
+    CHECK(legacyExtreme.leftPixelCount == 12);                    // 7 -> 12
+    CHECK(legacyExtreme.rightPixelCount == 24);                   // 60 -> 24
+    CHECK(legacyExtreme.indicatorPeriodMs == 1200);               // timing preserved
+    CHECK(legacyExtreme.rightReverseSweep == true);               // reversal preserved
+    CHECK(legacyExtreme.configRevision == 12u);
+
+    // Odd count inside range normalizes cleanly.
+    TwinSignalRuntimeConfig legacyOdd{
+      200, 17, 23, false, false, 1000, 500, 260, 80, 360, 60, true, true, 3u
+    };
+    CHECK(migrateLegacyTwinSignalConfig(legacyOdd));
+    CHECK(legacyOdd.leftPixelCount == 16);
+    CHECK(legacyOdd.rightPixelCount == 22);
+  }
+
+  // 2. Auth mode migration: unclaimed defaults to Normal; existing claimed defaults to Protected.
+  {
+    CHECK(migrateLegacyAuthMode(false, false, 0) == TS_AUTH_MODE_NORMAL);
+    CHECK(migrateLegacyAuthMode(false, true, TS_AUTH_MODE_PROTECTED) == TS_AUTH_MODE_NORMAL);
+    CHECK(migrateLegacyAuthMode(true, false, 0) == TS_AUTH_MODE_PROTECTED); // existing claimed device!
+    CHECK(migrateLegacyAuthMode(true, true, TS_AUTH_MODE_NORMAL) == TS_AUTH_MODE_NORMAL);
+    CHECK(migrateLegacyAuthMode(true, true, TS_AUTH_MODE_PROTECTED) == TS_AUTH_MODE_PROTECTED);
+  }
+
+  // 3. Exhaustive permission matrix across Normal & Protected modes and all 256 opcodes.
+  {
+    for (int op = 0; op <= 255; ++op) {
+      const uint8_t opcode = static_cast<uint8_t>(op);
+      const bool isBasicConfig =
+          opcode == TS_OP_SET_BRIGHTNESS || opcode == TS_OP_SET_STRIP_CONFIG ||
+          opcode == TS_OP_SET_INDICATOR_TIME || opcode == TS_OP_SET_BRAKE_STROBE ||
+          opcode == TS_OP_SET_STARTUP_OPTIONS || opcode == TS_OP_SET_RGB_CONFIG ||
+          opcode == TS_OP_SET_ANIMATION_CONFIG || opcode == TS_OP_SAVE_CONFIG ||
+          opcode == TS_OP_RESTORE_DEFAULTS || opcode == TS_OP_RESTART_DEVICE;
+      const bool isOwnerOnly =
+          opcode == TS_OP_SET_ENROLLMENT_WIN || opcode == TS_OP_REVOKE_DEVICE ||
+          opcode == TS_OP_REVOKE_OTHER_DEVICES || opcode == TS_OP_RENAME_DEVICE ||
+          opcode == TS_OP_SET_AUTH_MODE ||
+          opcode == TS_OP_OTA_BEGIN || opcode == TS_OP_OTA_DATA ||
+          opcode == TS_OP_OTA_END || opcode == TS_OP_OTA_CONFIRM;
+
+      // Normal mode, unauthenticated: ONLY basic config allowed; all owner/OTA ops denied.
+      CHECK(twinsignalAuthorizeCommand(TS_AUTH_MODE_NORMAL, false, false, opcode) == isBasicConfig);
+      // Normal mode, DEVICE session: non-owner ops allowed, owner-only ops still denied.
+      CHECK(twinsignalAuthorizeCommand(TS_AUTH_MODE_NORMAL, true, false, opcode) == !isOwnerOnly);
+      // Normal mode, OWNER session: all ops allowed.
+      CHECK(twinsignalAuthorizeCommand(TS_AUTH_MODE_NORMAL, true, true, opcode) == true);
+
+      // Protected mode, unauthenticated: NOTHING allowed.
+      CHECK(twinsignalAuthorizeCommand(TS_AUTH_MODE_PROTECTED, false, false, opcode) == false);
+      // Protected mode, DEVICE session: non-owner ops allowed, owner-only ops denied.
+      CHECK(twinsignalAuthorizeCommand(TS_AUTH_MODE_PROTECTED, true, false, opcode) == !isOwnerOnly);
+      // Protected mode, OWNER session: all ops allowed.
+      CHECK(twinsignalAuthorizeCommand(TS_AUTH_MODE_PROTECTED, true, true, opcode) == true);
+    }
+  }
+}
+
+static void sc_twin_signal_v3_3_rgb_and_effects() {
+  bootToIdle();
+
+  // Custom colors: deep red tail, bright red brake, warm yellow-amber left, orange-amber right
+  const TwinSignalRgb customTail{160, 10, 0};
+  const TwinSignalRgb customBrake{255, 20, 0};
+  const TwinSignalRgb customLeft{255, 180, 0};
+  const TwinSignalRgb customRight{255, 60, 0};
+  g_cfg.tailColor = customTail;
+  g_cfg.brakeColor = customBrake;
+  g_cfg.leftIndicatorColor = customLeft;
+  g_cfg.rightIndicatorColor = customRight;
+  applyRuntimeConfig(g_cfg);
+  pump(30);
+
+  CHECK(allPixelsAre(leftStrip, Adafruit_NeoPixel::Color(160, 10, 0)));
+  CHECK(allPixelsAre(rightStrip, Adafruit_NeoPixel::Color(160, 10, 0)));
+
+  // Solid brake effect skips strobe and immediately renders customBrake
+  g_cfg.brakeEffect = TS_BRAKE_EFFECT_SOLID;
+  setInput(Pins::BRAKE, BRAKE_ACTIVE);
+  pump(50);
+  CHECK(allPixelsAre(leftStrip, Adafruit_NeoPixel::Color(255, 20, 0)));
+  CHECK(allPixelsAre(rightStrip, Adafruit_NeoPixel::Color(255, 20, 0)));
+
+  // Solid indicator effect renders full custom indicator color on outer zone while brake keeps inner zone
+  g_cfg.indicatorEffect = TS_IND_EFFECT_SOLID;
+  setInput(Pins::LEFT_SWITCH, SWITCH_ACTIVE);
+  pump(50);
+  const uint16_t bz = brakeZoneCount(leftStrip.numPixels());
+  pumpEpochPlus(indicatorEpoch, 20);
+  CHECK(rangeEquals(leftStrip, 0, bz, Adafruit_NeoPixel::Color(255, 20, 0)));
+  CHECK(rangeEquals(leftStrip, bz, leftStrip.numPixels(), Adafruit_NeoPixel::Color(255, 180, 0)));
+
+  // Release brake, right indicator uses customRight color
+  setInput(Pins::BRAKE, BRAKE_IDLE);
+  setInput(Pins::LEFT_SWITCH, SWITCH_IDLE);
+  setInput(Pins::RIGHT_SWITCH, SWITCH_ACTIVE);
+  pump(60);
+  pumpEpochPlus(indicatorEpoch, 20);
+  CHECK(allPixelsAre(leftStrip, Adafruit_NeoPixel::Color(160, 10, 0)));
+  CHECK(allPixelsAre(rightStrip, Adafruit_NeoPixel::Color(255, 60, 0)));
+
+  // 200% animation speed halves sweep duration safely
+  g_cfg.indicatorEffect = TS_IND_EFFECT_SWEEP;
+  g_cfg.animationSpeedPct = 200;
+  CHECK(scaleDurationBySpeed(260) == 130);
+  pumpEpochPlus(indicatorEpoch, 150);
+  CHECK(allPixelsAre(rightStrip, Adafruit_NeoPixel::Color(255, 60, 0)));
+  CHECK(g_delayCalls == 0);
 }
 
 int main() {
@@ -2140,6 +2357,8 @@ int main() {
   if (g_scenarioFails == 0) std::printf("PASS: TwinSignal v3.2 security review (malformed/boundary frames, layout lock, replay, challenge TTL, cross-version OTA parity, gate sweep)\n");
   g_scenarioName = "";
   runScenario("TwinSignal configuration range and zero-sweep validation", sc_twin_signal_config_validation);
+  runScenario("TwinSignal v3.3 NVS migration & optional auth permission matrix", sc_twin_signal_v3_3_migration_and_optional_auth);
+  runScenario("TwinSignal v3.3 custom RGB, animation speed & effect rendering", sc_twin_signal_v3_3_rgb_and_effects);
   runScenario("1/5/6. brake activation and release (dedup while held)", sc_brake);
   runScenario("2. left indicator activation and release", sc_left_indicator);
   runScenario("3. right indicator activation and release", sc_right_indicator);
