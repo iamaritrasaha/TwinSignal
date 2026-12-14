@@ -95,7 +95,7 @@ A passing result applies only to this bench setup and these test strips. It does
 
 Only after Stages 1–3 pass:
 
-1. Compile and flash the root `TwinSignal.ino` sketch using the custom OTA partition scheme (`PartitionScheme=custom`). Note that `TWIN_ENABLE_BRAKE_INPUT` defaults to `false` to prevent floating-pin brake lock; for Wokwi or bench `GPIO3` brake button tests, compile with `-DTWIN_ENABLE_BRAKE_INPUT=true` (e.g. `--build-property "compiler.cpp.extra_flags=-DTWIN_ENABLE_BRAKE_INPUT=true"`) and fit an external `4.7 kΩ` pull-up resistor from `GPIO3` to `3V3` on physical bench hardware.
+1. Compile and flash the root `TwinSignal.ino` sketch using the custom OTA partition scheme (`PartitionScheme=custom`). Note that `TWIN_ENABLE_BRAKE_INPUT` defaults to `false` to prevent floating-pin brake lock; for verified active-HIGH motorcycle hardware (`0 V` released / `~2.76 V` pressed), use the reproducible production configuration in [docs/PRODUCTION_BUILD.md](PRODUCTION_BUILD.md) (`tools\build_production.ps1`, `-DTWIN_PRODUCTION_BUILD=1 -DTWIN_ENABLE_BRAKE_INPUT=true -DTWIN_BRAKE_ACTIVE_LEVEL=HIGH`). For Wokwi or bench active-LOW `GPIO3` brake button tests, compile with `-DTWIN_ENABLE_BRAKE_INPUT=true` (and fit an external `4.7 kΩ` pull-up resistor from `GPIO3` to `3V3` on physical bench hardware).
 2. Open Serial Monitor at **115200 baud** (`CDCOnBoot=cdc`) with 3.3 V test jumpers (via `1 kΩ` resistors, no 12 V!).
 3. **Verify raw vs debounced brake diagnostics:**
    - Observe `BRAKE_DIAG raw_pin=... raw=... debounced=... active_level=... raw_edges=... debounced_edges=...` on boot and on every brake pin transition.
@@ -119,7 +119,7 @@ Before any future bench-to-vehicle integration review:
 
 - All motorcycle signals (`12–14.8 V` switched brake and turn indicators plus inductive load-dump transients) MUST be isolated/conditioned down to `0–3.3 V`:
   - **Recommended (active-LOW, matches default `BRAKE_ACTIVE_LEVEL=LOW` on GPIO3):** Optocoupler (`PC817` or automotive-rated equivalent) with a series current-limiting resistor + reverse-polarity diode + TVS diode on the `12 V` LED side, collector wired to `GPIO3`, emitter to `GND`, and a `4.7 kΩ` external pull-up to `3V3`. When bike brakes turn on (12 V -> LED turns on -> optocoupler conducts -> `GPIO3` pulls `LOW`).
-  - **Alternative (active-HIGH, e.g. `GPIO0`/`GPIO1` or `TWIN_BRAKE_ACTIVE_LEVEL=HIGH`):** Precision resistor divider sized so `16 V` stays `<= 3.1 V`, Schottky clamping diode (`BAT54S`) to `3V3`/`GND`, TVS surge suppressor on the `12 V` input, and `10–100 nF` RC filter before the GPIO.
+  - **Alternative (active-HIGH, e.g. `TWIN_BRAKE_ACTIVE_LEVEL=HIGH` as used by [docs/PRODUCTION_BUILD.md](PRODUCTION_BUILD.md)):** Precision resistor divider sized so `16 V` stays `<= 3.1 V`, Schottky clamping diode (`BAT54S`) to `3V3`/`GND`, TVS surge suppressor on the `12 V` input, and `10–100 nF` RC filter before the GPIO.
 - Never connect 12 V or 5 V directly to `GPIO0`/`GPIO1`/`GPIO3`/`GPIO4`/`GPIO5`. Keep all sensing read-only so factory motorcycle lamps never rely on ESP32 power or firmware.
 
 ## Safety boundary

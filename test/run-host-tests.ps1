@@ -86,6 +86,9 @@ if ((Build-Run 'nostartup' @('TWIN_RUN_STARTUP_ANIMATION=false', 'TWIN_ENABLE_BR
 if ((Build-Run 'brake_high' @('TWIN_BRAKE_ACTIVE_LEVEL=HIGH', 'TWIN_ENABLE_BRAKE_INPUT=true')) -ne 0) {
   Write-Host 'RESULT: active-HIGH brake variant FAILED'; $ok = $false
 }
+if ((Build-Run 'production_cfg' @('TWIN_PRODUCTION_BUILD=1', 'TWIN_ENABLE_BRAKE_INPUT=true', 'TWIN_BRAKE_ACTIVE_LEVEL=HIGH')) -ne 0) {
+  Write-Host 'RESULT: production config variant FAILED'; $ok = $false
+}
 
 # --- 4b. OTA trailer signature-mode policy suite --------------------------------
 # Compiles the exact twinsignal_ota_policy.h the firmware uses for TSOT
@@ -136,6 +139,11 @@ if ($r.code -ne 0 -or -not (Test-Path $animationExe)) {
   if ($LASTEXITCODE -ne 0) { Write-Host 'RESULT: autonomous animation suite FAILED'; $ok = $false }
 }
 
+Write-Host '==> build + run: OTA signing build-marker regression suite'
+$signTestPy = Join-Path $repo 'test\test_sign_firmware.py'
+& python $signTestPy
+if ($LASTEXITCODE -ne 0) { Write-Host 'RESULT: OTA signing marker suite FAILED'; $ok = $false }
+
 # --- 5. invalid configuration values: must FAIL to compile ----------------------
 # A case only passes when the compiler actually ran and reported an error
 # (guards against false passes when the toolchain itself is broken).
@@ -155,7 +163,8 @@ $badConfigs = @(
   @{ defines = @('TWIN_SWEEP_DURATION_MS=1000');   why = 'sweep + fade exceed ON window' },
   @{ defines = @('TWIN_BRAKE_STROBE_STEP_MS=0');   why = 'zero strobe divisor' },
   @{ defines = @('TWIN_INDICATOR_PERIOD_MS=0');    why = 'zero period (modulo by zero)' },
-  @{ defines = @('TWIN_COMET_TAIL_FRACTION=0.0f'); why = 'zero comet tail fraction' }
+  @{ defines = @('TWIN_COMET_TAIL_FRACTION=0.0f'); why = 'zero comet tail fraction' },
+  @{ defines = @('TWIN_PRODUCTION_BUILD=1');       why = 'production build with brake input disabled' }
 )
 foreach ($case in $badConfigs) {
   Write-Host "==> invalid-config check: $($case.why) [$($case.defines -join ' ')] (compile must fail)"

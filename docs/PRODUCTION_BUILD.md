@@ -1,0 +1,58 @@
+# TwinSignal Production ESP32-C3 Build & Release Guide
+
+This document defines the reproducible production ESP32-C3 build configuration for TwinSignal and the safeguards that prevent releasing firmware with brake input sampling disabled.
+
+## Safe Defaults vs. Production Configuration
+
+To protect bench and unconditioned ESP32-C3 boards from floating-pin brake lock, `src/twinsignal_config.h` keeps safe compile-time defaults:
+
+- `TWIN_ENABLE_BRAKE_INPUT = false` (GPIO3 is unconfigured and never sampled unless explicitly enabled)
+- `TWIN_BRAKE_ACTIVE_LEVEL = LOW`
+
+For the verified motorcycle hardware interface, the protected 12 V-to-3.3 V brake conditioner produces:
+
+- **Released:** GPIO3 `LOW` (`0 V`)
+- **Pressed:** GPIO3 `HIGH` (`~2.76 V`)
+
+Production builds therefore enable GPIO3 sampling with `INPUT_PULLDOWN` and active-HIGH polarity via explicit compiler flags rather than modifying the unconfigured defaults globally:
+
+```text
+-DTWIN_PRODUCTION_BUILD=1
+-DTWIN_ENABLE_BRAKE_INPUT=true
+-DTWIN_BRAKE_ACTIVE_LEVEL=HIGH
+```
+
+Other conditioned hardware variants (such as verified active-LOW circuits) remain supported by building with `-DTWIN_BRAKE_ACTIVE_LEVEL=LOW` and `-DTWIN_ENABLE_BRAKE_INPUT=true`.
+
+## Reproducible Production Build Command
+
+Run the production build helper from the repository root:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\build_production.ps1
+```
+
+Equivalent direct `arduino-cli` invocation:
+
+```powershell
+arduino-cli compile `
+  --fqbn "esp32:esp32:esp32c3:CDCOnBoot=cdc,CPUFreq=160,FlashSize=4M,PartitionScheme=custom" `
+  --build-property "compiler.cpp.extra_flags=-DTWIN_PRODUCTION_BUILD=1 -DTWIN_ENABLE_BRAKE_INPUT=true -DTWIN_BRAKE_ACTIVE_LEVEL=HIGH" `
+  --output-dir build\production `
+  .
+```
+
+To build and sign a production `TSOT` OTA image in one step (never commit private keys):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\build_production.ps1 `
+  -KeyPath D:\Development\TwinSignal-Keystore\twinsignal_ota_private.pem
+```
+
+## Release Safeguards Against Shipping Brake-Disabled Firmware
+
+Three independent checks prevent a release binary from shipping with brake input disabled:
+
+1. **Compile-time guard (`src/twinsignal_config.h`):** Defining `-DTWIN_PRODUCTION_BUILD=1` triggers a `static_assert(ENABLE_BRAKE_INPUT, ...)` that aborts compilation if `TWIN_ENABLE_BRAKE_INPUT` evaluates to `false`.
+2. **Embedded binary marker verification (`TwinSignal.ino` + `tools/build_production.ps1`):** `setup()` emits `TWINSIGNAL_BUILD_CFG:brk_en=1;brk_lvl=HIGH` (or `LOW` / `brk_en=0`), and `build_production.ps1` verifies the exact `TWINSIGNAL_BUILD_CFG:brk_en=1;brk_lvl=...` marker in `TwinSignal.ino.bin` and rejects `brk_en=0` or insecure dev flags (`TWINSIGNAL_ALLOW_UNSIGNED_OTA=1`, `TWINSIGNAL_ALLOW_OPEN_RESTART=1`).
+3. **OTA signing gate (`tools/sign_firmware.py`):** Signed TSOT packages (`sign` without `--unsigned`) inspect the ESP32 binary image and refuse to sign if `TWINSIGNAL_BUILD_CFG:brk_en=1` is absent or `brk_en=0` is present, unless `--allow-brake-disabled` is explicitly passed for a bench-only build.
