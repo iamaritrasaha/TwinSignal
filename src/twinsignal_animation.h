@@ -297,7 +297,8 @@ class SequenceEngine {
     return Result::Ok;
   }
 
-  void stop() {
+  void stop(uint32_t nowMs) {
+    if (state_ == PlaybackState::Running) lastElapsedMs_ = elapsedMs(nowMs);
     if (loaded_) state_ = PlaybackState::Stopped;
     suppressed_ = false;
     lastResult_ = Result::Ok;
@@ -308,7 +309,6 @@ class SequenceEngine {
     if (state_ != PlaybackState::Running || suppressed_) return;
 
     const Sequence& sequence = sequences_[activeIndex_];
-    uint32_t nextInstructionStartMs = nowMs;
     for (uint8_t work = 0u; work < MAX_INSTRUCTIONS; ++work) {
       if (programCounter_ >= sequence.instructionCount) {
         finishSequence(nowMs);
@@ -317,7 +317,7 @@ class SequenceEngine {
       const Instruction& ins = sequence.instructions[programCounter_];
       if (ins.opcode == OP_END) {
         if (sequence.mode == MODE_LOOP) {
-          uint32_t nextCycleStartMs = nextInstructionStartMs;
+          uint32_t nextCycleStartMs = nextInstructionStartMs_;
           const uint32_t lateMs = nowMs - nextCycleStartMs;
           if (lateMs >= sequence.durationMs) {
             nextCycleStartMs += (lateMs / sequence.durationMs) * sequence.durationMs;
@@ -355,7 +355,7 @@ class SequenceEngine {
       if (!timedInstructionStarted_) {
         beginTimedInstruction(ins, nowMs);
         timedInstructionStarted_ = true;
-        instructionStartedMs_ = nextInstructionStartMs;
+        instructionStartedMs_ = nextInstructionStartMs_;
         return;
       }
 
@@ -365,7 +365,7 @@ class SequenceEngine {
         return;
       }
       updateTimedInstruction(ins, ins.durationMs);
-      nextInstructionStartMs = instructionStartedMs_ + ins.durationMs;
+      nextInstructionStartMs_ = instructionStartedMs_ + ins.durationMs;
       ++programCounter_;
       timedInstructionStarted_ = false;
     }
@@ -439,6 +439,7 @@ class SequenceEngine {
   bool timedInstructionStarted_ = false;
   bool suppressed_ = false;
   uint32_t instructionStartedMs_ = 0u;
+  uint32_t nextInstructionStartMs_ = 0u;
   uint32_t playbackStartMs_ = 0u;
   uint32_t suppressedSinceMs_ = 0u;
   uint32_t lastElapsedMs_ = 0u;
@@ -460,6 +461,15 @@ class SequenceEngine {
            static_cast<uint32_t>(ins.blue);
   }
 
+  static uint8_t pulseLevelAt(const Instruction& ins, uint16_t progress) {
+    const uint32_t phase = (static_cast<uint32_t>(progress) * ins.argument) % 1000u;
+    const uint16_t triangle = phase < 500u
+                                ? static_cast<uint16_t>(phase * 2u)
+                                : static_cast<uint16_t>((1000u - phase) * 2u);
+    return static_cast<uint8_t>(
+        ins.value + ((static_cast<uint16_t>(255u - ins.value) * triangle) / 1000u));
+  }
+
   void resetPlayback(uint32_t nowMs) {
     const Sequence& sequence = sequences_[activeIndex_];
     for (uint8_t side = 0u; side < 2u; ++side) {
@@ -472,6 +482,7 @@ class SequenceEngine {
     repeatRemaining_ = 0u;
     timedInstructionStarted_ = false;
     playbackStartMs_ = nowMs;
+    nextInstructionStartMs_ = nowMs;
     lastElapsedMs_ = 0u;
   }
 
@@ -482,6 +493,7 @@ class SequenceEngine {
     } else if (!suppress && suppressed_) {
       const uint32_t pausedFor = nowMs - suppressedSinceMs_;
       playbackStartMs_ += pausedFor;
+      nextInstructionStartMs_ += pausedFor;
       if (timedInstructionStarted_) instructionStartedMs_ += pausedFor;
       suppressed_ = false;
     }
@@ -568,20 +580,15 @@ class SequenceEngine {
           ins.opcode == OP_PULSE || ins.opcode == OP_FADE) {
         scene_[side].progressPermille = progress;
       }
+      if (ins.opcode == OP_PULSE) scene_[side].pulseLevel = pulseLevelAt(ins, progress);
     }
   }
 
   void sceneFrame(uint8_t side, const Instruction& ins, uint16_t progress, Frame& out) const {
     ChannelFrame& channel = side == 0u ? out.left : out.right;
     if (ins.opcode == OP_PULSE) {
-      const uint16_t count = ins.argument;
-      const uint32_t phase = (static_cast<uint32_t>(progress) * count) % 1000u;
-      const uint16_t triangle = phase < 500u
-                                  ? static_cast<uint16_t>(phase * 2u)
-                                  : static_cast<uint16_t>((1000u - phase) * 2u);
       channel.pulseFloor = ins.value;
-      channel.pulseLevel = static_cast<uint8_t>(
-          ins.value + ((static_cast<uint16_t>(255u - ins.value) * triangle) / 1000u));
+      channel.pulseLevel = pulseLevelAt(ins, progress);
       channel.progressPermille = progress;
     } else if (ins.opcode == OP_FADE || ins.opcode == OP_SWEEP ||
                ins.opcode == OP_FILL || ins.opcode == OP_REVERSE) {

@@ -159,8 +159,9 @@ void testOnceLoopStopReplaceAndRollover() {
   CHECK(engine.state() == PlaybackState::Running);
   engine.tick(1020u, false);
   CHECK(engine.state() == PlaybackState::Running);
-  engine.stop();
+  engine.stop(1015u);
   CHECK(engine.state() == PlaybackState::Stopped);
+  CHECK(engine.elapsedMs(1100u) == 5u);
 
   const std::vector<uint8_t> replacement = basicPackage(23u, MODE_ONCE, 20u);
   CHECK(engine.start(22u, 2000u) == Result::Ok);
@@ -231,6 +232,52 @@ void testInstructionTimingDriftAndLoopCatchup() {
   engine.tick(100000u, false);
   CHECK(engine.state() == PlaybackState::Running);
   CHECK(engine.elapsedMs(100000u) == 0u);
+
+  const std::vector<uint8_t> loopSweep = package(34u, MODE_LOOP, CHANNEL_LEFT, {
+      instruction(OP_SWEEP, CHANNEL_LEFT, 255u, 0u, 0u, 0u, 10u),
+      instruction(OP_END)
+  });
+  CHECK(engine.replace(loopSweep.data(), loopSweep.size()) == Result::Ok);
+  CHECK(engine.start(34u, 200u) == Result::Ok);
+  engine.tick(200u, false);
+  engine.tick(210u, false);
+  engine.tick(211u, false);
+  Frame frame{};
+  CHECK(engine.frame(frame, 211u));
+  CHECK(frame.left.progressPermille == 100u);
+}
+
+void testSafetyPauseAcrossRollover() {
+  SequenceEngine engine;
+  const std::vector<uint8_t> once = basicPackage(36u, MODE_ONCE, 20u);
+  CHECK(engine.replace(once.data(), once.size()) == Result::Ok);
+  CHECK(engine.start(36u, 0xFFFFFFF8u) == Result::Ok);
+  engine.tick(0xFFFFFFF8u, false);
+  engine.tick(0xFFFFFFFCu, true);
+  engine.tick(0x00000010u, false);
+  CHECK(engine.elapsedMs(0x00000010u) == 4u);
+  engine.tick(0x0000001Fu, false);
+  CHECK(engine.state() == PlaybackState::Running);
+  engine.tick(0x00000020u, false);
+  CHECK(engine.state() == PlaybackState::Completed);
+}
+
+void testPulseOutputPersistsThroughFollowingInstructions() {
+  SequenceEngine engine;
+  const std::vector<uint8_t> sequence = package(37u, MODE_ONCE, CHANNEL_LEFT, {
+      instruction(OP_PULSE, CHANNEL_LEFT, 255u, 32u, 0u, 40u, 10u, 1u),
+      instruction(OP_SET_BRIGHTNESS, CHANNEL_LEFT, 0u, 0u, 0u, 128u),
+      instruction(OP_HOLD, CHANNEL_LEFT, 0u, 0u, 0u, 0u, 5u),
+      instruction(OP_END)
+  });
+  CHECK(engine.replace(sequence.data(), sequence.size()) == Result::Ok);
+  CHECK(engine.start(37u, 0u) == Result::Ok);
+  engine.tick(0u, false);
+  engine.tick(10u, false);
+  Frame frame{};
+  CHECK(engine.frame(frame, 10u));
+  CHECK(frame.left.pulseLevel == 40u);
+  CHECK(frame.left.brightness == 128u);
 }
 
 void testInstructionSetAndFrameProgress() {
@@ -379,6 +426,8 @@ int main() {
   testOnceLoopStopReplaceAndRollover();
   testRepeatAndSafetyPause();
   testInstructionTimingDriftAndLoopCatchup();
+  testSafetyPauseAcrossRollover();
+  testPulseOutputPersistsThroughFollowingInstructions();
   testInstructionSetAndFrameProgress();
   testChunkTransferAndDisconnect();
   testLimitsAndAuthorization();

@@ -400,7 +400,7 @@ uint8_t handleAnimationCommand(
       break;
     case TS_OP_ANIMATION_STOP:
       if (plen != 0u) return TS_STATUS_INVALID_PARAM;
-      s_animationEngine.stop();
+      s_animationEngine.stop(ctx.nowMs);
       result = TwinSignalAnimation::Result::Ok;
       break;
     case TS_OP_ANIMATION_STATUS:
