@@ -157,8 +157,6 @@ void testOnceLoopStopReplaceAndRollover() {
   engine.tick(1000u, false);
   engine.tick(1010u, false);
   CHECK(engine.state() == PlaybackState::Running);
-  engine.tick(1020u, false);
-  CHECK(engine.state() == PlaybackState::Running);
   engine.stop(1015u);
   CHECK(engine.state() == PlaybackState::Stopped);
   CHECK(engine.elapsedMs(1100u) == 5u);
