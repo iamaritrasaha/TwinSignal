@@ -182,7 +182,7 @@ Serial output notes:
 
 ## BLE control & OTA updates
 
-The firmware runs a BLE GATT server (NimBLE-Arduino, protocol v3.5, firmware `1.4.0`) alongside the lighting engine. **Autonomous tail, brake, and indicator lighting operates completely independently of Bluetooth and phone authentication** — if no phone is paired or BLE is disconnected, all lighting works identically. An optional owner-uploaded animation sequence also runs locally after transfer; it does not stream frames from Android.
+The firmware runs a BLE GATT server (NimBLE-Arduino, protocol v3.5, firmware `1.4.1`) alongside the lighting engine. **Autonomous tail, brake, and indicator lighting operates completely independently of Bluetooth and phone authentication** — if no phone is paired or BLE is disconnected, all lighting works identically. An optional owner-uploaded animation sequence also runs locally after transfer; it does not stream frames from Android.
 
 Advertised device name: **TwinSignal**.
 
@@ -207,8 +207,8 @@ Service UUID: `fe13d210-3d4f-4b9d-a21c-92782ecb4000` (characteristic UUIDs share
 | Config command | `…0015` | write | Protocol v3 authenticated + 16-byte HMAC-SHA256 command frames (or Normal-mode open basic config frames) |
 | Config result | `…0016` | read, notify | 20-byte command status/ack (version `3`) |
 | Config snapshot | `…0017` | read | 28 bytes: full effective runtime configuration |
-| Capabilities | `…0018` | read | 20 bytes (version `3`): hardware family, feature mask (`TS_FEATURE_MASK_V3_5`), revision, firmware version `1.4.0`, OTA flags, max pixels, `securityFlags` (`AUTH_REQUIRED`, `OWNER_CLAIMED`, `ENROLLMENT_OPEN`, `LOCKED_OUT`, `HAS_PAIRED_DEVICES`, `RECOVERY_SET`, `OTA_OWNER_ONLY`, `OPTIONAL_AUTH`), `pairedDeviceCount`, `maxPairedDevices` |
-| Device identity | `…0019` | read | 16 bytes: schema, product id (`0x0002` = TwinSignal), hardware family (`0x02` = ESP32-C3), protocol `3.5`, firmware `1.4.0` |
+| Capabilities | `…0018` | read | 20 bytes (version `3`): hardware family, feature mask (`TS_FEATURE_MASK_V3_5`), revision, firmware version `1.4.1`, OTA flags, max pixels, `securityFlags` (`AUTH_REQUIRED`, `OWNER_CLAIMED`, `ENROLLMENT_OPEN`, `LOCKED_OUT`, `HAS_PAIRED_DEVICES`, `RECOVERY_SET`, `OTA_OWNER_ONLY`, `OPTIONAL_AUTH`), `pairedDeviceCount`, `maxPairedDevices` |
+| Device identity | `…0019` | read | 16 bytes: schema, product id (`0x0002` = TwinSignal), hardware family (`0x02` = ESP32-C3), protocol `3.5`, firmware `1.4.1` |
 | Auth challenge | `…001a` | read | 127 bytes: flags, lockout status, `deviceId[6]`, `serverNonce[16]`, `pinSalt[16]`, `recoverySalt[16]`, ephemeral P-256 `serverPub[65]` |
 | Auth proof | `…001b` | write | `TOKEN_AUTH` (69B), `CLAIM_OWNER` (181B), `PIN_PAIR` (159B), `CHANGE_PIN` (126B), or `RECOVER_OWNER` (213B) request frames |
 | Auth status | `…001c` | read, notify | 76 bytes: handshake status, `sessionRole`, throttle counters, and wrapped `deviceKey` confirmation |

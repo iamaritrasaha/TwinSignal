@@ -1,6 +1,6 @@
 # TwinSignal BLE Protocol v3.3 / v3.4 / v3.5 Specification
 
-**Firmware Version:** `1.4.0` (`TWINSIGNAL_FW_VERSION_MAJOR=1`, `MINOR=4`, `PATCH=0`)
+**Firmware Version:** `1.4.1` (`TWINSIGNAL_FW_VERSION_MAJOR=1`, `MINOR=4`, `PATCH=1`)
 **Protocol Version:** `3.5` (`TWINSIGNAL_BLE_PROTOCOL_MAJOR=3`, `TWINSIGNAL_BLE_PROTOCOL_MINOR=5`)
 **Scope:** v3.3 lighting configuration and optional authentication, v3.4 transient hardware preview, and v3.5 owner-authorized autonomous animation upload/playback. Protocol major remains 3; v3.1-v3.4 clients retain their existing command behavior.
 
@@ -17,8 +17,8 @@ Service UUID: `fe13d210-3d4f-4b9d-a21c-92782ecb4000` (characteristic UUIDs share
 | `CONFIG_CMD` | `fe13d215-...` | WRITE | var (<=244 B) | v3 authenticated HMAC frames (and Normal-mode open frames `flags=0x01` for allowlisted basic ops); also carries OTA (`0x60`–`0x64`). |
 | `CONFIG_RESULT` | `fe13d216-...` | READ \| NOTIFY | 20 B | Command ack/status (`TwinSignalConfigResultPacketV2`). |
 | `CONFIG_SNAPSHOT` | `fe13d217-...` | READ | 28 B | Effective runtime configuration (`TwinSignalConfigSnapshotPacket`). |
-| `CAPABILITIES` | `fe13d218-...` | READ | 20 B | Hardware family, `featureMask`, revision, firmware `1.4.0`, OTA flags, `securityFlags`, device counts (`TwinSignalCapabilitiesPacket`). |
-| `DEVICE_IDENTITY` | `fe13d219-...` | READ | 16 B | Reports `productId=0x0002`, `hardwareFamily=0x02`, `protocolMajor=3`, `protocolMinor=5`, `firmware=1.4.0`. |
+| `CAPABILITIES` | `fe13d218-...` | READ | 20 B | Hardware family, `featureMask`, revision, firmware `1.4.1`, OTA flags, `securityFlags`, device counts (`TwinSignalCapabilitiesPacket`). |
+| `DEVICE_IDENTITY` | `fe13d219-...` | READ | 16 B | Reports `productId=0x0002`, `hardwareFamily=0x02`, `protocolMajor=3`, `protocolMinor=5`, `firmware=1.4.1`. |
 | `AUTH_CHALLENGE` | `fe13d21a-...` | READ | 127 B | Per-read single-use server nonce + ephemeral P-256 `serverPub[65]` + salts (`TwinSignalAuthChallengePacket`). |
 | `AUTH_PROOF` | `fe13d21b-...` | WRITE | var | `TOKEN_AUTH` (69 B), `CLAIM_OWNER` (181 B), `PIN_PAIR` (159 B), `CHANGE_PIN` (126 B), `RECOVER_OWNER` (213 B). |
 | `AUTH_STATUS` | `fe13d21c-...` | READ \| NOTIFY | 76 B | Handshake status, `sessionRole`, throttle counters, wrapped `deviceKey` (`TwinSignalAuthStatusPacket`). |
@@ -146,7 +146,7 @@ v3 command frame header (9 bytes + payload + 16-byte MAC slot):
 
 ### Compatibility and lifecycle
 
-The protocol major remains `3`; firmware identity now reports protocol `3.5` and firmware `1.4.0`. Existing v3.4 commands, command framing, owner enrollment, ECDH P-256, token authentication, OTA behavior, configuration storage, and hardware pins are unchanged. The new UUIDs and `0x70..0x75` opcodes are additive. Older firmware does not advertise `TS_FEATURE_AUTONOMOUS_ANIMATION`; clients must not send animation commands unless that feature bit is present.
+The protocol major remains `3`; firmware identity now reports protocol `3.5` and firmware `1.4.1`. Existing v3.4 commands, command framing, owner enrollment, ECDH P-256, token authentication, OTA behavior, configuration storage, and hardware pins are unchanged. The new UUIDs and `0x70..0x75` opcodes are additive. Older firmware does not advertise `TS_FEATURE_AUTONOMOUS_ANIMATION`; clients must not send animation commands unless that feature bit is present.
 
 Animation package data is RAM-only and is cleared by reboot. A successful COMMIT atomically validates and replaces the previous sequence, leaving the new sequence stopped; START is a separate command. A failed/incomplete upload never changes the loaded or playing sequence. Replacing a running sequence stops it at commit. STOP captures the elapsed playback time and returns decorative output to the normal dim tail; a completed ONCE sequence reports its final elapsed time.
 
