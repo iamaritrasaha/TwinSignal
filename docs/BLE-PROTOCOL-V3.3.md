@@ -1,14 +1,14 @@
-# TwinSignal BLE Protocol v3.3 / v3.4 Specification
+# TwinSignal BLE Protocol v3.3 / v3.4 / v3.5 Specification
 
-**Firmware Version:** `1.3.0` (`TWINSIGNAL_FW_VERSION_MAJOR=1`, `MINOR=3`, `PATCH=0`)  
-**Protocol Version:** `3.4` (`TWINSIGNAL_BLE_PROTOCOL_MAJOR=3`, `TWINSIGNAL_BLE_PROTOCOL_MINOR=4`)  
-**Scope:** Stage 2A & 2B (v3.3) — LED counts (`12..24` even), persistent custom RGB & animations, optional authentication (`Normal` vs `Protected`), NVS migration, and v3.4 transient hardware preview (`0x40`, `PREVIEW_STATE`), with backward compatibility for v3.1/v3.2 firmware.
+**Firmware Version:** `1.4.0` (`TWINSIGNAL_FW_VERSION_MAJOR=1`, `MINOR=4`, `PATCH=0`)
+**Protocol Version:** `3.5` (`TWINSIGNAL_BLE_PROTOCOL_MAJOR=3`, `TWINSIGNAL_BLE_PROTOCOL_MINOR=5`)
+**Scope:** v3.3 lighting configuration and optional authentication, v3.4 transient hardware preview, and v3.5 owner-authorized autonomous animation upload/playback. Protocol major remains 3; v3.1-v3.4 clients retain their existing command behavior.
 
 ---
 
 ## 1. GATT Services & Characteristics
 
-Service UUID: `fe13d210-3d4f-4b9d-a21c-92782ecb4000` (characteristic UUIDs share `fe13d2xx-3d4f-4b9d-a21c-92782ecb4000`, suffixes `0011`–`001f`).
+Service UUID: `fe13d210-3d4f-4b9d-a21c-92782ecb4000` (characteristic UUIDs share `fe13d2xx-3d4f-4b9d-a21c-92782ecb4000`, suffixes `0011`–`0021`).
 
 | Characteristic | UUID | Properties | Size | Notes |
 |---|---|---|---|---|
@@ -17,23 +17,25 @@ Service UUID: `fe13d210-3d4f-4b9d-a21c-92782ecb4000` (characteristic UUIDs share
 | `CONFIG_CMD` | `fe13d215-...` | WRITE | var (<=244 B) | v3 authenticated HMAC frames (and Normal-mode open frames `flags=0x01` for allowlisted basic ops); also carries OTA (`0x60`–`0x64`). |
 | `CONFIG_RESULT` | `fe13d216-...` | READ \| NOTIFY | 20 B | Command ack/status (`TwinSignalConfigResultPacketV2`). |
 | `CONFIG_SNAPSHOT` | `fe13d217-...` | READ | 28 B | Effective runtime configuration (`TwinSignalConfigSnapshotPacket`). |
-| `CAPABILITIES` | `fe13d218-...` | READ | 20 B | Hardware family, `featureMask`, revision, firmware `1.3.0`, OTA flags, `securityFlags`, device counts (`TwinSignalCapabilitiesPacket`). |
-| `DEVICE_IDENTITY` | `fe13d219-...` | READ | 16 B | Reports `productId=0x0002`, `hardwareFamily=0x02`, `protocolMajor=3`, `protocolMinor=4`, `firmware=1.3.0`. |
+| `CAPABILITIES` | `fe13d218-...` | READ | 20 B | Hardware family, `featureMask`, revision, firmware `1.4.0`, OTA flags, `securityFlags`, device counts (`TwinSignalCapabilitiesPacket`). |
+| `DEVICE_IDENTITY` | `fe13d219-...` | READ | 16 B | Reports `productId=0x0002`, `hardwareFamily=0x02`, `protocolMajor=3`, `protocolMinor=5`, `firmware=1.4.0`. |
 | `AUTH_CHALLENGE` | `fe13d21a-...` | READ | 127 B | Per-read single-use server nonce + ephemeral P-256 `serverPub[65]` + salts (`TwinSignalAuthChallengePacket`). |
 | `AUTH_PROOF` | `fe13d21b-...` | WRITE | var | `TOKEN_AUTH` (69 B), `CLAIM_OWNER` (181 B), `PIN_PAIR` (159 B), `CHANGE_PIN` (126 B), `RECOVER_OWNER` (213 B). |
 | `AUTH_STATUS` | `fe13d21c-...` | READ \| NOTIFY | 76 B | Handshake status, `sessionRole`, throttle counters, wrapped `deviceKey` (`TwinSignalAuthStatusPacket`). |
 | `AUTH_DEVICES` | `fe13d21d-...` | READ | 4 + 42*N B | Authenticated-only list of up to 8 paired devices (`TwinSignalAuthorizedDevicesHeader` + entries). |
 | `LIGHTING_EXT` *(v3.3)* | `fe13d21e-...` | READ | 32 B | Extended lighting speed, effect styles, and custom RGB snapshot (`TwinSignalLightingExtPacket`). |
 | `PREVIEW_STATE` *(v3.4)* | `fe13d21f-...` | READ \| NOTIFY | 12 B | Transient hardware preview state, active scenario, end reason, elapsed ms, safety flags (`TwinSignalPreviewStatePacket`). |
+| `ANIMATION_CAPABILITIES` *(v3.5)* | `fe13d220-...` | READ | 20 B | Engine/package versions, package/instruction/time/chunk limits, supported opcodes/modes/channels, and LED/brightness limits. |
+| `ANIMATION_STATE` *(v3.5)* | `fe13d221-...` | READ \| NOTIFY | 20 B | Playback/transfer state, sequence and instruction IDs, elapsed time, last error (`TwinSignalAnimationStatusPacket`). |
 
 ### Backward Compatibility Rule
-Clients **must** discover `LIGHTING_EXT` (`...d21e`) and `PREVIEW_STATE` (`...d21f`) optionally and check `Capabilities.featureMask` and `Capabilities.securityFlags` rather than assuming `protocolMinor >= 3` or failing discovery when newer characteristics are absent (v3.1/v3.2 firmware).
+Clients **must** discover newer characteristics optionally and check `Capabilities.featureMask` and `Capabilities.securityFlags` rather than assuming a protocol minor version or failing discovery when newer characteristics are absent. v3.1-v3.4 firmware does not expose the v3.5 animation characteristics or opcodes.
 
 ---
 
 ## 2. Capability & Security Flags (`TwinSignalCapabilitiesPacket`, 20 B)
 
-### `featureMask` bits added in v3.3 / v3.4
+### `featureMask` bits added in v3.3 / v3.4 / v3.5
 - `0x0400` (`TS_FEATURE_CUSTOM_RGB`): Persistent RGB per lighting role (`0x15`).
 - `0x0800` (`TS_FEATURE_ANIMATION_CONFIG`): Configurable speed & effect styles (`0x16`).
 - `0x1000` (`TS_FEATURE_OPTIONAL_AUTH`): Supports Normal/Protected security mode switching (`0x34`).
@@ -41,6 +43,8 @@ Clients **must** discover `LIGHTING_EXT` (`...d21e`) and `PREVIEW_STATE` (`...d2
 - `TS_FEATURE_MASK_V3_3 = 0x00003FFFu`.
 - `0x4000` (`TS_FEATURE_HARDWARE_PREVIEW`, v3.4): Transient live hardware preview (`0x40`, `PREVIEW_STATE`).
 - `TS_FEATURE_MASK_V3_4 = 0x00007FFFu`.
+- `0x8000` (`TS_FEATURE_AUTONOMOUS_ANIMATION`, v3.5): validated animation package upload and autonomous execution.
+- `TS_FEATURE_MASK_V3_5 = 0x0000FFFFu`.
 
 ### `securityFlags` (`TwinSignalSecurityFlag`)
 - `0x01` (`TS_SECURITY_AUTH_REQUIRED`): Set in **Protected** mode (`authMode == 1`); cleared in **Normal** mode (`authMode == 0`).
@@ -108,12 +112,19 @@ v3 command frame header (9 bytes + payload + 16-byte MAC slot):
 | `0x62` | `TS_OP_OTA_END` | `0 B` | **Owner session required** | **Owner session required** |
 | `0x63` | `TS_OP_OTA_ABORT` | `0 B` | Owner or Device session | Owner or Device session |
 | `0x64` | `TS_OP_OTA_CONFIRM` | `0 B` | **Owner session required** | **Owner session required** |
+| `0x70` | `TS_OP_ANIMATION_BEGIN` | `u32 transferId, u16 totalLength, u16 chunkBytes` (8 B) | **Owner session required** | **Owner session required** |
+| `0x71` | `TS_OP_ANIMATION_CHUNK` | `u32 transferId, u16 chunkIndex, data[1..213]` | **Owner session required** | **Owner session required** |
+| `0x72` | `TS_OP_ANIMATION_COMMIT` (atomic replace) | `u32 transferId` (4 B) | **Owner session required** | **Owner session required** |
+| `0x73` | `TS_OP_ANIMATION_START` | `u32 sequenceId` (4 B) | **Owner session required** | **Owner session required** |
+| `0x74` | `TS_OP_ANIMATION_STOP` | `0 B` | **Owner session required** | **Owner session required** |
+| `0x75` | `TS_OP_ANIMATION_STATUS` | `0 B` | Authenticated session required | Owner or Device session |
 
 > Notes:
 > - `0x51` (`TS_OP_RESTART_DEVICE`) requires an authenticated session (`TWINSIGNAL_ALLOW_OPEN_RESTART=0` default) even in Normal mode, preventing unauthenticated BLE peers from rebooting the controller.
 > - Changing the Owner PIN uses `TS_AUTH_OP_CHANGE_PIN` (`authOp = 4`) on `AUTH_PROOF` (`fe13d21b-...`), not opcode `0x33`.
 > - Production firmware rejects unsigned OTA packages (`flags = 0x01`) unless compiled with `-DTWINSIGNAL_ALLOW_UNSIGNED_OTA=1`.
 > - Autonomous lighting (tail, brake GPIO3, indicators GPIO0/1, startup sequence) runs continuously on the controller regardless of BLE connection or authentication state.
+> - v3.5 animation mutation commands are never accepted as Normal-mode open frames. A paired Owner session is required even in Normal mode; authenticated Device sessions may query playback status only.
 
 ---
 
@@ -128,3 +139,118 @@ v3 command frame header (9 bytes + payload + 16-byte MAC slot):
   - Unclaimed controllers boot into **Normal Mode (`0`)** by default (no mandatory PIN for basic configuration).
   - Existing claimed controllers upgraded from v3.1/v3.2 (where `"authmode"` key is absent and `claimed == true`) automatically migrate to **Protected Mode (`1`)** to preserve existing protection and paired-device authorization without requiring user re-setup.
   - Recovery (`AUTH_CHALLENGE` / `AUTH_PROOF` factory/PIN reset) remains enabled and functional in Protected Mode.
+
+---
+
+## 6. Autonomous Animation Engine v2 (Protocol v3.5)
+
+### Compatibility and lifecycle
+
+The protocol major remains `3`; firmware identity now reports protocol `3.5` and firmware `1.4.0`. Existing v3.4 commands, command framing, owner enrollment, ECDH P-256, token authentication, OTA behavior, configuration storage, and hardware pins are unchanged. The new UUIDs and `0x70..0x75` opcodes are additive. Older firmware does not advertise `TS_FEATURE_AUTONOMOUS_ANIMATION`; clients must not send animation commands unless that feature bit is present.
+
+Animation package data is RAM-only and is cleared by reboot. A successful COMMIT atomically validates and replaces the previous sequence, leaving the new sequence stopped; START is a separate command. A failed/incomplete upload never changes the loaded or playing sequence. Replacing a running sequence stops it at commit. STOP captures the elapsed playback time and returns decorative output to the normal dim tail; a completed ONCE sequence reports its final elapsed time.
+
+Playback advances from `loop()` without `delay()` calls. The engine is ticked every loop iteration, independent of BLE callbacks. Rendering remains on the existing main-loop LED path. A debounced brake, either indicator, hazard, startup animation, or active hardware preview suppresses and pauses sequence time/output. The existing safety renderer takes over unchanged; after the event ends, the sequence resumes at the paused position. Physical inputs are sampled continuously as before.
+
+### Package v1 binary layout
+
+All multibyte integers are unsigned little-endian. The format is serialized byte-by-byte; a compiler must not send native C/C++ structures. Minimum length is 36 bytes, maximum length is 1024 bytes. `totalLength` includes the header, all instructions, and the trailing CRC.
+
+**20-byte header**
+
+| Offset | Size | Field | Validation |
+|---|---:|---|---|
+| 0 | 4 | Magic | ASCII bytes `54 53 41 4E` (`TSAN`) |
+| 4 | 1 | Format version | `1` |
+| 5 | 1 | Header length | `20` |
+| 6 | 2 | Total length | Exact package length |
+| 8 | 4 | Sequence identifier | Application-chosen `u32` |
+| 12 | 1 | Instruction count | `1..64`, including final END |
+| 13 | 1 | Playback mode | `0=ONCE`, `1=LOOP` |
+| 14 | 2 | Required capabilities | Subset of `0x000F`; unknown bits rejected |
+| 16 | 1 | Configured channel mask | Bit 0 left, bit 1 right; `1..3` |
+| 17 | 1 | Initial animation brightness | `0..255`, additionally scaled by the device master brightness |
+| 18 | 2 | Reserved | Zero |
+
+Currently defined required-capability bits are `0x0001` independent left/right output, `0x0002` progressive pixel operations, `0x0004` pulse/fade timing, and `0x0008` per-channel brightness/on-off. The current engine reports support for all four.
+
+**12-byte instruction**
+
+Each instruction is encoded as `opcode:u8, channels:u8, red:u8, green:u8, blue:u8, value:u8, durationMs:u16, argument:u16, reserved[2]`. Reserved bytes must be zero. Instruction channels must be a non-empty subset of the header channel mask, except REPEAT and END, which require channel mask zero. RGB values are literal RGB; the existing strip color-order configuration maps them to hardware output.
+
+| Opcode | Name | Parameters and behavior |
+|---:|---|---|
+| `1` | SET_COLOR | Instantaneously set selected channel color; duration, value, and argument are zero. |
+| `2` | SET_BRIGHTNESS | Instantaneously set selected channel brightness to `value` (`0..255`); RGB, duration, and argument are zero. |
+| `3` | CHANNEL | Set selected channels on (`value=1`) or off (`value=0`); RGB, duration, and argument are zero. |
+| `4` | SWEEP | Sequential moving single-pixel head in `durationMs=1..60000`; RGB is sweep color, `argument=0` forward or `1` reverse, value zero. |
+| `5` | FILL | Progressive fill in `durationMs=1..60000`; RGB is fill color, `argument=0` from start or `1` from end, value zero. |
+| `6` | REVERSE | Progressive fill from end to start in `durationMs=1..60000`; RGB is fill color, argument and value zero. |
+| `7` | PULSE | Triangle-wave brightness pulse in `durationMs=1..60000`; RGB is pulse color, `value` is minimum brightness, `argument=1..16` pulses per instruction. |
+| `8` | FADE | Fade from the currently displayed channel color to RGB over `durationMs=1..60000`; value and argument zero. |
+| `9` | HOLD | Hold current output for `durationMs=1..60000`; RGB, value, and argument zero. |
+| `10` | WAIT | Wait for `durationMs=1..60000` without changing current output; RGB, value, and argument zero. |
+| `11` | RESET | Reset selected channels to black, enabled, and the header's initial brightness; duration, RGB, value, and argument zero. |
+| `12` | REPEAT | Repeat the immediately preceding timed instruction `argument=1..32` additional times; channels, RGB, value, and duration zero. Nested/non-adjacent repeats are invalid. |
+| `13` | END | Must be the final instruction; channels, RGB, value, duration, and argument zero. ONCE stops; LOOP restarts from the first instruction. |
+
+Every package must end in exactly one final END and contain at least one timed instruction. Expanded one-pass execution time, including REPEAT iterations, is at most 600,000 ms; every individual timed instruction is at most 60,000 ms. LOOP repeats that bounded program indefinitely. Unknown opcodes, invalid parameters, unsupported required capabilities, invalid channels, inconsistent lengths, or non-zero reserved fields are rejected before activation.
+
+Timed instruction deadlines are anchored to the prior instruction's scheduled end, so ordinary main-loop jitter does not accumulate across a sequence. Frame updates remain limited by the firmware loop cadence. If a LOOP is delayed by one or more full cycles, the engine skips those missed cycles rather than blocking or replaying a burst; status elapsed time is for the current loop iteration and excludes safety-pause time. All elapsed-time comparisons use rollover-safe unsigned `millis()` arithmetic.
+
+**Integrity field:** The final four bytes are CRC-32/ISO-HDLC (IEEE 802.3 reflected polynomial `0xEDB88320`, initial value `0xFFFFFFFF`, final XOR `0xFFFFFFFF`) over every preceding package byte. The CRC is stored little-endian. CRC is corruption detection, not an authentication mechanism; uploads are protected by the existing authenticated command HMAC.
+
+### Complete package examples
+
+The following are complete 72-byte packages including CRC. Whitespace/newlines are not part of the bytes.
+
+**ONCE**, sequence ID `0x11223344`, left channel, 220 default brightness: set amber, sweep forward for 2000 ms, hold for 500 ms, then stop.
+
+```text
+54 53 41 4E 01 14 48 00 44 33 22 11 04 00 00 00 01 DC 00 00
+01 01 FF 60 00 00 00 00 00 00 00 00
+04 01 FF 60 00 00 D0 07 00 00 00 00
+09 01 00 00 00 00 F4 01 00 00 00 00
+0D 00 00 00 00 00 00 00 00 00 00 00
+3F 5F FE 8B
+```
+
+**LOOP**, sequence ID `0x55667788`, both channels, 220 default brightness: fill amber forward for 1000 ms, hold for 1000 ms, fade to black for 500 ms, then repeat.
+
+```text
+54 53 41 4E 01 14 48 00 88 77 66 55 04 01 00 00 03 DC 00 00
+05 03 FF 60 00 00 E8 03 00 00 00 00
+09 03 00 00 00 00 E8 03 00 00 00 00
+08 03 00 00 00 00 F4 01 00 00 00 00
+0D 00 00 00 00 00 00 00 00 00 00 00
+60 E7 BC CC
+```
+
+### Authenticated upload and playback commands
+
+Commands use the existing `CONFIG_CMD` v3 frame and monotonically increasing authenticated command counter. All mutations (`BEGIN`, `CHUNK`, `COMMIT`, `START`, `STOP`) require an authenticated Owner session in both Normal and Protected modes; the Normal-mode open-frame allowlist is unchanged. The read-only STATUS command requires an authenticated session. The animation capability and state characteristics remain discoverable as normal GATT READ characteristics.
+
+1. Read `ANIMATION_CAPABILITIES` and verify the feature bit and package limits.
+2. Send `0x70 BEGIN`: `transferId:u32` (non-zero), `totalLength:u16`, `chunkBytes:u16`. A valid new BEGIN discards any older incomplete staging transfer, but does not touch the active sequence.
+3. Send `0x71 CHUNK`: `transferId:u32`, zero-based `chunkIndex:u16`, then exactly `chunkBytes` of data except the final short chunk. Chunks may arrive out of order. An identical duplicate is acknowledged; a conflicting duplicate is rejected. Result payload is `transferId:u32, firstMissingChunk:u16, chunkCount:u16`.
+4. Send `0x72 COMMIT`: `transferId:u32`. Missing chunks return `TS_STATUS_INCOMPLETE` and leave staging available for retry. A complete package is parsed and validated in main-loop context, then atomically swaps into the inactive sequence slot. Parse/checksum failure does not alter the previous sequence.
+5. Send `0x73 START`: `sequenceId:u32`, matching the committed package identifier.
+6. Send `0x74 STOP` to stop playback, or read/subscribe to `ANIMATION_STATE`. `0x75 STATUS` returns result payload bytes `[state, mode, transferActive, instructionIndex, sequenceId:u32]`.
+
+The config-result payload for BEGIN/CHUNK acknowledges transfer ID and chunk progress; for COMMIT/START/STOP/STATUS it begins `[state, mode, transferActive, instructionIndex, sequenceId:u32]`. The full state characteristic includes state, mode, transfer flag, sequence ID, current instruction index/count, elapsed milliseconds in the current playback (or LOOP iteration, excluding hardware-safety pauses; frozen at STOP or ONCE completion), transfer ID, last error status, and a zero reserved byte. State values are `0=empty`, `1=stopped`, `2=running`, `3=completed`. Notifications are sent on state changes and at most once per second as a heartbeat.
+
+**MTU handling:** Do not hard-code an ATT MTU or assume the server's MTU request was accepted. The app must use the negotiated MTU and choose `chunkBytes <= min(213, ATT_MTU - 34)` when `ATT_MTU >= 36`; otherwise negotiate an MTU of at least 36 before BEGIN. The subtraction accounts for the ATT write overhead (3 bytes), v3 header (9), MAC slot (16), and animation chunk metadata (6). The device accepts smaller chunks and the final chunk may be shorter; it validates actual payload lengths independently.
+
+A dropped connection discards only an incomplete upload. Transfer staging expires after 30 seconds without a valid BEGIN/CHUNK. Missing, duplicate, out-of-order, wrong-transfer, malformed, oversized, timed-out, and checksum-invalid inputs return an error status; none can activate partial bytes. Repeated retries of a valid identical chunk are safe.
+
+Animation-specific result statuses are `TS_STATUS_CHECKSUM (0x0D)`, `TS_STATUS_INCOMPLETE (0x0E)`, and `TS_STATUS_TIMEOUT (0x0F)`; existing `INVALID_PARAM`, `INVALID_STATE`, `BUSY`, `UNAUTHORIZED`, and `UNSUPPORTED` statuses retain their existing values and meanings.
+
+### Capability and resource limits
+
+`ANIMATION_CAPABILITIES` is a 20-byte little-endian `TwinSignalAnimationCapabilitiesPacket`: offsets `0..3` are packet/engine/package versions and header length; `4..5` max package bytes; `6` max instructions; `7` maximum chunk data; `8..11` max execution ms; `12..13` supported opcode bitmask (`bit opcode-1`); `14` playback-mode bits (`bit 0 ONCE`, `bit 1 LOOP`); `15` channel bits (left `0x01`, right `0x02`); `16..17` supported strip pixel-count minimum/maximum; `18..19` brightness minimum/maximum. Engine version is `2`, package version is `1`, max package is 1024 bytes, instructions 64, chunk data 213 bytes, execution 600,000 ms, channels 3, pixel counts 12..24 even, brightness 0..255.
+
+Memory is fixed: one 1024-byte upload buffer, a 128-byte chunk-receipt bitmap, and two fixed decoded sequence slots (active plus candidate, at most 64 instructions each). There are no dynamic allocations during playback and packages/sequences are not written to NVS. A sequence survives BLE disconnects but not reboot. The existing BLE command queue and OTA buffers are unchanged.
+
+### Verification boundary
+
+Host tests cover package parsing/rejection, once/loop/stop/replace, repeat, rollover, pause/resume, transfer chunk ordering/duplicates/missing chunks/disconnect/timeout, memory bounds, owner authorization, and decorative-output safety gating. Existing input-rendering regression tests still cover brake, left/right, hazard, and combined cases. These are logic tests only: LED timing, BLE radio behavior/MTU negotiation, current draw, and physical input priority still require verification on the ESP32-C3 hardware. No physical-hardware verification is claimed by this specification.

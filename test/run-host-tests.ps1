@@ -120,6 +120,22 @@ if ($r.code -ne 0 -or -not (Test-Path $policyUnsignedExe)) {
   if ($LASTEXITCODE -ne 0) { Write-Host 'RESULT: OTA trailer policy unsigned suite FAILED'; $ok = $false }
 }
 
+# --- 4c. autonomous animation package, playback, transfer, and access tests -----
+Write-Host '==> build + run: autonomous animation engine suite'
+$animationExe = Join-Path $hostDir 'twinsignal_animation_tests.exe'
+if ($vcvars) {
+  $r = Invoke-BuildCmd "cl /nologo /EHsc /std:c++17 /W3 /I `"$hostDir`" /Fe:`"$animationExe`" /Fo:`"$hostDir\animation.obj`" `"$hostDir\test_animation.cpp`""
+} else {
+  $r = Invoke-BuildCmd "g++ -std=c++17 -Wall -I `"$hostDir`" -o `"$animationExe`" `"$hostDir\test_animation.cpp`""
+}
+if ($r.code -ne 0 -or -not (Test-Path $animationExe)) {
+  Write-Host 'RESULT: autonomous animation suite FAILED (build)'; $ok = $false
+} else {
+  $run = & $animationExe
+  $run | ForEach-Object { Write-Host "    $_" }
+  if ($LASTEXITCODE -ne 0) { Write-Host 'RESULT: autonomous animation suite FAILED'; $ok = $false }
+}
+
 # --- 5. invalid configuration values: must FAIL to compile ----------------------
 # A case only passes when the compiler actually ran and reported an error
 # (guards against false passes when the toolchain itself is broken).
@@ -158,7 +174,7 @@ foreach ($case in $badConfigs) {
 
 # --- cleanup (keep the main-suite exe for reference) -----------------------------
 Get-ChildItem $hostDir -File -ErrorAction SilentlyContinue |
-  Where-Object { $_.Name -match '\.(obj|o)$' -or $_.Name -like 'bad.*' -or ($_.Name -like 'twinsignal_tests_*.exe' -and $_.Name -ne 'twinsignal_tests_main.exe') -or $_.Name -eq 'twinsignal_ota_policy_tests.exe' -or $_.Name -eq 'twinsignal_ota_policy_unsigned_tests.exe' } |
+  Where-Object { $_.Name -match '\.(obj|o)$' -or $_.Name -like 'bad.*' -or ($_.Name -like 'twinsignal_tests_*.exe' -and $_.Name -ne 'twinsignal_tests_main.exe') -or $_.Name -eq 'twinsignal_ota_policy_tests.exe' -or $_.Name -eq 'twinsignal_ota_policy_unsigned_tests.exe' -or $_.Name -eq 'twinsignal_animation_tests.exe' } |
   Remove-Item -Force -ErrorAction SilentlyContinue
 
 if ($ok) { Write-Host 'RESULT: ALL HOST TESTS PASSED' }

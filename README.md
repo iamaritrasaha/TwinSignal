@@ -112,7 +112,7 @@ Invalid configurations (a fade longer than the ON window, a sweep that no longer
 
 ## Testing
 
-The host-side test suite compiles **the real `TwinSignal.ino`** and security modules (`src/twinsignal_auth_session.h`, `src/twinsignal_ota_policy.h`) against minimal Arduino/NeoPixel shims (`test/host/`) and drives `setup()`/`loop()` on a virtual clock. It covers brake activation/release, both indicators, hazards, dual-zone brake priority (brake+left, brake+right, brake+hazard), rapid input transitions, simultaneous input changes, startup override (`skipStartupOnBrake = true` and `false`), raw vs debounced brake serial diagnostics, brightness dedup invalidation, reverse-sweep dual-zone mapping, active-HIGH brake polarity (`TWIN_BRAKE_ACTIVE_LEVEL=HIGH`), Protocol v3 PBKDF2/throttle/device-table/HMAC session security, invalid configuration values (compile-time), and LED count boundaries (1, 7/33 and 60-pixel variants).
+The host-side test suite compiles **the real `TwinSignal.ino`** and security modules (`src/twinsignal_auth_session.h`, `src/twinsignal_ota_policy.h`) against minimal Arduino/NeoPixel shims (`test/host/`) and drives `setup()`/`loop()` on a virtual clock. It covers existing input-priority, startup, diagnostics, authentication, and configuration regressions. A second host suite validates animation packages, playback modes/timing, atomic replacement, transfer chunk behavior, owner authorization policy, memory limits, and safety-output gating. Neither suite exercises the BLE radio or WS2812B electrical timing; those require Wokwi/physical verification.
 
 Run it (Windows, MSVC BuildTools or any g++):
 
@@ -126,7 +126,7 @@ On Linux/macOS with g++, the same checks reduce to:
 g++ -std=c++17 -Wall -I test/host -o /tmp/twinsignal_tests test/host/test_main.cpp && /tmp/twinsignal_tests
 ```
 
-The runner additionally builds `TWIN_RUN_STARTUP_ANIMATION=false` (boot-straight-to-tail) and asserts that nine deliberately invalid configurations **fail to compile**. A `0` exit code means everything passed. The tests exercise the lighting logic, not the peripherals: strip timing, RMT output and electrical behaviour still need the Wokwi simulation and a real board. The BLE/OTA layer (`src/twinsignal_ble.*`) is not covered by host tests — it is exercised on hardware with the PulseShift Android app.
+The runner additionally builds `TWIN_RUN_STARTUP_ANIMATION=false` (boot-straight-to-tail) and asserts that deliberately invalid configurations **fail to compile**. A `0` exit code means everything passed. The tests exercise firmware logic, not peripherals: strip timing, RMT output, BLE MTU negotiation, and electrical behavior still need Wokwi/hardware verification.
 
 ## Hardware verification
 
@@ -182,7 +182,7 @@ Serial output notes:
 
 ## BLE control & OTA updates
 
-The firmware runs a BLE GATT server (NimBLE-Arduino, protocol v3.4, firmware `1.3.0`) alongside the lighting engine. **Autonomous tail, brake, and indicator lighting operates completely independently of Bluetooth and phone authentication** — if no phone is paired or BLE is disconnected, all lighting works identically.
+The firmware runs a BLE GATT server (NimBLE-Arduino, protocol v3.5, firmware `1.4.0`) alongside the lighting engine. **Autonomous tail, brake, and indicator lighting operates completely independently of Bluetooth and phone authentication** — if no phone is paired or BLE is disconnected, all lighting works identically. An optional owner-uploaded animation sequence also runs locally after transfer; it does not stream frames from Android.
 
 Advertised device name: **TwinSignal**.
 
@@ -198,7 +198,7 @@ No onboard physical buttons are used for ownership setup, adding devices, or own
 
 ### GATT layout
 
-Service UUID: `fe13d210-3d4f-4b9d-a21c-92782ecb4000` (characteristic UUIDs share the prefix, suffixes `0011`–`001f`).
+Service UUID: `fe13d210-3d4f-4b9d-a21c-92782ecb4000` (characteristic UUIDs share the prefix, suffixes `0011`–`0021`).
 
 | Characteristic | Suffix | Properties | Content |
 |---|---|---|---|
@@ -207,24 +207,32 @@ Service UUID: `fe13d210-3d4f-4b9d-a21c-92782ecb4000` (characteristic UUIDs share
 | Config command | `…0015` | write | Protocol v3 authenticated + 16-byte HMAC-SHA256 command frames (or Normal-mode open basic config frames) |
 | Config result | `…0016` | read, notify | 20-byte command status/ack (version `3`) |
 | Config snapshot | `…0017` | read | 28 bytes: full effective runtime configuration |
-| Capabilities | `…0018` | read | 20 bytes (version `3`): hardware family, feature mask (`TS_FEATURE_MASK_V3_4`), revision, firmware version `1.3.0`, OTA flags, max pixels, `securityFlags` (`AUTH_REQUIRED`, `OWNER_CLAIMED`, `ENROLLMENT_OPEN`, `LOCKED_OUT`, `HAS_PAIRED_DEVICES`, `RECOVERY_SET`, `OTA_OWNER_ONLY`, `OPTIONAL_AUTH`), `pairedDeviceCount`, `maxPairedDevices` |
-| Device identity | `…0019` | read | 16 bytes: schema, product id (`0x0002` = TwinSignal), hardware family (`0x02` = ESP32-C3), protocol `3.4`, firmware `1.3.0` |
+| Capabilities | `…0018` | read | 20 bytes (version `3`): hardware family, feature mask (`TS_FEATURE_MASK_V3_5`), revision, firmware version `1.4.0`, OTA flags, max pixels, `securityFlags` (`AUTH_REQUIRED`, `OWNER_CLAIMED`, `ENROLLMENT_OPEN`, `LOCKED_OUT`, `HAS_PAIRED_DEVICES`, `RECOVERY_SET`, `OTA_OWNER_ONLY`, `OPTIONAL_AUTH`), `pairedDeviceCount`, `maxPairedDevices` |
+| Device identity | `…0019` | read | 16 bytes: schema, product id (`0x0002` = TwinSignal), hardware family (`0x02` = ESP32-C3), protocol `3.5`, firmware `1.4.0` |
 | Auth challenge | `…001a` | read | 127 bytes: flags, lockout status, `deviceId[6]`, `serverNonce[16]`, `pinSalt[16]`, `recoverySalt[16]`, ephemeral P-256 `serverPub[65]` |
 | Auth proof | `…001b` | write | `TOKEN_AUTH` (69B), `CLAIM_OWNER` (181B), `PIN_PAIR` (159B), `CHANGE_PIN` (126B), or `RECOVER_OWNER` (213B) request frames |
 | Auth status | `…001c` | read, notify | 76 bytes: handshake status, `sessionRole`, throttle counters, and wrapped `deviceKey` confirmation |
 | Authorized devices | `…001d` | read | Authenticated-only list of up to 8 paired devices (`clientId`, flags `isCurrentSession`/`isOwner`, label; 42B per record after 4B header) |
 | Lighting ext | `…001e` | read | 32 bytes: animation speed %, indicator/brake/startup/pass effect styles, and custom RGB colors |
 | Preview state | `…001f` | read, notify | 12 bytes: hardware preview state, active scenario, end reason, elapsed time, and brake-input safety flags |
+| Animation capabilities | `…0020` | read | 20 bytes: engine/package versions, supported operations and playback modes, and firmware memory/timing/hardware limits |
+| Animation state | `…0021` | read, notify | 20 bytes: playback/transfer state, sequence/instruction IDs, elapsed time, and last error |
 
 ### Command protocol
 
-Protocol v3.4 command frames (all little-endian): `version=3(1) · opcode(1) · counter(4) · payloadLen(2, <=219) · flags(1) · payload · hmacTag(16)`. In Protected mode, commands require an active authenticated session, monotonic `counter`, and valid truncated HMAC-SHA256 under the connection's `sessionMacKey`. In Normal mode, basic lighting/config/preview commands are accepted without a PIN session, while security management, OTA, and device restart remain gated.
+Protocol v3.5 command frames (all little-endian): `version=3(1) · opcode(1) · counter(4) · payloadLen(2, <=219) · flags(1) · payload · hmacTag(16)`. In Protected mode, commands require an active authenticated session, monotonic `counter`, and valid truncated HMAC-SHA256 under the connection's `sessionMacKey`. In Normal mode, basic lighting/config/preview commands are accepted without a PIN session, while security management, OTA, device restart, and animation changes remain gated.
 
-Opcodes: `0x10` set brightness · `0x11` set strip config (`12..24` even) · `0x12` set indicator timing · `0x13` set brake strobe · `0x14` set startup options · `0x15` set custom RGB config · `0x16` set animation config · `0x20` save config to NVS · `0x21` restore defaults · `0x30` open/close Add-Device enrollment window (owner-only) · `0x31` revoke one secondary paired device (owner-only) · `0x32` revoke all other secondary paired devices (owner-only) · `0x33` rename paired device (owner-only) · `0x34` set auth mode (`0=Normal`, `1=Protected`, owner-only) · `0x40` hardware preview (`v3.4`) · `0x51` restart device (requires an authenticated session; `TWINSIGNAL_ALLOW_OPEN_RESTART=0` default) · `0x60`–`0x64` OTA begin/data/end/abort/confirm (`0x60`/`0x61`/`0x62`/`0x64` owner-only; `0x63` any authorized session).
+Opcodes: `0x10`–`0x16` lighting config · `0x20` save config to NVS · `0x21` restore defaults · `0x30`–`0x34` owner/device management · `0x40` hardware preview · `0x51` restart device · `0x60`–`0x64` OTA begin/data/end/abort/confirm · `0x70` begin animation upload · `0x71` numbered animation chunk · `0x72` validate and atomically replace sequence · `0x73` start sequence · `0x74` stop · `0x75` playback status. Animation mutations require an authenticated Owner session in either auth mode; v3.4 and older firmware remains compatible with its existing commands.
 
 Every command is answered on the result characteristic. Values are validated before being applied (brightness clamped to 0–255, timing invariants such as "sweep + fade must fit inside the indicator ON window" enforced) and malformed frames are rejected with a status code — the device never applies a partially valid command.
 
 Settings changed over BLE take effect immediately and, after a `0x20` save, persist in NVS across reboots; they override the compile-time defaults from the Configuration section until defaults are restored (`0x21`).
+
+### Autonomous animation sequences
+
+PulseShift compiles and owns the preset catalog; the ESP32 receives and validates one complete binary package, then plays it locally without continuous BLE frame streaming. Package v1 supports set color/brightness, channel on/off, directional sweep, progressive/reverse fill, pulse, fade, hold, wait, reset, bounded repeat, and end, with ONCE and LOOP modes. Upload and playback-changing commands (`0x70`–`0x74`) require an authenticated Owner session. Playback pauses during brake, left/right indicator, hazard, startup, or hardware preview output and resumes afterward; those existing physical-signal renderers remain authoritative.
+
+The package format, exact opcode parameters, CRC, versioned capability/state packets, transfer acknowledgements, MTU-aware chunk sizing, memory limits, and complete ONCE/LOOP byte examples are specified in [docs/BLE-PROTOCOL-V3.3.md](docs/BLE-PROTOCOL-V3.3.md#6-autonomous-animation-engine-v2-protocol-v35). Android must discover `ANIMATION_CAPABILITIES` and verify `TS_FEATURE_AUTONOMOUS_ANIMATION` before sending anything. It must use the negotiated ATT MTU to choose chunk data size (`<= min(213, MTU - 34)`), send numbered chunks, handle duplicate/out-of-order acknowledgements, COMMIT only after all chunks are present, then START by the committed sequence ID. Transfer staging expires after 30 seconds or is discarded on disconnect; loaded sequences are not persisted across reboot.
 
 ### OTA updates (TSOT format)
 

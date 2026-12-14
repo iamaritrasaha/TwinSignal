@@ -216,7 +216,8 @@ enum class FrameRenderer : uint8_t {
   Indicator,
   IndicatorOffBlack,
   BrakeAndIndicator,
-  Preview
+  Preview,
+  Animation
 };
 
 inline TwinSignalRuntimeConfig makeDefaultRuntimeConfig() {
