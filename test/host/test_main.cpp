@@ -1152,22 +1152,21 @@ static size_t buildV3CommandFrame(
   return static_cast<size_t>(9) + payloadLen + CMD_MAC_BYTES;
 }
 
-// Protocol v3.2 unified-auth alignment: owner-gated OTA write path,
-// TS_SECURITY_OTA_OWNER_ONLY capability bit, protocol minor 3.2 in the
-// identity packet, and unsupported-version handling. The OTA engine itself
+// Protocol unified-auth alignment: owner-gated OTA and animation write paths,
+// protocol identity reporting, and unsupported-version handling. The OTA engine itself
 // lives in the ESP32-only dispatcher, so the scenarios exercise the exact
 // shared policy function (twinsignalOpRequiresOwnerSession) and the real
 // AuthSession at the dispatcher boundary, stubbing the engine past it.
 static void sc_twin_signal_v3_2_unified_auth() {
   using namespace TwinSignalSecurity;
 
-  // 1. Protocol constants: major 3 unchanged, minor 4 adds the hardware preview.
+  // 1. Protocol constants: major 3 unchanged, minor 5 adds autonomous animations.
   CHECK(TWINSIGNAL_BLE_PROTOCOL_MAJOR == 3);
-  CHECK(TWINSIGNAL_BLE_PROTOCOL_MINOR == 4);
+  CHECK(TWINSIGNAL_BLE_PROTOCOL_MINOR == 5);
   CHECK(TWINSIGNAL_FW_VERSION_MAJOR == 1);
-  CHECK(TWINSIGNAL_FW_VERSION_MINOR == 3);
+  CHECK(TWINSIGNAL_FW_VERSION_MINOR == 4);
 
-  // 2. Identity packet (the negotiation anchor, spec Section 8) reports 3.4.
+  // 2. Identity packet (the negotiation anchor) reports 3.5.
   //    Fields filled exactly as TwinSignalBle::begin() fills them.
   {
     TwinSignalDeviceIdentityPacket id{};
@@ -1183,7 +1182,7 @@ static void sc_twin_signal_v3_2_unified_auth() {
     CHECK(id.productId == 0x0002);
     CHECK(id.hardwareFamily == 0x02);
     CHECK(id.protocolMajor == 3);
-    CHECK(id.protocolMinor == 4);
+    CHECK(id.protocolMinor == 5);
     CHECK(sizeof(TwinSignalDeviceIdentityPacket) == 16);
     CHECK(sizeof(TwinSignalCapabilitiesPacket) == 20); // v3.4 keeps 20B layout
     CHECK(sizeof(TwinSignalLightingExtPacket) == 32);
@@ -2042,7 +2041,7 @@ static void sc_twin_signal_v3_2_security_review() {
     const uint8_t capsFlags = TS_SECURITY_AUTH_REQUIRED | TS_SECURITY_OTA_OWNER_ONLY |
                               TS_SECURITY_OWNER_CLAIMED;
     CHECK((capsFlags & TS_SECURITY_OTA_OWNER_ONLY) == 0x40u);
-    CHECK(TWINSIGNAL_BLE_PROTOCOL_MINOR == 4);
+    CHECK(TWINSIGNAL_BLE_PROTOCOL_MINOR == 5);
     CHECK(TS_STATUS_VERSION_MISMATCH == 0x07);
 
     struct ClientRun { uint16_t conn; uint8_t role; bool expectOtaAllowed; };
@@ -2093,18 +2092,20 @@ static void sc_twin_signal_v3_2_security_review() {
   }
 
   // 6. Exhaustive owner-gate sweep: the gate set is EXACTLY
-  //    {0x60 OTA_BEGIN, 0x61 OTA_DATA, 0x62 OTA_END, 0x64 OTA_CONFIRM};
-  //    every other opcode (including OTA_ABORT 0x63 and all unknown ones)
-  //    stays available to any authorized session.
+  //    OTA writes and animation mutations; every other opcode (including
+  //    OTA_ABORT 0x63 and animation status) remains non-owner-only.
   {
     int gatedCount = 0;
     for (int op = 0; op <= 255; ++op) {
       const bool expected = (op == TS_OP_OTA_BEGIN || op == TS_OP_OTA_DATA ||
-                             op == TS_OP_OTA_END || op == TS_OP_OTA_CONFIRM);
+                             op == TS_OP_OTA_END || op == TS_OP_OTA_CONFIRM ||
+                             op == TS_OP_ANIMATION_BEGIN || op == TS_OP_ANIMATION_CHUNK ||
+                             op == TS_OP_ANIMATION_COMMIT || op == TS_OP_ANIMATION_START ||
+                             op == TS_OP_ANIMATION_STOP);
       CHECK(twinsignalOpRequiresOwnerSession(static_cast<uint8_t>(op)) == expected);
       if (expected) ++gatedCount;
     }
-    CHECK(gatedCount == 4);
+    CHECK(gatedCount == 9);
     CHECK(twinsignalOpRequiresOwnerSession(TS_OP_OTA_ABORT) == false);   // 0x63
     CHECK(twinsignalOpRequiresOwnerSession(0x00u) == false);
     CHECK(twinsignalOpRequiresOwnerSession(0xFFu) == false);
@@ -2275,7 +2276,10 @@ static void sc_twin_signal_v3_3_migration_and_optional_auth() {
           opcode == TS_OP_REVOKE_OTHER_DEVICES || opcode == TS_OP_RENAME_DEVICE ||
           opcode == TS_OP_SET_AUTH_MODE ||
           opcode == TS_OP_OTA_BEGIN || opcode == TS_OP_OTA_DATA ||
-          opcode == TS_OP_OTA_END || opcode == TS_OP_OTA_CONFIRM;
+          opcode == TS_OP_OTA_END || opcode == TS_OP_OTA_CONFIRM ||
+          opcode == TS_OP_ANIMATION_BEGIN || opcode == TS_OP_ANIMATION_CHUNK ||
+          opcode == TS_OP_ANIMATION_COMMIT || opcode == TS_OP_ANIMATION_START ||
+          opcode == TS_OP_ANIMATION_STOP;
 
       // Normal mode, unauthenticated: ONLY basic config allowed; restart/owner/OTA ops denied by default.
       CHECK(twinsignalAuthorizeCommand(TS_AUTH_MODE_NORMAL, false, false, opcode) == isBasicConfig);
@@ -2606,7 +2610,7 @@ static uint8_t applyPreviewPacket(
 }
 
 static void sc_preview_protocol_and_lifecycle() {
-  CHECK(TWINSIGNAL_BLE_PROTOCOL_MINOR == 4);
+  CHECK(TWINSIGNAL_BLE_PROTOCOL_MINOR == 5);
   CHECK(TWINSIGNAL_PREVIEW_PROTOCOL_VERSION == 1u);
   CHECK(sizeof(TwinSignalPreviewStatePacket) == 12u);
   CHECK(twinsignalAuthorizeCommand(TS_AUTH_MODE_NORMAL, false, false, TS_OP_HARDWARE_PREVIEW));

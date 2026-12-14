@@ -31,16 +31,24 @@ NimBLECharacteristic* s_authProofChar = nullptr;
 NimBLECharacteristic* s_authDevicesChar = nullptr;
 NimBLECharacteristic* s_lightingExtChar = nullptr;
 NimBLECharacteristic* s_previewStateChar = nullptr;
+NimBLECharacteristic* s_animationCapsChar = nullptr;
+NimBLECharacteristic* s_animationStateChar = nullptr;
 
 std::atomic<bool> s_liveSub{false};
 std::atomic<bool> s_diagSub{false};
 std::atomic<bool> s_resSub{false};
 std::atomic<bool> s_previewSub{false};
+std::atomic<bool> s_animationStateSub{false};
 std::atomic<bool> s_previewDisconnectPending{false};
 std::atomic<bool> s_previewConnectionResetPending{false};
+std::atomic<bool> s_animationDisconnectPending{false};
 
 TwinSignalPreviewSession s_previewSession;
 bool s_previewBrakeInputEnabled = false;
+TwinSignalAnimation::SequenceEngine s_animationEngine;
+TwinSignalAnimation::UploadTransfer s_animationTransfer;
+uint8_t s_animationLastError = 0u;
+uint32_t s_lastAnimationStatusMs = 0u;
 
 portMUX_TYPE s_queueMux = portMUX_INITIALIZER_UNLOCKED;
 QueuedCmd s_cmdQueue[CMD_QUEUE_CAP]{};
@@ -57,6 +65,80 @@ uint16_t s_diagSeq = 0;
 uint32_t s_lastLiveMs = 0;
 uint32_t s_lastDiagMs = 0;
 uint32_t s_lastAdvCheckMs = 0;
+
+uint8_t animationResultStatus(TwinSignalAnimation::Result result) {
+  using TwinSignalAnimation::Result;
+  switch (result) {
+    case Result::Ok: return TS_STATUS_OK;
+    case Result::ChecksumMismatch: return TS_STATUS_CHECKSUM;
+    case Result::IncompleteTransfer: return TS_STATUS_INCOMPLETE;
+    case Result::TransferTimeout: return TS_STATUS_TIMEOUT;
+    case Result::Busy: return TS_STATUS_BUSY;
+    case Result::InvalidState: return TS_STATUS_INVALID_STATE;
+    case Result::TransferMismatch: return TS_STATUS_INVALID_PARAM;
+    case Result::InvalidChunk:
+    case Result::InvalidPackage:
+      return TS_STATUS_INVALID_PARAM;
+    case Result::UnsupportedCapability:
+      return TS_STATUS_UNSUPPORTED;
+    case Result::UnsupportedVersion:
+      return TS_STATUS_VERSION_MISMATCH;
+  }
+  return TS_STATUS_INVALID_PARAM;
+}
+
+void publishAnimationCapabilities() {
+  if (!s_animationCapsChar) return;
+  TwinSignalAnimationCapabilitiesPacket caps{};
+  caps.version = 1u;
+  caps.engineVersion = TwinSignalAnimation::ENGINE_VERSION;
+  caps.packageVersion = TwinSignalAnimation::PACKAGE_VERSION;
+  caps.headerBytes = TwinSignalAnimation::HEADER_BYTES;
+  caps.maxPackageBytes = static_cast<uint16_t>(TwinSignalAnimation::MAX_PACKAGE_BYTES);
+  caps.maxInstructions = TwinSignalAnimation::MAX_INSTRUCTIONS;
+  caps.maxChunkBytes = TwinSignalAnimation::MAX_CHUNK_BYTES;
+  caps.maxExecutionMs = TwinSignalAnimation::MAX_EXECUTION_MS;
+  caps.supportedOpcodeMask = 0x1FFFu;
+  caps.supportedPlaybackModes = 0x03u;
+  caps.supportedChannels = TwinSignalAnimation::CHANNEL_BOTH;
+  caps.minPixelsPerStrip = static_cast<uint8_t>(TWINSIGNAL_MIN_PIXELS);
+  caps.maxPixelsPerStrip = static_cast<uint8_t>(TWINSIGNAL_MAX_PIXELS);
+  caps.minAnimationBrightness = 0u;
+  caps.maxAnimationBrightness = 255u;
+  s_animationCapsChar->setValue(reinterpret_cast<const uint8_t*>(&caps), sizeof(caps));
+}
+
+void publishAnimationStatus(uint32_t nowMs, bool forceNotify = false) {
+  if (!s_animationStateChar) return;
+  TwinSignalAnimationStatusPacket status{};
+  status.version = 1u;
+  status.state = static_cast<uint8_t>(s_animationEngine.state());
+  status.playbackMode = s_animationEngine.mode();
+  status.transferActive = s_animationTransfer.active() ? 1u : 0u;
+  status.sequenceId = s_animationEngine.sequenceId();
+  status.instructionIndex = s_animationEngine.instructionIndex();
+  status.instructionCount = s_animationEngine.instructionCount();
+  status.elapsedMs = s_animationEngine.elapsedMs(nowMs);
+  status.transferId = s_animationTransfer.active() ? s_animationTransfer.transferId() : 0u;
+  status.lastError = s_animationLastError;
+  TwinSignalAnimationStatusPacket comparable = status;
+  comparable.elapsedMs = 0u;
+  static TwinSignalAnimationStatusPacket lastStatus{};
+  const bool stateChanged = memcmp(&comparable, &lastStatus, sizeof(comparable)) != 0;
+  s_animationStateChar->setValue(reinterpret_cast<const uint8_t*>(&status), sizeof(status));
+  const bool notify = forceNotify || stateChanged ||
+                      static_cast<uint32_t>(nowMs - s_lastAnimationStatusMs) >= 1000u;
+  if (notify &&
+      s_connected.load(std::memory_order_acquire) &&
+      s_animationStateSub.load(std::memory_order_acquire)) {
+    const uint16_t conn = s_connHandle.load(std::memory_order_acquire);
+    if (conn != BLE_HS_CONN_HANDLE_NONE) {
+      s_animationStateChar->notify(reinterpret_cast<const uint8_t*>(&status), sizeof(status), conn);
+    }
+  }
+  if (notify) s_lastAnimationStatusMs = nowMs;
+  lastStatus = comparable;
+}
 
 void writeRgb3(uint8_t dst[3], const TwinSignalRgb& c) {
   dst[0] = c.r;
@@ -124,6 +206,19 @@ void sendCommandResult(uint8_t opcode, uint32_t counter, uint8_t status, uint32_
     uint8_t payload[8] = {0};
     const uint8_t payloadLength = previewAckPayload(nowMs, payload);
     sendResult(opcode, counter, status, rev, payload, payloadLength);
+  } else if ((opcode == TS_OP_ANIMATION_BEGIN || opcode == TS_OP_ANIMATION_CHUNK) &&
+             status != TS_STATUS_UNAUTHORIZED) {
+    uint8_t payload[8] = {0};
+    s_animationTransfer.acknowledgement(payload);
+    sendResult(opcode, counter, status, rev, payload, sizeof(payload));
+  } else if (opcode >= TS_OP_ANIMATION_BEGIN && opcode <= TS_OP_ANIMATION_STATUS) {
+    uint8_t payload[8] = {0};
+    payload[0] = static_cast<uint8_t>(s_animationEngine.state());
+    payload[1] = s_animationEngine.mode();
+    payload[2] = s_animationTransfer.active() ? 1u : 0u;
+    payload[3] = s_animationEngine.instructionIndex();
+    TwinSignalAnimation::writeU32(payload + 4u, s_animationEngine.sequenceId());
+    sendResult(opcode, counter, status, rev, payload, sizeof(payload));
   } else {
     sendResult(opcode, counter, status, rev);
   }
@@ -269,6 +364,58 @@ uint8_t handleCmdHardwarePreview(const uint8_t* payload, uint16_t plen, CommandC
   return status;
 }
 
+bool isAnimationCommand(uint8_t opcode) {
+  return opcode >= TS_OP_ANIMATION_BEGIN && opcode <= TS_OP_ANIMATION_STATUS;
+}
+
+uint8_t handleAnimationCommand(
+    uint8_t opcode,
+    const uint8_t* payload,
+    uint16_t plen,
+    CommandContext& ctx
+) {
+  if (opcode != TS_OP_ANIMATION_STATUS && !ctx.isOwnerSession) {
+    return TS_STATUS_UNAUTHORIZED;
+  }
+
+  TwinSignalAnimation::Result result = TwinSignalAnimation::Result::Ok;
+  switch (opcode) {
+    case TS_OP_ANIMATION_BEGIN:
+      if (plen != 8u) return TS_STATUS_INVALID_PARAM;
+      result = s_animationTransfer.begin(
+          readU32(payload), readU16(payload + 4u), readU16(payload + 6u), ctx.nowMs);
+      break;
+    case TS_OP_ANIMATION_CHUNK:
+      if (plen < 7u) return TS_STATUS_INVALID_PARAM;
+      result = s_animationTransfer.chunk(
+          readU32(payload), readU16(payload + 4u), payload + 6u, plen - 6u, ctx.nowMs);
+      break;
+    case TS_OP_ANIMATION_COMMIT:
+      if (plen != 4u) return TS_STATUS_INVALID_PARAM;
+      result = s_animationTransfer.finalize(readU32(payload), s_animationEngine);
+      break;
+    case TS_OP_ANIMATION_START:
+      if (plen != 4u) return TS_STATUS_INVALID_PARAM;
+      result = s_animationEngine.start(readU32(payload), ctx.nowMs);
+      break;
+    case TS_OP_ANIMATION_STOP:
+      if (plen != 0u) return TS_STATUS_INVALID_PARAM;
+      s_animationEngine.stop();
+      result = TwinSignalAnimation::Result::Ok;
+      break;
+    case TS_OP_ANIMATION_STATUS:
+      if (plen != 0u) return TS_STATUS_INVALID_PARAM;
+      return TS_STATUS_OK;
+    default:
+      return TS_STATUS_UNSUPPORTED;
+  }
+
+  const uint8_t status = animationResultStatus(result);
+  s_animationLastError = (status == TS_STATUS_OK) ? 0u : status;
+  publishAnimationStatus(ctx.nowMs, true);
+  return status;
+}
+
 uint8_t handleCmdSaveConfig(const uint8_t*, uint16_t, CommandContext& ctx) {
   if (!saveConfigToNvs(ctx.cfg)) return TS_STATUS_STORAGE_ERROR;
   s_nvsLoaded.store(true, std::memory_order_release);
@@ -353,6 +500,9 @@ uint8_t dispatchCommand(
     uint16_t plen,
     CommandContext& ctx
 ) {
+  if (isAnimationCommand(opcode)) {
+    return handleAnimationCommand(opcode, payload, plen, ctx);
+  }
   const CommandDispatchEntry* entry = findCommandEntry(opcode);
   if (entry == nullptr) return TS_STATUS_UNSUPPORTED;
   if (entry->requiresOwner && !ctx.isOwnerSession) return TS_STATUS_UNAUTHORIZED;
@@ -384,7 +534,9 @@ class ServerCb : public NimBLEServerCallbacks {
     s_resSub.store(false, std::memory_order_release);
     s_authSub.store(false, std::memory_order_release);
     s_previewSub.store(false, std::memory_order_release);
+    s_animationStateSub.store(false, std::memory_order_release);
     resetCommandQueue();
+    s_animationDisconnectPending.store(true, std::memory_order_release);
     s_connHandle.store(connHandle, std::memory_order_release);
     s_connected.store(true, std::memory_order_release);
     s_previewConnectionResetPending.store(true, std::memory_order_release);
@@ -406,6 +558,8 @@ class ServerCb : public NimBLEServerCallbacks {
     s_resSub.store(false, std::memory_order_release);
     s_authSub.store(false, std::memory_order_release);
     s_previewSub.store(false, std::memory_order_release);
+    s_animationStateSub.store(false, std::memory_order_release);
+    s_animationDisconnectPending.store(true, std::memory_order_release);
     resetCommandQueue();
     // C2: never invoke esp_ota_abort() from NimBLE host task; defer to poll().
     requestOtaAbortFromDisconnect();
@@ -528,6 +682,7 @@ SubCb s_diagCb(s_diagSub);
 SubCb s_resCb(s_resSub);
 SubCb s_authCb(s_authSub);
 SubCb s_previewStateCb(s_previewSub);
+SubCb s_animationStateCb(s_animationStateSub);
 CmdCb s_cmdCb;
 AuthChallengeCb s_authChallengeCb;
 AuthProofCb s_authProofCb;
@@ -586,7 +741,7 @@ void publishSnapshotAndCaps(const TwinSignalRuntimeConfig& cfg) {
     TwinSignalCapabilitiesPacket caps{};
     caps.version = TWINSIGNAL_BLE_PROTOCOL_MAJOR;
     caps.hardwareFamily = TWINSIGNAL_HARDWARE_FAMILY;
-    caps.featureMask = TS_FEATURE_MASK_V3_4;
+    caps.featureMask = TS_FEATURE_MASK_V3_5;
     caps.configRevision = cfg.configRevision;
     caps.firmwareMajor = TWINSIGNAL_FW_VERSION_MAJOR;
     caps.firmwareMinor = TWINSIGNAL_FW_VERSION_MINOR;
@@ -660,12 +815,17 @@ void begin(TwinSignalRuntimeConfig& cfg, ConfigApplyFn onConfigApplied, bool bra
   s_lightingExtChar = svc->createCharacteristic(TWINSIGNAL_CHAR_LIGHTING_EXT_UUID, NIMBLE_PROPERTY::READ);
   s_previewStateChar = svc->createCharacteristic(
       TWINSIGNAL_CHAR_PREVIEW_STATE_UUID, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
+  s_animationCapsChar = svc->createCharacteristic(
+      TWINSIGNAL_CHAR_ANIMATION_CAPS_UUID, NIMBLE_PROPERTY::READ);
+  s_animationStateChar = svc->createCharacteristic(
+      TWINSIGNAL_CHAR_ANIMATION_STATE_UUID, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
 
   if (s_authChallengeChar) s_authChallengeChar->setCallbacks(&s_authChallengeCb);
   if (s_authProofChar) s_authProofChar->setCallbacks(&s_authProofCb);
   if (s_authStatusChar) s_authStatusChar->setCallbacks(&s_authCb);
   if (s_authDevicesChar) s_authDevicesChar->setCallbacks(&s_authDevicesCb);
   if (s_previewStateChar) s_previewStateChar->setCallbacks(&s_previewStateCb);
+  if (s_animationStateChar) s_animationStateChar->setCallbacks(&s_animationStateCb);
 
   if (s_identChar) {
     TwinSignalDeviceIdentityPacket id{};
@@ -681,6 +841,8 @@ void begin(TwinSignalRuntimeConfig& cfg, ConfigApplyFn onConfigApplied, bool bra
   }
 
   publishSnapshotAndCaps(cfg);
+  publishAnimationCapabilities();
+  publishAnimationStatus(millis());
   publishPreviewState(millis(), false);
   svc->start();
 
@@ -745,6 +907,23 @@ bool previewSnapshot(uint32_t nowMs, PreviewSnapshot& out) {
   out.elapsedMs = twinsignalPreviewElapsedMs(s_previewSession, nowMs);
   out.config = s_previewSession.config;
   return true;
+}
+
+void animationTick(uint32_t nowMs, bool suppressOutput) {
+  using namespace detail;
+  const bool disconnected = s_animationDisconnectPending.exchange(false, std::memory_order_acq_rel);
+  if (disconnected) {
+    s_animationTransfer.disconnect();
+    s_animationLastError = 0u;
+  }
+  const bool expired = s_animationTransfer.expire(nowMs);
+  if (expired) s_animationLastError = TS_STATUS_TIMEOUT;
+  s_animationEngine.tick(nowMs, suppressOutput);
+  publishAnimationStatus(nowMs, disconnected || expired);
+}
+
+bool animationFrame(uint32_t nowMs, TwinSignalAnimation::Frame& out) {
+  return detail::s_animationEngine.frame(out, nowMs);
 }
 
 void poll(

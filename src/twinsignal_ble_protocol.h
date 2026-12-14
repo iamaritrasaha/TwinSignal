@@ -6,11 +6,11 @@
 #include <stddef.h>
 
 #define TWINSIGNAL_FW_VERSION_MAJOR 1
-#define TWINSIGNAL_FW_VERSION_MINOR 3
+#define TWINSIGNAL_FW_VERSION_MINOR 4
 #define TWINSIGNAL_FW_VERSION_PATCH 0
 
 #define TWINSIGNAL_BLE_PROTOCOL_MAJOR 3
-#define TWINSIGNAL_BLE_PROTOCOL_MINOR 4
+#define TWINSIGNAL_BLE_PROTOCOL_MINOR 5
 
 #define TWINSIGNAL_PRODUCT_ID       0x0002
 #define TWINSIGNAL_HARDWARE_FAMILY  0x02 // ESP32-C3
@@ -31,6 +31,8 @@
 #define TWINSIGNAL_CHAR_AUTH_DEVICES_UUID    "fe13d21d-3d4f-4b9d-a21c-92782ecb4000"
 #define TWINSIGNAL_CHAR_LIGHTING_EXT_UUID    "fe13d21e-3d4f-4b9d-a21c-92782ecb4000"
 #define TWINSIGNAL_CHAR_PREVIEW_STATE_UUID   "fe13d21f-3d4f-4b9d-a21c-92782ecb4000"
+#define TWINSIGNAL_CHAR_ANIMATION_CAPS_UUID  "fe13d220-3d4f-4b9d-a21c-92782ecb4000"
+#define TWINSIGNAL_CHAR_ANIMATION_STATE_UUID "fe13d221-3d4f-4b9d-a21c-92782ecb4000"
 
 #define TWINSIGNAL_AUTH_KEY_BYTES            32
 #define TWINSIGNAL_AUTH_SALT_BYTES           16
@@ -112,7 +114,9 @@ enum TwinSignalFeatureMask : uint32_t {
   TS_FEATURE_LED_COUNT_12_24  = 0x00002000u,
   TS_FEATURE_MASK_V3_3        = 0x00003FFFu,
   TS_FEATURE_HARDWARE_PREVIEW = 0x00004000u,
-  TS_FEATURE_MASK_V3_4        = TS_FEATURE_MASK_V3_3 | TS_FEATURE_HARDWARE_PREVIEW
+  TS_FEATURE_MASK_V3_4        = TS_FEATURE_MASK_V3_3 | TS_FEATURE_HARDWARE_PREVIEW,
+  TS_FEATURE_AUTONOMOUS_ANIMATION = 0x00008000u,
+  TS_FEATURE_MASK_V3_5        = TS_FEATURE_MASK_V3_4 | TS_FEATURE_AUTONOMOUS_ANIMATION
 };
 
 enum TwinSignalCommandHeaderFlag : uint8_t {
@@ -243,21 +247,29 @@ enum TwinSignalConfigOpcode : uint8_t {
   TS_OP_OTA_DATA             = 0x61,
   TS_OP_OTA_END              = 0x62,
   TS_OP_OTA_ABORT            = 0x63,
-  TS_OP_OTA_CONFIRM          = 0x64
+  TS_OP_OTA_CONFIRM          = 0x64,
+  TS_OP_ANIMATION_BEGIN      = 0x70,
+  TS_OP_ANIMATION_CHUNK      = 0x71,
+  TS_OP_ANIMATION_COMMIT     = 0x72,
+  TS_OP_ANIMATION_START      = 0x73,
+  TS_OP_ANIMATION_STOP       = 0x74,
+  TS_OP_ANIMATION_STATUS     = 0x75
 };
 
-// Unified BLE auth spec v3.2 (Section 11): the OTA write path (BEGIN, DATA,
-// END, CONFIRM) requires an OWNER session. OTA_ABORT and every non-owner
-// opcode stay available to any authorized session; the device-management
-// opcodes (0x30-0x34) keep their own per-case owner gates. The firmware
-// dispatcher and the host test suite evaluate this exact function so the
-// gate cannot drift between them.
+// OTA writes, animation changes, and security management require an OWNER
+// session. OTA_ABORT and animation status remain available to authorized
+// sessions. The dispatcher and host tests share this policy function.
 inline bool twinsignalOpRequiresOwnerSession(uint8_t opcode) {
   switch (opcode) {
     case TS_OP_OTA_BEGIN:
     case TS_OP_OTA_DATA:
     case TS_OP_OTA_END:
     case TS_OP_OTA_CONFIRM:
+    case TS_OP_ANIMATION_BEGIN:
+    case TS_OP_ANIMATION_CHUNK:
+    case TS_OP_ANIMATION_COMMIT:
+    case TS_OP_ANIMATION_START:
+    case TS_OP_ANIMATION_STOP:
       return true;
     default:
       return false;
@@ -338,7 +350,10 @@ enum TwinSignalStatusCode : uint8_t {
   TS_STATUS_OTA_CHECKSUM     = 0x09,
   TS_STATUS_OTA_FLASH        = 0x0A,
   TS_STATUS_UNAUTHORIZED     = 0x0B,
-  TS_STATUS_REPLAY           = 0x0C
+  TS_STATUS_REPLAY            = 0x0C,
+  TS_STATUS_CHECKSUM          = 0x0D,
+  TS_STATUS_INCOMPLETE        = 0x0E,
+  TS_STATUS_TIMEOUT           = 0x0F
 };
 
 struct TwinSignalRuntimeConfig {
@@ -650,7 +665,7 @@ struct TwinSignalDeviceIdentityPacket {
   uint16_t productId;             // 0x0002 = TwinSignal
   uint8_t  hardwareFamily;        // 0x02 = ESP32-C3
   uint8_t  protocolMajor;         // 3
-  uint8_t  protocolMinor;         // 3.4 (TWINSIGNAL_BLE_PROTOCOL_MINOR)
+  uint8_t  protocolMinor;         // 3.5 (TWINSIGNAL_BLE_PROTOCOL_MINOR)
   uint8_t  firmwareMajor;
   uint8_t  firmwareMinor;
   uint8_t  firmwarePatch;
@@ -672,6 +687,38 @@ struct TwinSignalLightingExtPacket {
   uint8_t  startupRgb[3];
   uint32_t configRevision;
   uint8_t  reserved[4];
+};
+
+struct TwinSignalAnimationCapabilitiesPacket {
+  uint8_t  version;
+  uint8_t  engineVersion;
+  uint8_t  packageVersion;
+  uint8_t  headerBytes;
+  uint16_t maxPackageBytes;
+  uint8_t  maxInstructions;
+  uint8_t  maxChunkBytes;
+  uint32_t maxExecutionMs;
+  uint16_t supportedOpcodeMask;
+  uint8_t  supportedPlaybackModes;
+  uint8_t  supportedChannels;
+  uint8_t  minPixelsPerStrip;
+  uint8_t  maxPixelsPerStrip;
+  uint8_t  minAnimationBrightness;
+  uint8_t  maxAnimationBrightness;
+};
+
+struct TwinSignalAnimationStatusPacket {
+  uint8_t  version;
+  uint8_t  state;
+  uint8_t  playbackMode;
+  uint8_t  transferActive;
+  uint32_t sequenceId;
+  uint8_t  instructionIndex;
+  uint8_t  instructionCount;
+  uint32_t elapsedMs;
+  uint32_t transferId;
+  uint8_t  lastError;
+  uint8_t  reserved;
 };
 
 #define TWINSIGNAL_OTA_TRAILER_FLAG_UNSIGNED   0x01
@@ -776,6 +823,10 @@ static_assert(sizeof(TwinSignalDeviceIdentityPacket) == 16, "TwinSignalDeviceIde
 static_assert(sizeof(TwinSignalLightingExtPacket) == 32, "TwinSignalLightingExtPacket must be 32 bytes");
 static_assert(sizeof(TwinSignalOtaTrailer) == 76, "TwinSignalOtaTrailer must be 76 bytes");
 static_assert(sizeof(TwinSignalCmdHeaderV3) == TWINSIGNAL_CMD_V3_HEADER_BYTES, "TwinSignalCmdHeaderV3 must be 9 bytes");
+static_assert(sizeof(TwinSignalAnimationCapabilitiesPacket) == 20u,
+              "animation capabilities packet must be 20 bytes");
+static_assert(sizeof(TwinSignalAnimationStatusPacket) == 20u,
+              "animation status packet must be 20 bytes");
 static_assert(sizeof(TwinSignalSetBrightnessPayload) == 1, "TwinSignalSetBrightnessPayload must be 1 byte");
 static_assert(sizeof(TwinSignalSetStripConfigPayload) == 4, "TwinSignalSetStripConfigPayload must be 4 bytes");
 static_assert(sizeof(TwinSignalSetIndicatorTimePayload) == 8, "TwinSignalSetIndicatorTimePayload must be 8 bytes");

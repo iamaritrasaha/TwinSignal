@@ -7,11 +7,14 @@
 #include <stdint.h>
 #include "twinsignal_config.h"
 #include "twinsignal_preview.h"
+#include "twinsignal_animation.h"
 
 // Shared sketch globals defined in TwinSignal.ino.
 extern Adafruit_NeoPixel leftStrip;
 extern Adafruit_NeoPixel rightStrip;
 extern TwinSignalRuntimeConfig g_cfg;
+extern StripConfig g_leftStripCfg;
+extern StripConfig g_rightStripCfg;
 extern bool g_forceStripRefresh;
 extern uint32_t leftSignature;
 extern uint32_t rightSignature;
@@ -276,6 +279,73 @@ inline void renderStrip(Adafruit_NeoPixel& strip, const StripConfig& cfg, bool i
     g_lastLeftRenderer = renderer;
   } else {
     g_lastRightRenderer = renderer;
+  }
+}
+
+inline uint32_t animationOutputColor(uint32_t color, uint8_t brightness) {
+  const uint8_t r = static_cast<uint8_t>((((color >> 16u) & 0xFFu) * brightness) / 255u);
+  const uint8_t g = static_cast<uint8_t>((((color >> 8u) & 0xFFu) * brightness) / 255u);
+  const uint8_t b = static_cast<uint8_t>(((color & 0xFFu) * brightness) / 255u);
+  return Adafruit_NeoPixel::Color(r, g, b);
+}
+
+inline void renderAnimationSide(Adafruit_NeoPixel& strip,
+                                const TwinSignalAnimation::ChannelFrame& channel,
+                                bool reverseSweep) {
+  if (!channel.enabled) {
+    fillStrip(strip, COLOR_BLACK);
+    return;
+  }
+  const uint16_t count = strip.numPixels();
+  const uint8_t brightness = static_cast<uint8_t>(
+      (static_cast<uint16_t>(channel.brightness) * channel.pulseLevel) / 255u);
+  const uint8_t mode = channel.renderMode;
+  const uint16_t progress = channel.progressPermille;
+  const float progress01 = static_cast<float>(progress) / 1000.0f;
+  const uint32_t color = (mode == static_cast<uint8_t>(TwinSignalAnimation::RenderMode::Fade))
+                           ? lerpColor(channel.fromColor, channel.color, progress01)
+                           : channel.color;
+
+  for (uint16_t logical = 0u; logical < count; ++logical) {
+    uint32_t pixel = color;
+    if (mode == static_cast<uint8_t>(TwinSignalAnimation::RenderMode::Sweep)) {
+      const uint16_t forwardHead = (count == 0u) ? 0u : static_cast<uint16_t>(
+          (static_cast<uint32_t>(progress) * (count - 1u)) / 1000u);
+      const uint16_t head = channel.reverse
+                              ? static_cast<uint16_t>(count - 1u - forwardHead)
+                              : forwardHead;
+      pixel = (logical == head) ? color : COLOR_BLACK;
+    } else if (mode == static_cast<uint8_t>(TwinSignalAnimation::RenderMode::Fill) ||
+               mode == static_cast<uint8_t>(TwinSignalAnimation::RenderMode::ReverseFill)) {
+      const uint16_t filled = static_cast<uint16_t>(
+          (static_cast<uint32_t>(progress) * count) / 1000u);
+      const bool reverse = channel.reverse ||
+                           mode == static_cast<uint8_t>(TwinSignalAnimation::RenderMode::ReverseFill);
+      const uint16_t progressIndex = reverse
+                                       ? static_cast<uint16_t>(count - 1u - logical)
+                                       : logical;
+      pixel = (progressIndex < filled) ? color : COLOR_BLACK;
+    }
+    strip.setPixelColor(
+        physicalPixelIndex(logical, count, reverseSweep),
+        animationOutputColor(pixel, brightness));
+  }
+}
+
+inline void renderAnimationFrame(const TwinSignalAnimation::Frame& frame) {
+  if ((frame.channelMask & TwinSignalAnimation::CHANNEL_LEFT) != 0u) {
+    renderAnimationSide(leftStrip, frame.left, g_leftStripCfg.reverseSweep);
+    g_lastLeftRenderer = FrameRenderer::Animation;
+  } else {
+    fillStrip(leftStrip, tailNeoColor());
+    g_lastLeftRenderer = FrameRenderer::Tail;
+  }
+  if ((frame.channelMask & TwinSignalAnimation::CHANNEL_RIGHT) != 0u) {
+    renderAnimationSide(rightStrip, frame.right, g_rightStripCfg.reverseSweep);
+    g_lastRightRenderer = FrameRenderer::Animation;
+  } else {
+    fillStrip(rightStrip, tailNeoColor());
+    g_lastRightRenderer = FrameRenderer::Tail;
   }
 }
 

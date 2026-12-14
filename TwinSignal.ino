@@ -125,6 +125,7 @@ const char *rendererName(FrameRenderer r) {
     case FrameRenderer::IndicatorOffBlack: return "IND_OFF_BLACK";
     case FrameRenderer::BrakeAndIndicator: return "BRAKE_IND_RENDERER";
     case FrameRenderer::Preview: return "PREVIEW_RENDERER";
+    case FrameRenderer::Animation: return "ANIMATION_RENDERER";
     default: return "NONE";
   }
 }
@@ -350,6 +351,17 @@ void loop() {
     g_cfg,
     applyRuntimeConfig);
 
+  TwinSignalBle::PreviewSnapshot preview{};
+  const bool previewActive = TwinSignalBle::previewSnapshot(now, preview);
+  TwinSignalBle::animationTick(
+      now,
+      !TwinSignalAnimation::canRenderDecorative(
+          brakeTracker.stable,
+          leftTracker.stable,
+          rightTracker.stable,
+          startupPhase != StartupPhase::Done,
+          previewActive));
+
   // Anchor epochs before startup progression so activations during startup are preserved.
   if (brakeChanged && brakeTracker.stable) {
     brakeEpoch = now;
@@ -386,8 +398,7 @@ void loop() {
   const uint32_t brakeElapsed = in.brake ? (now - brakeEpoch) : 0u;
 
   bool telemetryIndicatorPulse = indicatorPulse;
-  TwinSignalBle::PreviewSnapshot preview{};
-  if (TwinSignalBle::previewSnapshot(now, preview)) {
+  if (previewActive) {
     renderPreviewFrame(preview.config, preview.scenario, preview.elapsedMs);
     presentStrips();
   } else if (!startupDone && !in.brake) {
@@ -401,8 +412,15 @@ void loop() {
 #endif
     telemetryIndicatorPulse = false;
   } else {
-    renderStrip(leftStrip, g_leftStripCfg, true, in.brake, brakeElapsed, in.left, indicatorPulse, pulseElapsed);
-    renderStrip(rightStrip, g_rightStripCfg, false, in.brake, brakeElapsed, in.right, indicatorPulse, pulseElapsed);
+    TwinSignalAnimation::Frame animationFrame{};
+    if (TwinSignalAnimation::canRenderDecorative(
+            in.brake, in.left, in.right, !startupDone, previewActive) &&
+        TwinSignalBle::animationFrame(now, animationFrame)) {
+      renderAnimationFrame(animationFrame);
+    } else {
+      renderStrip(leftStrip, g_leftStripCfg, true, in.brake, brakeElapsed, in.left, indicatorPulse, pulseElapsed);
+      renderStrip(rightStrip, g_rightStripCfg, false, in.brake, brakeElapsed, in.right, indicatorPulse, pulseElapsed);
+    }
     presentStrips();
 #if TWINSIGNAL_DEBUG_LIGHTING
     emitLightingDebugDiag(now, in, rawBrakePin, rawBrakeActive);

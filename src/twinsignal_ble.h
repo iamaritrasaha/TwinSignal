@@ -4,6 +4,7 @@
 
 #include "twinsignal_ble_protocol.h"
 #include "twinsignal_preview.h"
+#include "twinsignal_animation.h"
 
 namespace TwinSignalBle {
 
@@ -47,6 +48,8 @@ void maintainPreview(
     ConfigApplyFn onConfigApplied
 );
 bool previewSnapshot(uint32_t nowMs, PreviewSnapshot& out);
+void animationTick(uint32_t nowMs, bool suppressOutput);
+bool animationFrame(uint32_t nowMs, TwinSignalAnimation::Frame& out);
 void poll(
     const LiveTelemetry& telemetry,
     TwinSignalRuntimeConfig& cfg,
@@ -56,6 +59,8 @@ void poll(
 inline void begin(TwinSignalRuntimeConfig&, ConfigApplyFn, bool) {}
 inline void maintainPreview(uint32_t, bool, bool, bool, bool, TwinSignalRuntimeConfig&, ConfigApplyFn) {}
 inline bool previewSnapshot(uint32_t, PreviewSnapshot&) { return false; }
+inline void animationTick(uint32_t, bool) {}
+inline bool animationFrame(uint32_t, TwinSignalAnimation::Frame&) { return false; }
 inline void poll(const LiveTelemetry&, TwinSignalRuntimeConfig&, ConfigApplyFn) {}
 #endif
 
