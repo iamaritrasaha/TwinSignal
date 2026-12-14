@@ -1165,9 +1165,10 @@ static void sc_twin_signal_v3_2_unified_auth() {
   CHECK(TWINSIGNAL_BLE_PROTOCOL_MINOR == 5);
   CHECK(TWINSIGNAL_FW_VERSION_MAJOR == 1);
   CHECK(TWINSIGNAL_FW_VERSION_MINOR == 4);
+  CHECK(TWINSIGNAL_FW_VERSION_PATCH == 1);
 
-  // 2. Identity packet (the negotiation anchor) reports 3.5.
-  //    Fields filled exactly as TwinSignalBle::begin() fills them.
+  // 2. Identity & Capabilities packets (the negotiation anchors) report 3.5 / FW 1.4.1.
+  //    Fields filled exactly as TwinSignalBle::begin() / publishSnapshotAndCaps() fill them.
   {
     TwinSignalDeviceIdentityPacket id{};
     id.identitySchemaVersion = 1;
@@ -1183,9 +1184,23 @@ static void sc_twin_signal_v3_2_unified_auth() {
     CHECK(id.hardwareFamily == 0x02);
     CHECK(id.protocolMajor == 3);
     CHECK(id.protocolMinor == 5);
+    CHECK(id.firmwareMajor == 1);
+    CHECK(id.firmwareMinor == 4);
+    CHECK(id.firmwarePatch == 1);
     CHECK(sizeof(TwinSignalDeviceIdentityPacket) == 16);
     CHECK(sizeof(TwinSignalCapabilitiesPacket) == 20); // v3.4 keeps 20B layout
     CHECK(sizeof(TwinSignalLightingExtPacket) == 32);
+
+    TwinSignalCapabilitiesPacket caps{};
+    caps.version = TWINSIGNAL_BLE_PROTOCOL_MAJOR;
+    caps.hardwareFamily = TWINSIGNAL_HARDWARE_FAMILY;
+    caps.firmwareMajor = TWINSIGNAL_FW_VERSION_MAJOR;
+    caps.firmwareMinor = TWINSIGNAL_FW_VERSION_MINOR;
+    caps.firmwarePatch = TWINSIGNAL_FW_VERSION_PATCH;
+    CHECK(caps.version == 3);
+    CHECK(caps.firmwareMajor == 1);
+    CHECK(caps.firmwareMinor == 4);
+    CHECK(caps.firmwarePatch == 1);
   }
 
   // 3. Security flags: every v3.2 bit unchanged, OPTIONAL_AUTH = 0x80 added.
