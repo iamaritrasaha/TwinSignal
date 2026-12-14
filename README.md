@@ -62,7 +62,7 @@ All pins are **3.3 V logic**. Never wire motorcycle 12 V signals directly to any
 
 The slide switches represent the motorcycle's indicator selector. The sketch generates a simulated 500 ms ON / 500 ms OFF flasher cycle so the full animation and brake/indicator overlap can be tested.
 
-> **Brake input build flag:** `TWIN_ENABLE_BRAKE_INPUT` defaults to `false` in `TwinSignal.ino` to prevent floating-pin brake lock on bench hardware without conditioning wiring. Compile with `-DTWIN_ENABLE_BRAKE_INPUT=true` for Wokwi or bench `GPIO3` brake button tests (and fit an external `4.7 kΩ` pull-up to `3V3` on `GPIO3` when enabled on physical hardware).
+> **Brake input build flag:** `TWIN_ENABLE_BRAKE_INPUT` defaults to `false` in `src/twinsignal_config.h` to prevent floating-pin brake lock on unconfigured bench hardware. For verified conditioned motorcycle hardware (`0 V` released / `~2.76 V` pressed), use the reproducible production build documented in [docs/PRODUCTION_BUILD.md](docs/PRODUCTION_BUILD.md) (`tools\build_production.ps1`, `-DTWIN_PRODUCTION_BUILD=1 -DTWIN_ENABLE_BRAKE_INPUT=true -DTWIN_BRAKE_ACTIVE_LEVEL=HIGH`). For Wokwi or bench active-LOW button tests, compile with `-DTWIN_ENABLE_BRAKE_INPUT=true` (and fit an external `4.7 kΩ` pull-up to `3V3` on `GPIO3` when enabled on physical active-LOW hardware).
 
 ## Circuit Diagram & Key Mapping
 

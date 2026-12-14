@@ -301,6 +301,19 @@ void setup() {
   Serial.print(", brk_en=");
   Serial.print(static_cast<uint32_t>(ENABLE_BRAKE_INPUT ? 1u : 0u));
   Serial.println(") ready.");
+  if constexpr (ENABLE_BRAKE_INPUT) {
+    if constexpr (BRAKE_ACTIVE_LEVEL == HIGH) {
+      Serial.println("TWINSIGNAL_BUILD_CFG:brk_en=1;brk_lvl=HIGH");
+    } else {
+      Serial.println("TWINSIGNAL_BUILD_CFG:brk_en=1;brk_lvl=LOW");
+    }
+  } else {
+    if constexpr (BRAKE_ACTIVE_LEVEL == HIGH) {
+      Serial.println("TWINSIGNAL_BUILD_CFG:brk_en=0;brk_lvl=HIGH");
+    } else {
+      Serial.println("TWINSIGNAL_BUILD_CFG:brk_en=0;brk_lvl=LOW");
+    }
+  }
   if (ENABLE_BRAKE_INPUT) {
     Serial.println("TwinSignal brake + indicator controller ready.");
     Serial.println("Press BRAKE; switch LEFT / RIGHT on; enable both for hazards.");

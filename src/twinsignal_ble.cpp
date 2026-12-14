@@ -42,6 +42,7 @@ std::atomic<bool> s_animationStateSub{false};
 std::atomic<bool> s_previewDisconnectPending{false};
 std::atomic<bool> s_previewConnectionResetPending{false};
 std::atomic<bool> s_animationDisconnectPending{false};
+std::atomic<bool> s_telemetryRefreshPending{true};
 
 TwinSignalPreviewSession s_previewSession;
 bool s_previewBrakeInputEnabled = false;
@@ -540,6 +541,7 @@ class ServerCb : public NimBLEServerCallbacks {
     s_connHandle.store(connHandle, std::memory_order_release);
     s_connected.store(true, std::memory_order_release);
     s_previewConnectionResetPending.store(true, std::memory_order_release);
+    s_telemetryRefreshPending.store(true, std::memory_order_release);
     pServer->updateConnParams(connHandle, 16, 32, 0, 400);
   }
 
@@ -844,6 +846,37 @@ void begin(TwinSignalRuntimeConfig& cfg, ConfigApplyFn onConfigApplied, bool bra
   publishAnimationCapabilities();
   publishAnimationStatus(millis());
   publishPreviewState(millis(), false);
+  if (s_liveChar) {
+    TwinSignalLiveStatePacket initialLive{};
+    initialLive.version = 1;
+    initialLive.inputFlags = (s_nvsLoaded.load(std::memory_order_acquire) ? 0x80 : 0x00);
+    initialLive.startupPhase = cfg.runStartupAnimation ? 0u : 4u;
+    initialLive.activeBrightness = cfg.brightness;
+    initialLive.uptimeMs = millis();
+    initialLive.leftPixelCount = cfg.leftPixelCount;
+    initialLive.rightPixelCount = cfg.rightPixelCount;
+    initialLive.indicatorPeriodMs = cfg.indicatorPeriodMs;
+    initialLive.indicatorOnMs = cfg.indicatorOnMs;
+    initialLive.configRevisionLo = static_cast<uint8_t>(cfg.configRevision & 0xFFu);
+    initialLive.diagInputFlags = 0u; // TS_LIVE_DIAG_VALID stays 0 until first loop() telemetry sample.
+    s_liveChar->setValue(reinterpret_cast<const uint8_t*>(&initialLive), sizeof(initialLive));
+  }
+  if (s_diagChar) {
+    const TwinSignalDiagnosticsPacket initialDiag = twinsignalEncodeDiagnosticsPacket(
+        static_cast<uint8_t>(esp_reset_reason()),
+        0u,
+        0u,
+        0u,
+        0u,
+        s_nvsSaveCount.load(std::memory_order_acquire),
+        s_nvsErrorCount.load(std::memory_order_acquire),
+        activeOtaSlot(),
+        computeOtaFlags(),
+        false,
+        brakeInputEnabled
+    );
+    s_diagChar->setValue(reinterpret_cast<const uint8_t*>(&initialDiag), sizeof(initialDiag));
+  }
   svc->start();
 
   NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
@@ -1061,35 +1094,33 @@ void poll(
   const uint16_t conn = s_connHandle.load(std::memory_order_acquire);
   if (!s_connected.load(std::memory_order_acquire) || conn == BLE_HS_CONN_HANDLE_NONE) return;
 
-  if (static_cast<uint32_t>(nowMs - s_lastLiveMs) >= 100u) {
+  const bool forceTelemetry = s_telemetryRefreshPending.exchange(false, std::memory_order_acq_rel);
+
+  if (forceTelemetry || static_cast<uint32_t>(nowMs - s_lastLiveMs) >= 100u) {
     s_lastLiveMs = nowMs;
-    TwinSignalLiveStatePacket pkt{};
-    pkt.version = 1;
-    pkt.inputFlags = (telemetry.brakeActive ? 0x01 : 0x00) |
-                     (telemetry.leftActive ? 0x02 : 0x00) |
-                     (telemetry.rightActive ? 0x04 : 0x00) |
-                     ((telemetry.leftActive && telemetry.rightActive) ? 0x08 : 0x00) |
-                     (telemetry.indicatorPulse ? 0x10 : 0x00) |
-                     ((telemetry.startupPhase < 4) ? 0x20 : 0x00) |
-                     0x40 |
-                     (s_nvsLoaded.load(std::memory_order_acquire) ? 0x80 : 0x00);
-    pkt.startupPhase = telemetry.startupPhase;
-    pkt.activeBrightness = cfg.brightness;
-    pkt.sequence = ++s_liveSeq;
-    pkt.uptimeMs = nowMs;
-    pkt.leftPixelCount = cfg.leftPixelCount;
-    pkt.rightPixelCount = cfg.rightPixelCount;
-    pkt.indicatorPeriodMs = cfg.indicatorPeriodMs;
-    pkt.indicatorOnMs = cfg.indicatorOnMs;
-    pkt.configRevisionLo = static_cast<uint8_t>(cfg.configRevision & 0xFFu);
-    pkt.diagInputFlags = TS_LIVE_DIAG_VALID |
-                         (telemetry.brakeRawActive ? TS_LIVE_DIAG_BRAKE_RAW_ACTIVE : 0x00) |
-                         (telemetry.brakeActive ? TS_LIVE_DIAG_BRAKE_DEB_ACTIVE : 0x00) |
-                         (telemetry.brakePinHigh ? TS_LIVE_DIAG_BRAKE_PIN_HIGH : 0x00) |
-                         (telemetry.brakeActiveLevelHigh ? TS_LIVE_DIAG_BRAKE_ACTIVE_HIGH : 0x00) |
-                         (telemetry.leftRawActive ? TS_LIVE_DIAG_LEFT_RAW_ACTIVE : 0x00) |
-                         (telemetry.rightRawActive ? TS_LIVE_DIAG_RIGHT_RAW_ACTIVE : 0x00) |
-                         ((s_previewSession.state != TS_PREVIEW_INACTIVE) ? TS_LIVE_DIAG_PREVIEW_ACTIVE : 0x00);
+    const TwinSignalLiveStatePacket pkt = twinsignalEncodeLiveStatePacket(
+        nowMs,
+        telemetry.brakeInputEnabled,
+        telemetry.brakeActive,
+        telemetry.brakeRawActive,
+        telemetry.brakePinHigh,
+        telemetry.brakeActiveLevelHigh,
+        telemetry.leftActive,
+        telemetry.leftRawActive,
+        telemetry.rightActive,
+        telemetry.rightRawActive,
+        telemetry.indicatorPulse,
+        telemetry.startupPhase,
+        cfg.brightness,
+        ++s_liveSeq,
+        cfg.leftPixelCount,
+        cfg.rightPixelCount,
+        cfg.indicatorPeriodMs,
+        cfg.indicatorOnMs,
+        cfg.configRevision,
+        s_nvsLoaded.load(std::memory_order_acquire),
+        s_previewSession.state != TS_PREVIEW_INACTIVE
+    );
     if (s_liveChar) {
       s_liveChar->setValue(reinterpret_cast<const uint8_t*>(&pkt), sizeof(pkt));
       if (s_liveSub.load(std::memory_order_acquire)) {
@@ -1098,20 +1129,21 @@ void poll(
     }
   }
 
-  if (static_cast<uint32_t>(nowMs - s_lastDiagMs) >= 1000u) {
+  if (forceTelemetry || static_cast<uint32_t>(nowMs - s_lastDiagMs) >= 1000u) {
     s_lastDiagMs = nowMs;
-    TwinSignalDiagnosticsPacket diag{};
-    diag.version = 1;
-    diag.resetReason = static_cast<uint8_t>(esp_reset_reason());
-    diag.sequence = ++s_diagSeq;
-    diag.brakeEdgeCount = telemetry.brakeEdges;
-    diag.leftEdgeCount = telemetry.leftEdges;
-    diag.rightEdgeCount = telemetry.rightEdges;
-    diag.nvsSaveCount = s_nvsSaveCount.load(std::memory_order_acquire);
-    diag.nvsErrorCount = s_nvsErrorCount.load(std::memory_order_acquire);
-    diag.otaActiveSlot = activeOtaSlot();
-    diag.otaFlags = computeOtaFlags() |
-                    ((s_previewSession.state != TS_PREVIEW_INACTIVE) ? TS_DIAG_PREVIEW_ACTIVE : 0x00);
+    const TwinSignalDiagnosticsPacket diag = twinsignalEncodeDiagnosticsPacket(
+        static_cast<uint8_t>(esp_reset_reason()),
+        ++s_diagSeq,
+        telemetry.brakeEdges,
+        telemetry.leftEdges,
+        telemetry.rightEdges,
+        s_nvsSaveCount.load(std::memory_order_acquire),
+        s_nvsErrorCount.load(std::memory_order_acquire),
+        activeOtaSlot(),
+        computeOtaFlags(),
+        s_previewSession.state != TS_PREVIEW_INACTIVE,
+        telemetry.brakeInputEnabled
+    );
     if (s_diagChar) {
       s_diagChar->setValue(reinterpret_cast<const uint8_t*>(&diag), sizeof(diag));
       if (s_diagSub.load(std::memory_order_acquire)) {

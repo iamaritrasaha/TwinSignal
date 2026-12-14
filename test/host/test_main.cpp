@@ -2980,6 +2980,206 @@ static void sc_preview_live_parity_and_throttle_wrap() {
   CHECK(!throttle.isLockedOut(100000u + 0x80000000u));
 }
 
+static void sc_brake_ble_telemetry_and_polarity_regression() {
+  // 1. Default build disables brake input (safe when GPIO3 is unconditioned).
+  //    Even if GPIO3 reads LOW or HIGH, serialized BLE live telemetry never
+  //    reports brakeActive or raw active or a fabricated HIGH pin state, and
+  //    diagnostics explicitly advertise known + disabled.
+  {
+    const TwinSignalLiveStatePacket pkt = twinsignalEncodeLiveStatePacket(
+        5000u,
+        false, // brakeInputEnabled = false
+        true,  // erroneous caller flag must be clamped to false
+        true,
+        true,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        4u,
+        220u,
+        12u,
+        12u,
+        12u,
+        1000u,
+        500u,
+        7u,
+        true,
+        false);
+    CHECK(sizeof(pkt) == 20u);
+    CHECK(pkt.version == 1u);
+    CHECK((pkt.inputFlags & 0x01u) == 0u); // brakeActive MUST be 0
+    CHECK((pkt.diagInputFlags & TS_LIVE_DIAG_VALID) != 0u);
+    CHECK((pkt.diagInputFlags & TS_LIVE_DIAG_BRAKE_RAW_ACTIVE) == 0u);
+    CHECK((pkt.diagInputFlags & TS_LIVE_DIAG_BRAKE_DEB_ACTIVE) == 0u);
+    CHECK((pkt.diagInputFlags & TS_LIVE_DIAG_BRAKE_PIN_HIGH) == 0u);
+    CHECK((pkt.diagInputFlags & TS_LIVE_DIAG_BRAKE_ACTIVE_HIGH) == 0u);
+
+    const TwinSignalDiagnosticsPacket diag = twinsignalEncodeDiagnosticsPacket(
+        1u, 3u, 0u, 2u, 4u, 1u, 0u, 0u, 0x03u, false, false);
+    CHECK(sizeof(diag) == 20u);
+    CHECK((diag.otaFlags & TS_DIAG_BRAKE_INPUT_KNOWN) != 0u);
+    CHECK((diag.otaFlags & TS_DIAG_BRAKE_INPUT_ENABLED) == 0u);
+  }
+
+  // 2. Active-LOW serialization: HIGH pin -> inactive, LOW pin -> active.
+  {
+    const TwinSignalLiveStatePacket idleHigh = twinsignalEncodeLiveStatePacket(
+        6000u, true, false, false, true, false,
+        false, false, false, false, false,
+        4u, 220u, 13u, 12u, 12u, 1000u, 500u, 7u, true, false);
+    CHECK((idleHigh.inputFlags & 0x01u) == 0u);
+    CHECK((idleHigh.diagInputFlags & TS_LIVE_DIAG_BRAKE_PIN_HIGH) != 0u);
+    CHECK((idleHigh.diagInputFlags & TS_LIVE_DIAG_BRAKE_ACTIVE_HIGH) == 0u);
+    CHECK((idleHigh.diagInputFlags & TS_LIVE_DIAG_BRAKE_RAW_ACTIVE) == 0u);
+    CHECK((idleHigh.diagInputFlags & TS_LIVE_DIAG_BRAKE_DEB_ACTIVE) == 0u);
+
+    const TwinSignalLiveStatePacket activeLow = twinsignalEncodeLiveStatePacket(
+        6100u, true, true, true, false, false,
+        false, false, false, false, false,
+        4u, 220u, 14u, 12u, 12u, 1000u, 500u, 7u, true, false);
+    CHECK((activeLow.inputFlags & 0x01u) != 0u);
+    CHECK((activeLow.diagInputFlags & TS_LIVE_DIAG_BRAKE_PIN_HIGH) == 0u);
+    CHECK((activeLow.diagInputFlags & TS_LIVE_DIAG_BRAKE_ACTIVE_HIGH) == 0u);
+    CHECK((activeLow.diagInputFlags & TS_LIVE_DIAG_BRAKE_RAW_ACTIVE) != 0u);
+    CHECK((activeLow.diagInputFlags & TS_LIVE_DIAG_BRAKE_DEB_ACTIVE) != 0u);
+  }
+
+  // 3. Active-HIGH serialization: LOW pin (0 V conditioner idle) -> inactive, HIGH -> active.
+  {
+    const TwinSignalLiveStatePacket idleLow = twinsignalEncodeLiveStatePacket(
+        7000u, true, false, false, false, true,
+        false, false, false, false, false,
+        4u, 220u, 15u, 12u, 12u, 1000u, 500u, 7u, true, false);
+    CHECK((idleLow.inputFlags & 0x01u) == 0u);
+    CHECK((idleLow.diagInputFlags & TS_LIVE_DIAG_BRAKE_PIN_HIGH) == 0u);
+    CHECK((idleLow.diagInputFlags & TS_LIVE_DIAG_BRAKE_ACTIVE_HIGH) != 0u);
+    CHECK((idleLow.diagInputFlags & TS_LIVE_DIAG_BRAKE_RAW_ACTIVE) == 0u);
+    CHECK((idleLow.diagInputFlags & TS_LIVE_DIAG_BRAKE_DEB_ACTIVE) == 0u);
+
+    const TwinSignalLiveStatePacket activeHigh = twinsignalEncodeLiveStatePacket(
+        7100u, true, true, true, true, true,
+        false, false, false, false, false,
+        4u, 220u, 16u, 12u, 12u, 1000u, 500u, 7u, true, true);
+    CHECK((activeHigh.inputFlags & 0x01u) != 0u);
+    CHECK((activeHigh.diagInputFlags & TS_LIVE_DIAG_BRAKE_PIN_HIGH) != 0u);
+    CHECK((activeHigh.diagInputFlags & TS_LIVE_DIAG_BRAKE_ACTIVE_HIGH) != 0u);
+    CHECK((activeHigh.diagInputFlags & TS_LIVE_DIAG_BRAKE_RAW_ACTIVE) != 0u);
+    CHECK((activeHigh.diagInputFlags & TS_LIVE_DIAG_BRAKE_DEB_ACTIVE) != 0u);
+    CHECK((activeHigh.diagInputFlags & TS_LIVE_DIAG_PREVIEW_ACTIVE) != 0u);
+
+    const TwinSignalDiagnosticsPacket diagEnabled = twinsignalEncodeDiagnosticsPacket(
+        1u, 4u, 2u, 0u, 0u, 1u, 0u, 0u, 0x03u, true, true);
+    CHECK((diagEnabled.otaFlags & TS_DIAG_BRAKE_INPUT_KNOWN) != 0u);
+    CHECK((diagEnabled.otaFlags & TS_DIAG_BRAKE_INPUT_ENABLED) != 0u);
+    CHECK((diagEnabled.otaFlags & TS_DIAG_PREVIEW_ACTIVE) != 0u);
+    CHECK((diagEnabled.otaFlags & 0xC0u) == 0u); // reserved top bits stay 0
+
+    // Byte-for-byte wire-layout & offset parity checks (old + new Android parsers).
+    uint8_t liveWire[20]{};
+    memcpy(liveWire, &activeHigh, sizeof(liveWire));
+    CHECK(liveWire[0] == 1u);                        // version
+    CHECK(liveWire[1] == (0x01u | 0x40u | 0x80u));   // brake + bleConn + nvsLoaded
+    CHECK(liveWire[2] == 4u);                        // startupPhase
+    CHECK(liveWire[3] == 220u);                      // activeBrightness
+    CHECK(liveWire[4] == 16u && liveWire[5] == 0u);  // sequence LE
+    CHECK(liveWire[18] == 7u);                       // configRevisionLo
+    CHECK(liveWire[19] == (TS_LIVE_DIAG_VALID | TS_LIVE_DIAG_BRAKE_RAW_ACTIVE |
+                           TS_LIVE_DIAG_BRAKE_DEB_ACTIVE | TS_LIVE_DIAG_BRAKE_PIN_HIGH |
+                           TS_LIVE_DIAG_BRAKE_ACTIVE_HIGH | TS_LIVE_DIAG_PREVIEW_ACTIVE));
+
+    uint8_t diagWire[20]{};
+    memcpy(diagWire, &diagEnabled, sizeof(diagWire));
+    CHECK(diagWire[0] == 1u);
+    CHECK(diagWire[2] == 4u && diagWire[3] == 0u);
+    CHECK(diagWire[4] == 2u); // brakeEdgeCount LE byte0
+    CHECK((diagWire[19] & 0x03u) == 0x03u); // legacy otaSupported + dualSlot preserved
+    CHECK((diagWire[19] & TS_DIAG_PREVIEW_ACTIVE) != 0u);
+    CHECK((diagWire[19] & TS_DIAG_BRAKE_INPUT_KNOWN) != 0u);
+    CHECK((diagWire[19] & TS_DIAG_BRAKE_INPUT_ENABLED) != 0u);
+
+    // Preview state packet: safetyFlags & reserved byte backward compatibility.
+    TwinSignalPreviewSession pvSess{};
+    const TwinSignalPreviewStatePacket pvDisabled = twinsignalPreviewStatePacket(pvSess, 100u, false);
+    CHECK(sizeof(pvDisabled) == 12u);
+    CHECK(pvDisabled.safetyFlags == 0u);
+    CHECK(pvDisabled.reserved == 0u);
+    const TwinSignalPreviewStatePacket pvEnabled = twinsignalPreviewStatePacket(pvSess, 100u, true);
+    CHECK((pvEnabled.safetyFlags & TS_PREVIEW_BRAKE_INPUT_ENABLED) != 0u);
+    CHECK((pvEnabled.safetyFlags & TS_PREVIEW_BRAKE_ROAD_READY) != 0u);
+    CHECK((pvEnabled.safetyFlags & 0xFCu) == 0u);
+    CHECK(pvEnabled.reserved == 0u);
+  }
+
+  // 4. Direct debouncer unit checks (sub-window spike, hold, release, millis wrap).
+  {
+    InputTracker tr{};
+    uint32_t t = UINT32_MAX - 10u;
+    primeTracker(tr, false, t);
+    CHECK(!tr.stable);
+    // 20 ms active spike (< 30 ms DEBOUNCE_MS) across uint32_t wraparound stays inactive.
+    for (int i = 0; i < 20; ++i) {
+      ++t;
+      CHECK(!updateTracker(tr, true, t));
+    }
+    CHECK(!tr.stable);
+    // Draining back to 0 for 25 ms leaves integrator at 0.
+    for (int i = 0; i < 25; ++i) {
+      ++t;
+      CHECK(!updateTracker(tr, false, t));
+    }
+    CHECK(!tr.stable);
+    CHECK(tr.integratorMs == 0u);
+    // Full 30 ms active hold activates on ms 30.
+    bool activated = false;
+    for (int i = 0; i < 30; ++i) {
+      ++t;
+      if (updateTracker(tr, true, t)) activated = true;
+    }
+    CHECK(activated && tr.stable);
+    // Brief 10 ms release glitch does not clear, then full 30 ms idle clears cleanly.
+    for (int i = 0; i < 10; ++i) { ++t; CHECK(!updateTracker(tr, false, t)); }
+    CHECK(tr.stable);
+    for (int i = 0; i < 10; ++i) { ++t; CHECK(!updateTracker(tr, true, t)); }
+    bool released = false;
+    for (int i = 0; i < 30; ++i) {
+      ++t;
+      if (updateTracker(tr, false, t)) released = true;
+    }
+    CHECK(released && !tr.stable);
+  }
+
+  // 5. End-to-end polarity & telemetry parity in loop() for the compiled build variant.
+  bootToIdle();
+  setInput(Pins::BRAKE, (BRAKE_ACTIVE_LEVEL == HIGH) ? LOW : HIGH);
+  pump(60);
+  CHECK(!brakeTracker.stable);
+  CHECK(!g_lastRawBrakeActive);
+  CHECK(g_brakePinHigh == (ENABLE_BRAKE_INPUT && (BRAKE_ACTIVE_LEVEL == LOW)));
+
+  setInput(Pins::BRAKE, BRAKE_ACTIVE_LEVEL);
+  pump(60);
+  if (ENABLE_BRAKE_INPUT) {
+    CHECK(brakeTracker.stable);
+    CHECK(g_lastRawBrakeActive);
+    CHECK(g_brakePinHigh == (BRAKE_ACTIVE_LEVEL == HIGH));
+    CHECK(g_lastLeftRenderer == FrameRenderer::Brake);
+
+    setInput(Pins::BRAKE, (BRAKE_ACTIVE_LEVEL == HIGH) ? LOW : HIGH);
+    pump(60);
+    CHECK(!brakeTracker.stable);
+    CHECK(!g_lastRawBrakeActive);
+    CHECK(g_lastLeftRenderer == FrameRenderer::Tail);
+  } else {
+    CHECK(!brakeTracker.stable);
+    CHECK(!g_lastRawBrakeActive);
+    CHECK(!g_brakePinHigh);
+    CHECK(g_lastLeftRenderer == FrameRenderer::Tail);
+  }
+}
+
 int main() {
   std::printf("TwinSignal host tests (pixels: left=%d right=%d, startup=%d, brk_en=%d)\n",
               static_cast<int>(LEFT_STRIP_CONFIG.pixelCount),
@@ -2997,6 +3197,7 @@ int main() {
   runScenario("TwinSignal v3.4 preview protocol, transitions, authorization, timeout and input arbitration", sc_preview_protocol_and_lifecycle);
   runScenario("TwinSignal preview renderer scenarios, color, brightness, timing and idle recovery", sc_preview_renderer_and_recovery);
   runScenario("TwinSignal preview/live rendering parity & throttle wraparound", sc_preview_live_parity_and_throttle_wrap);
+  runScenario("TwinSignal brake BLE telemetry, polarity & debouncer regression", sc_brake_ble_telemetry_and_polarity_regression);
   if (ENABLE_BRAKE_INPUT) {
     runScenario("TwinSignal brake EMI chatter recovery & boot-active diagnostic warning", sc_brake_chatter_and_boot_diag);
   }

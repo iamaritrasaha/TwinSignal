@@ -203,7 +203,9 @@ enum TwinSignalLiveDiagFlag : uint8_t {
 };
 
 enum TwinSignalDiagnosticsFlag : uint8_t {
-  TS_DIAG_PREVIEW_ACTIVE = 0x08
+  TS_DIAG_PREVIEW_ACTIVE      = 0x08,
+  TS_DIAG_BRAKE_INPUT_KNOWN   = 0x10,
+  TS_DIAG_BRAKE_INPUT_ENABLED = 0x20
 };
 
 #define TWINSIGNAL_OTA_MAX_PACKAGE_BYTES 0x140000 // 1280 KiB slot
@@ -838,3 +840,93 @@ static_assert(sizeof(TwinSignalSetModePayload) == 1, "TwinSignalSetModePayload m
 static_assert(sizeof(TwinSignalRenameDevicePayload) == 41, "TwinSignalRenameDevicePayload must be 41 bytes");
 static_assert(sizeof(TwinSignalOtaBeginPayload) == 4, "TwinSignalOtaBeginPayload must be 4 bytes");
 static_assert(sizeof(TwinSignalOtaDataHeader) == 2, "TwinSignalOtaDataHeader must be 2 bytes");
+
+// Shared telemetry packet encoders used by both ESP32-C3 BLE transport and host tests.
+inline TwinSignalLiveStatePacket twinsignalEncodeLiveStatePacket(
+    uint32_t nowMs,
+    bool brakeInputEnabled,
+    bool brakeActive,
+    bool brakeRawActive,
+    bool brakePinHigh,
+    bool brakeActiveLevelHigh,
+    bool leftActive,
+    bool leftRawActive,
+    bool rightActive,
+    bool rightRawActive,
+    bool indicatorPulse,
+    uint8_t startupPhase,
+    uint8_t activeBrightness,
+    uint16_t sequence,
+    uint16_t leftPixelCount,
+    uint16_t rightPixelCount,
+    uint16_t indicatorPeriodMs,
+    uint16_t indicatorOnMs,
+    uint32_t configRevision,
+    bool nvsLoaded,
+    bool previewActive
+) {
+  // Safety invariant: when brake input sampling is disabled, never report an
+  // active brake state or a fabricated GPIO3 pin level.
+  const bool effectiveBrakeActive = brakeInputEnabled && brakeActive;
+  const bool effectiveBrakeRawActive = brakeInputEnabled && brakeRawActive;
+  const bool effectiveBrakePinHigh = brakeInputEnabled && brakePinHigh;
+
+  TwinSignalLiveStatePacket pkt{};
+  pkt.version = 1;
+  pkt.inputFlags = (effectiveBrakeActive ? 0x01 : 0x00) |
+                   (leftActive ? 0x02 : 0x00) |
+                   (rightActive ? 0x04 : 0x00) |
+                   ((leftActive && rightActive) ? 0x08 : 0x00) |
+                   (indicatorPulse ? 0x10 : 0x00) |
+                   ((startupPhase < 4) ? 0x20 : 0x00) |
+                   0x40 |
+                   (nvsLoaded ? 0x80 : 0x00);
+  pkt.startupPhase = startupPhase;
+  pkt.activeBrightness = activeBrightness;
+  pkt.sequence = sequence;
+  pkt.uptimeMs = nowMs;
+  pkt.leftPixelCount = leftPixelCount;
+  pkt.rightPixelCount = rightPixelCount;
+  pkt.indicatorPeriodMs = indicatorPeriodMs;
+  pkt.indicatorOnMs = indicatorOnMs;
+  pkt.configRevisionLo = static_cast<uint8_t>(configRevision & 0xFFu);
+  pkt.diagInputFlags = TS_LIVE_DIAG_VALID |
+                       (effectiveBrakeRawActive ? TS_LIVE_DIAG_BRAKE_RAW_ACTIVE : 0x00) |
+                       (effectiveBrakeActive ? TS_LIVE_DIAG_BRAKE_DEB_ACTIVE : 0x00) |
+                       (effectiveBrakePinHigh ? TS_LIVE_DIAG_BRAKE_PIN_HIGH : 0x00) |
+                       (brakeActiveLevelHigh ? TS_LIVE_DIAG_BRAKE_ACTIVE_HIGH : 0x00) |
+                       (leftRawActive ? TS_LIVE_DIAG_LEFT_RAW_ACTIVE : 0x00) |
+                       (rightRawActive ? TS_LIVE_DIAG_RIGHT_RAW_ACTIVE : 0x00) |
+                       (previewActive ? TS_LIVE_DIAG_PREVIEW_ACTIVE : 0x00);
+  return pkt;
+}
+
+inline TwinSignalDiagnosticsPacket twinsignalEncodeDiagnosticsPacket(
+    uint8_t resetReason,
+    uint16_t sequence,
+    uint32_t brakeEdgeCount,
+    uint32_t leftEdgeCount,
+    uint32_t rightEdgeCount,
+    uint8_t nvsSaveCount,
+    uint8_t nvsErrorCount,
+    uint8_t otaActiveSlot,
+    uint8_t baseOtaFlags,
+    bool previewActive,
+    bool brakeInputEnabled
+) {
+  TwinSignalDiagnosticsPacket diag{};
+  diag.version = 1;
+  diag.resetReason = resetReason;
+  diag.sequence = sequence;
+  diag.brakeEdgeCount = brakeEdgeCount;
+  diag.leftEdgeCount = leftEdgeCount;
+  diag.rightEdgeCount = rightEdgeCount;
+  diag.nvsSaveCount = nvsSaveCount;
+  diag.nvsErrorCount = nvsErrorCount;
+  diag.otaActiveSlot = otaActiveSlot;
+  diag.otaFlags = baseOtaFlags |
+                  (previewActive ? TS_DIAG_PREVIEW_ACTIVE : 0x00) |
+                  TS_DIAG_BRAKE_INPUT_KNOWN |
+                  (brakeInputEnabled ? TS_DIAG_BRAKE_INPUT_ENABLED : 0x00);
+  return diag;
+}

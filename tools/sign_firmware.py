@@ -13,6 +13,7 @@
 
 import argparse
 import os
+import re
 import sys
 import zlib
 import struct
@@ -33,6 +34,70 @@ ESP_APP_DESC_MAGIC = b"\x32\x54\xcd\xab" # Little-endian esp_app_desc_t magic (o
 #   0x00: signed (ECDSA P-256 over SHA-256, sigLen 64)
 #   0x01: unsigned (sigLen 0, signature field all zero; CRC32 + SHA-256 only)
 TRAILER_FLAG_UNSIGNED = 0x01
+
+BUILD_CFG_PREFIX = b"TWINSIGNAL_BUILD_CFG:"
+_BUILD_CFG_VALID_RE = re.compile(
+    rb"^TWINSIGNAL_BUILD_CFG:brk_en=1;brk_lvl=(HIGH|LOW)(?=[\x00\r\n])"
+)
+_BUILD_CFG_DISABLED_RE = re.compile(
+    rb"^TWINSIGNAL_BUILD_CFG:brk_en=0(?:;brk_lvl=(HIGH|LOW))?(?=[\x00\r\n])"
+)
+
+
+def validate_production_build_cfg(image_data: bytes) -> str:
+    """Require an unambiguous brk_en=1;brk_lvl=(HIGH|LOW) marker with terminator."""
+    pos = 0
+    levels = set()
+    found_any = False
+    while True:
+        idx = image_data.find(BUILD_CFG_PREFIX, pos)
+        if idx == -1:
+            break
+        found_any = True
+        if idx > 0 and image_data[idx - 1] not in (0, 10, 13):
+            print(
+                "Error: Refusing to sign firmware with malformed TWINSIGNAL_BUILD_CFG boundary.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        window = image_data[idx : idx + 64]
+        if _BUILD_CFG_DISABLED_RE.match(window):
+            print(
+                "Error: Refusing to sign production firmware with brake input disabled "
+                "(TWINSIGNAL_BUILD_CFG:brk_en=0). Rebuild with tools/build_production.ps1 "
+                "(-DTWIN_ENABLE_BRAKE_INPUT=true -DTWIN_BRAKE_ACTIVE_LEVEL=HIGH), or pass "
+                "--allow-brake-disabled for bench-only signed images.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        match = _BUILD_CFG_VALID_RE.match(window)
+        if not match:
+            raw_end = window.find(b"\x00")
+            snippet = window[: raw_end if raw_end != -1 else 48].decode("ascii", errors="replace")
+            print(
+                f"Error: Refusing to sign firmware with invalid or truncated build marker '{snippet}'. "
+                "Expected exact TWINSIGNAL_BUILD_CFG:brk_en=1;brk_lvl=HIGH or LOW.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        levels.add(match.group(1).decode("ascii"))
+        pos = idx + len(BUILD_CFG_PREFIX)
+
+    if not found_any or not levels:
+        print(
+            "Error: Firmware binary is missing the TWINSIGNAL_BUILD_CFG:brk_en=1 build marker. "
+            "Build production binaries with tools/build_production.ps1, or pass "
+            "--allow-brake-disabled explicitly.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    if len(levels) > 1:
+        print(
+            f"Error: Refusing to sign firmware with conflicting TWINSIGNAL_BUILD_CFG polarities ({sorted(levels)}).",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    return next(iter(levels))
 
 # Explicitly packed wire format (little-endian, standard alignment, no padding):
 # < : Little-endian
@@ -129,7 +194,7 @@ def _validate_esp_image(image_data: bytes):
         sys.exit(1)
 
 
-def sign_binary(key_path: str, input_bin: str, output_bin: str, unsigned: bool = False):
+def sign_binary(key_path: str, input_bin: str, output_bin: str, unsigned: bool = False, allow_brake_disabled: bool = False):
     if not unsigned and not key_path:
         print("Error: --key is required unless --unsigned is given.", file=sys.stderr)
         sys.exit(1)
@@ -154,6 +219,9 @@ def sign_binary(key_path: str, input_bin: str, output_bin: str, unsigned: bool =
         image_data = f.read()
 
     _validate_esp_image(image_data)
+
+    if not unsigned and not allow_brake_disabled:
+        validate_production_build_cfg(image_data)
 
     # Compute CRC32
     crc32_val = zlib.crc32(image_data) & 0xFFFFFFFF
@@ -359,6 +427,8 @@ def main():
     sign_p.add_argument("--output", required=True, help="Output signed binary (.signed.bin)")
     sign_p.add_argument("--unsigned", action="store_true",
                         help="Emit an unsigned package (flags 0x01, sigLen 0, zeroed signature; CRC32 + SHA-256 integrity only)")
+    sign_p.add_argument("--allow-brake-disabled", action="store_true",
+                        help="Explicitly allow signing a bench-only binary with brake input disabled")
 
     verify_p = subparsers.add_parser("verify", help="Verify a signed or unsigned firmware package")
     key_group = verify_p.add_mutually_exclusive_group(required=False)
@@ -370,7 +440,13 @@ def main():
     if args.command == "generate-key":
         generate_key(args.key, args.header)
     elif args.command == "sign":
-        sign_binary(args.key, args.input, args.output, unsigned=args.unsigned)
+        sign_binary(
+            args.key,
+            args.input,
+            args.output,
+            unsigned=args.unsigned,
+            allow_brake_disabled=args.allow_brake_disabled,
+        )
     elif args.command == "verify":
         pubkey = args.public_key if args.public_key else args.key
         verify_binary(pubkey, args.input)
