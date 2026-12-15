@@ -5,6 +5,11 @@
 #include "twinsignal_ble_protocol.h"
 #include "twinsignal_preview.h"
 #include "twinsignal_animation.h"
+#if !defined(ARDUINO_ARCH_ESP32)
+#include "twinsignal_custom_animation.h"
+#endif
+
+class Adafruit_NeoPixel;
 
 namespace TwinSignalBle {
 
@@ -50,17 +55,40 @@ void maintainPreview(
 bool previewSnapshot(uint32_t nowMs, PreviewSnapshot& out);
 void animationTick(uint32_t nowMs, bool suppressOutput);
 bool animationFrame(uint32_t nowMs, TwinSignalAnimation::Frame& out);
+bool customAnimationRender(
+    uint32_t nowMs,
+    Adafruit_NeoPixel& leftStrip,
+    Adafruit_NeoPixel& rightStrip,
+    const TwinSignalRuntimeConfig& cfg
+);
 void poll(
     const LiveTelemetry& telemetry,
     TwinSignalRuntimeConfig& cfg,
     ConfigApplyFn onConfigApplied
 );
 #else
+inline TwinSignalCustomAnimation::CustomAnimationEngine*& hostCustomAnimEngine() {
+  static TwinSignalCustomAnimation::CustomAnimationEngine* ptr = nullptr;
+  return ptr;
+}
 inline void begin(TwinSignalRuntimeConfig&, ConfigApplyFn, bool) {}
 inline void maintainPreview(uint32_t, bool, bool, bool, bool, TwinSignalRuntimeConfig&, ConfigApplyFn) {}
 inline bool previewSnapshot(uint32_t, PreviewSnapshot&) { return false; }
-inline void animationTick(uint32_t, bool) {}
+inline void animationTick(uint32_t nowMs, bool suppressOutput) {
+  if (hostCustomAnimEngine() != nullptr) {
+    hostCustomAnimEngine()->tick(nowMs, suppressOutput);
+  }
+}
 inline bool animationFrame(uint32_t, TwinSignalAnimation::Frame&) { return false; }
+inline bool customAnimationRender(
+    uint32_t nowMs,
+    Adafruit_NeoPixel& leftStrip,
+    Adafruit_NeoPixel& rightStrip,
+    const TwinSignalRuntimeConfig& cfg
+) {
+  if (hostCustomAnimEngine() == nullptr) return false;
+  return hostCustomAnimEngine()->render(nowMs, leftStrip, rightStrip, cfg.brightness);
+}
 inline void poll(const LiveTelemetry&, TwinSignalRuntimeConfig&, ConfigApplyFn) {}
 #endif
 

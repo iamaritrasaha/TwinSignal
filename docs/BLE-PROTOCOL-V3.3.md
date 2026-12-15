@@ -1,8 +1,8 @@
-# TwinSignal BLE Protocol v3.3 / v3.4 / v3.5 Specification
+# TwinSignal BLE Protocol v3.3 / v3.4 / v3.5 / v3.6 Specification
 
-**Firmware Version:** `1.4.1` (`TWINSIGNAL_FW_VERSION_MAJOR=1`, `MINOR=4`, `PATCH=1`)
-**Protocol Version:** `3.5` (`TWINSIGNAL_BLE_PROTOCOL_MAJOR=3`, `TWINSIGNAL_BLE_PROTOCOL_MINOR=5`)
-**Scope:** v3.3 lighting configuration and optional authentication, v3.4 transient hardware preview, and v3.5 owner-authorized autonomous animation upload/playback. Protocol major remains 3; v3.1-v3.4 clients retain their existing command behavior.
+**Firmware Version:** `1.5.0` (`TWINSIGNAL_FW_VERSION_MAJOR=1`, `MINOR=5`, `PATCH=0`)
+**Protocol Version:** `3.6` (`TWINSIGNAL_BLE_PROTOCOL_MAJOR=3`, `TWINSIGNAL_BLE_PROTOCOL_MINOR=6`)
+**Scope:** v3.3 lighting configuration and optional authentication, v3.4 transient hardware preview, v3.5 owner-authorized autonomous sequence engine v2, and v3.6 PulseShift TSAN custom multi-phase animation upload/playback. Protocol major remains 3; v3.1-v3.5 clients retain their existing command behavior.
 
 ---
 
@@ -17,8 +17,8 @@ Service UUID: `fe13d210-3d4f-4b9d-a21c-92782ecb4000` (characteristic UUIDs share
 | `CONFIG_CMD` | `fe13d215-...` | WRITE | var (<=244 B) | v3 authenticated HMAC frames (and Normal-mode open frames `flags=0x01` for allowlisted basic ops); also carries OTA (`0x60`–`0x64`). |
 | `CONFIG_RESULT` | `fe13d216-...` | READ \| NOTIFY | 20 B | Command ack/status (`TwinSignalConfigResultPacketV2`). |
 | `CONFIG_SNAPSHOT` | `fe13d217-...` | READ | 28 B | Effective runtime configuration (`TwinSignalConfigSnapshotPacket`). |
-| `CAPABILITIES` | `fe13d218-...` | READ | 20 B | Hardware family, `featureMask`, revision, firmware `1.4.1`, OTA flags, `securityFlags`, device counts (`TwinSignalCapabilitiesPacket`). |
-| `DEVICE_IDENTITY` | `fe13d219-...` | READ | 16 B | Reports `productId=0x0002`, `hardwareFamily=0x02`, `protocolMajor=3`, `protocolMinor=5`, `firmware=1.4.1`. |
+| `CAPABILITIES` | `fe13d218-...` | READ | 20 B | Hardware family, `featureMask`, revision, firmware `1.5.0`, OTA flags, `securityFlags`, device counts (`TwinSignalCapabilitiesPacket`). |
+| `DEVICE_IDENTITY` | `fe13d219-...` | READ | 16 B | Reports `productId=0x0002`, `hardwareFamily=0x02`, `protocolMajor=3`, `protocolMinor=6`, `firmware=1.5.0`. |
 | `AUTH_CHALLENGE` | `fe13d21a-...` | READ | 127 B | Per-read single-use server nonce + ephemeral P-256 `serverPub[65]` + salts (`TwinSignalAuthChallengePacket`). |
 | `AUTH_PROOF` | `fe13d21b-...` | WRITE | var | `TOKEN_AUTH` (69 B), `CLAIM_OWNER` (181 B), `PIN_PAIR` (159 B), `CHANGE_PIN` (126 B), `RECOVER_OWNER` (213 B). |
 | `AUTH_STATUS` | `fe13d21c-...` | READ \| NOTIFY | 76 B | Handshake status, `sessionRole`, throttle counters, wrapped `deviceKey` (`TwinSignalAuthStatusPacket`). |
@@ -45,6 +45,8 @@ Clients **must** discover newer characteristics optionally and check `Capabiliti
 - `TS_FEATURE_MASK_V3_4 = 0x00007FFFu`.
 - `0x8000` (`TS_FEATURE_AUTONOMOUS_ANIMATION`, v3.5): validated animation package upload and autonomous execution.
 - `TS_FEATURE_MASK_V3_5 = 0x0000FFFFu`.
+- `0x00010000` (`TS_FEATURE_CUSTOM_ANIMATION`, v3.6): PulseShift TSAN v1 keyframe/volley custom animation upload (`0x76`–`0x79`) and local multi-phase playback.
+- `TS_FEATURE_MASK_V3_6 = 0x0001FFFFu`.
 
 ### `securityFlags` (`TwinSignalSecurityFlag`)
 - `0x01` (`TS_SECURITY_AUTH_REQUIRED`): Set in **Protected** mode (`authMode == 1`); cleared in **Normal** mode (`authMode == 0`).
@@ -118,6 +120,10 @@ v3 command frame header (9 bytes + payload + 16-byte MAC slot):
 | `0x73` | `TS_OP_ANIMATION_START` | `u32 sequenceId` (4 B) | **Owner session required** | **Owner session required** |
 | `0x74` | `TS_OP_ANIMATION_STOP` | `0 B` | **Owner session required** | **Owner session required** |
 | `0x75` | `TS_OP_ANIMATION_STATUS` | `0 B` | Authenticated session required | Owner or Device session |
+| `0x76` | `TS_OP_CUSTOM_ANIM_BEGIN` *(v3.6)* | `u16 transferId, u16 totalLength, u16 chunkBytes` (`6 B`) | **Owner session required** | **Owner session required** |
+| `0x77` | `TS_OP_CUSTOM_ANIM_DATA` *(v3.6)* | `u16 transferId, u16 chunkIndex, data[1..215]` | **Owner session required** | **Owner session required** |
+| `0x78` | `TS_OP_CUSTOM_ANIM_COMMIT` *(v3.6)* | `u16 transferId` (`2 B`) | **Owner session required** | **Owner session required** |
+| `0x79` | `TS_OP_CUSTOM_ANIM_CANCEL` *(v3.6)* | `0 B` | **Owner session required** | **Owner session required** |
 
 > Notes:
 > - `0x51` (`TS_OP_RESTART_DEVICE`) requires an authenticated session (`TWINSIGNAL_ALLOW_OPEN_RESTART=0` default) even in Normal mode, preventing unauthenticated BLE peers from rebooting the controller.
@@ -254,3 +260,24 @@ Memory is fixed: one 1024-byte upload buffer, a 128-byte chunk-receipt bitmap, a
 ### Verification boundary
 
 Host tests cover package parsing/rejection, once/loop/stop/replace, repeat, rollover, pause/resume, transfer chunk ordering/duplicates/missing chunks/disconnect/timeout, memory bounds, owner authorization, and decorative-output safety gating. Existing input-rendering regression tests still cover brake, left/right, hazard, and combined cases. These are logic tests only: LED timing, BLE radio behavior/MTU negotiation, current draw, and physical input priority still require verification on the ESP32-C3 hardware. No physical-hardware verification is claimed by this specification.
+
+---
+
+## 7. Custom Multi-Phase TSAN Animation Engine (Protocol v3.6)
+
+### Capability & Compatibility
+
+Protocol v3.6 (`TWINSIGNAL_BLE_PROTOCOL_MINOR=6`, firmware `1.5.0`) adds `TS_FEATURE_CUSTOM_ANIMATION` (`0x00010000u`) to `CAPABILITIES.featureMask` (`TS_FEATURE_MASK_V3_6 = 0x0001FFFFu`) without colliding with v3.3–v3.5 bits. All v3.5 opcodes (`0x70`–`0x75`) and characteristics remain intact. Clients must only send `0x76`–`0x79` when `0x00010000u` is advertised.
+
+### Authenticated Upload Commands (`0x76`–`0x79`)
+
+All four commands use authenticated v3 HMAC frames and require an **Owner** session in both Normal and Protected modes:
+
+- `0x76 TS_OP_CUSTOM_ANIM_BEGIN` (`6 B`): `transferId:u16` (non-zero), `totalLength:u16` (`39..2048`), `chunkBytes:u16` (`1..215`). Starts a new staging session without disturbing any currently active animation.
+- `0x77 TS_OP_CUSTOM_ANIM_DATA` (`4 + 1..215 B`): `transferId:u16`, `chunkIndex:u16`, followed by chunk payload (`<= min(215, ATT_MTU - 32)`). Supports out-of-order delivery and idempotent identical retries; rejects conflicting chunks. `CONFIG_RESULT` payload returns `[transferId:u16, firstMissingChunk:u16, chunkCount:u16, active:u8, 0]`.
+- `0x78 TS_OP_CUSTOM_ANIM_COMMIT` (`2 B`): `transferId:u16`. Rejects incomplete transfers (`TS_STATUS_INCOMPLETE`, preserving staging for retry), validates the full TSAN v1 package (magic, schema version, bounds, CRC-32 IEEE 802.3, volley/keyframe timeline), atomically swaps into the double-buffered active slot, and activates playback. Failed validation never corrupts the previously active animation.
+- `0x79 TS_OP_CUSTOM_ANIM_CANCEL` (`0 B`): Aborts any in-progress staging upload while leaving the previously committed animation intact.
+
+### Package Format & Safety Layering
+
+Parses the exact 21-byte header + volley table (`N * 4 B`) + keyframe table (`M * 14 B`, `M <= 64`) + 4-byte CRC-32 trailer (`<= 2048 B`) serialized by PulseShift Android `TwinSignalAnimationPackageSerializer`. Executes RAM-only with zero heap allocations during playback and clears on reboot. Safety priority remains strict: `Brake > Indicator/Hazard > Startup/Preview > Custom Animation > Tail`. When brake, indicator, hazard, startup, or hardware preview activates, decorative animation is suppressed immediately and resumes cleanly from its paused timestamp once cleared.
