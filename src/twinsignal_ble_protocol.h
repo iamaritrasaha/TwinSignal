@@ -1,4 +1,4 @@
-// TwinSignal BLE & Runtime Configuration Protocol v3 (Owner Claim & Key Recovery)
+// TwinSignal BLE & Runtime Configuration Protocol v3 (Owner Claim, Key Recovery & Custom Animation)
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
@@ -6,11 +6,11 @@
 #include <stddef.h>
 
 #define TWINSIGNAL_FW_VERSION_MAJOR 1
-#define TWINSIGNAL_FW_VERSION_MINOR 4
-#define TWINSIGNAL_FW_VERSION_PATCH 1
+#define TWINSIGNAL_FW_VERSION_MINOR 5
+#define TWINSIGNAL_FW_VERSION_PATCH 0
 
 #define TWINSIGNAL_BLE_PROTOCOL_MAJOR 3
-#define TWINSIGNAL_BLE_PROTOCOL_MINOR 5
+#define TWINSIGNAL_BLE_PROTOCOL_MINOR 6
 
 #define TWINSIGNAL_PRODUCT_ID       0x0002
 #define TWINSIGNAL_HARDWARE_FAMILY  0x02 // ESP32-C3
@@ -116,7 +116,9 @@ enum TwinSignalFeatureMask : uint32_t {
   TS_FEATURE_HARDWARE_PREVIEW = 0x00004000u,
   TS_FEATURE_MASK_V3_4        = TS_FEATURE_MASK_V3_3 | TS_FEATURE_HARDWARE_PREVIEW,
   TS_FEATURE_AUTONOMOUS_ANIMATION = 0x00008000u,
-  TS_FEATURE_MASK_V3_5        = TS_FEATURE_MASK_V3_4 | TS_FEATURE_AUTONOMOUS_ANIMATION
+  TS_FEATURE_MASK_V3_5        = TS_FEATURE_MASK_V3_4 | TS_FEATURE_AUTONOMOUS_ANIMATION,
+  TS_FEATURE_CUSTOM_ANIMATION = 0x00010000u,
+  TS_FEATURE_MASK_V3_6        = TS_FEATURE_MASK_V3_5 | TS_FEATURE_CUSTOM_ANIMATION
 };
 
 enum TwinSignalCommandHeaderFlag : uint8_t {
@@ -255,7 +257,11 @@ enum TwinSignalConfigOpcode : uint8_t {
   TS_OP_ANIMATION_COMMIT     = 0x72,
   TS_OP_ANIMATION_START      = 0x73,
   TS_OP_ANIMATION_STOP       = 0x74,
-  TS_OP_ANIMATION_STATUS     = 0x75
+  TS_OP_ANIMATION_STATUS     = 0x75,
+  TS_OP_CUSTOM_ANIM_BEGIN    = 0x76, // v3.6: 6B (transferId:u16, totalLength:u16, chunkBytes:u16)
+  TS_OP_CUSTOM_ANIM_DATA     = 0x77, // v3.6: 4B + data (transferId:u16, chunkIndex:u16, data[1..215])
+  TS_OP_CUSTOM_ANIM_COMMIT   = 0x78, // v3.6: 2B (transferId:u16)
+  TS_OP_CUSTOM_ANIM_CANCEL   = 0x79  // v3.6: 0B (abort staging transfer)
 };
 
 // OTA writes, animation changes, and security management require an OWNER
@@ -272,6 +278,10 @@ inline bool twinsignalOpRequiresOwnerSession(uint8_t opcode) {
     case TS_OP_ANIMATION_COMMIT:
     case TS_OP_ANIMATION_START:
     case TS_OP_ANIMATION_STOP:
+    case TS_OP_CUSTOM_ANIM_BEGIN:
+    case TS_OP_CUSTOM_ANIM_DATA:
+    case TS_OP_CUSTOM_ANIM_COMMIT:
+    case TS_OP_CUSTOM_ANIM_CANCEL:
       return true;
     default:
       return false;
@@ -805,6 +815,21 @@ struct TwinSignalOtaDataHeader {
   uint16_t chunkIndex;
 };
 
+struct TwinSignalCustomAnimBeginPayload {
+  uint16_t transferId;
+  uint16_t totalLength;
+  uint16_t chunkBytes;
+};
+
+struct TwinSignalCustomAnimDataHeader {
+  uint16_t transferId;
+  uint16_t chunkIndex;
+};
+
+struct TwinSignalCustomAnimCommitPayload {
+  uint16_t transferId;
+};
+
 #pragma pack(pop)
 
 static_assert(sizeof(TwinSignalLiveStatePacket) == 20, "TwinSignalLiveStatePacket must be 20 bytes");
@@ -840,6 +865,9 @@ static_assert(sizeof(TwinSignalSetModePayload) == 1, "TwinSignalSetModePayload m
 static_assert(sizeof(TwinSignalRenameDevicePayload) == 41, "TwinSignalRenameDevicePayload must be 41 bytes");
 static_assert(sizeof(TwinSignalOtaBeginPayload) == 4, "TwinSignalOtaBeginPayload must be 4 bytes");
 static_assert(sizeof(TwinSignalOtaDataHeader) == 2, "TwinSignalOtaDataHeader must be 2 bytes");
+static_assert(sizeof(TwinSignalCustomAnimBeginPayload) == 6, "TwinSignalCustomAnimBeginPayload must be 6 bytes");
+static_assert(sizeof(TwinSignalCustomAnimDataHeader) == 4, "TwinSignalCustomAnimDataHeader must be 4 bytes");
+static_assert(sizeof(TwinSignalCustomAnimCommitPayload) == 2, "TwinSignalCustomAnimCommitPayload must be 2 bytes");
 
 // Shared telemetry packet encoders used by both ESP32-C3 BLE transport and host tests.
 inline TwinSignalLiveStatePacket twinsignalEncodeLiveStatePacket(

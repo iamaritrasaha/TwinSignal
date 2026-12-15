@@ -139,6 +139,21 @@ if ($r.code -ne 0 -or -not (Test-Path $animationExe)) {
   if ($LASTEXITCODE -ne 0) { Write-Host 'RESULT: autonomous animation suite FAILED'; $ok = $false }
 }
 
+Write-Host '==> build + run: v3.6 custom TSAN animation suite'
+$customAnimExe = Join-Path $hostDir 'twinsignal_custom_animation_tests.exe'
+if ($vcvars) {
+  $r = Invoke-BuildCmd "cl /nologo /EHsc /std:c++17 /W3 /I `"$hostDir`" /Fe:`"$customAnimExe`" /Fo:`"$hostDir\custom_animation.obj`" `"$hostDir\test_custom_animation.cpp`""
+} else {
+  $r = Invoke-BuildCmd "g++ -std=c++17 -Wall -I `"$hostDir`" -o `"$customAnimExe`" `"$hostDir\test_custom_animation.cpp`""
+}
+if ($r.code -ne 0 -or -not (Test-Path $customAnimExe)) {
+  Write-Host 'RESULT: v3.6 custom animation suite FAILED (build)'; $ok = $false
+} else {
+  $run = & $customAnimExe
+  $run | ForEach-Object { Write-Host "    $_" }
+  if ($LASTEXITCODE -ne 0) { Write-Host 'RESULT: v3.6 custom animation suite FAILED'; $ok = $false }
+}
+
 Write-Host '==> build + run: OTA signing build-marker regression suite'
 $signTestPy = Join-Path $repo 'test\test_sign_firmware.py'
 & python $signTestPy
@@ -183,7 +198,7 @@ foreach ($case in $badConfigs) {
 
 # --- cleanup (keep the main-suite exe for reference) -----------------------------
 Get-ChildItem $hostDir -File -ErrorAction SilentlyContinue |
-  Where-Object { $_.Name -match '\.(obj|o)$' -or $_.Name -like 'bad.*' -or ($_.Name -like 'twinsignal_tests_*.exe' -and $_.Name -ne 'twinsignal_tests_main.exe') -or $_.Name -eq 'twinsignal_ota_policy_tests.exe' -or $_.Name -eq 'twinsignal_ota_policy_unsigned_tests.exe' -or $_.Name -eq 'twinsignal_animation_tests.exe' } |
+  Where-Object { $_.Name -match '\.(obj|o)$' -or $_.Name -like 'bad.*' -or ($_.Name -like 'twinsignal_tests_*.exe' -and $_.Name -ne 'twinsignal_tests_main.exe') -or $_.Name -eq 'twinsignal_ota_policy_tests.exe' -or $_.Name -eq 'twinsignal_ota_policy_unsigned_tests.exe' -or $_.Name -eq 'twinsignal_animation_tests.exe' -or $_.Name -eq 'twinsignal_custom_animation_tests.exe' } |
   Remove-Item -Force -ErrorAction SilentlyContinue
 
 if ($ok) { Write-Host 'RESULT: ALL HOST TESTS PASSED' }

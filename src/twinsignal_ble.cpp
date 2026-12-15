@@ -4,6 +4,7 @@
 #if defined(ARDUINO_ARCH_ESP32)
 
 #include "twinsignal_ble_internal.h"
+#include "twinsignal_custom_animation.h"
 #include <esp_system.h>
 #include <stdio.h>
 #include <string.h>
@@ -48,6 +49,8 @@ TwinSignalPreviewSession s_previewSession;
 bool s_previewBrakeInputEnabled = false;
 TwinSignalAnimation::SequenceEngine s_animationEngine;
 TwinSignalAnimation::UploadTransfer s_animationTransfer;
+TwinSignalCustomAnimation::CustomAnimationEngine s_customAnimEngine;
+TwinSignalCustomAnimation::CustomUploadTransfer s_customAnimTransfer;
 uint8_t s_animationLastError = 0u;
 uint32_t s_lastAnimationStatusMs = 0u;
 
@@ -219,6 +222,19 @@ void sendCommandResult(uint8_t opcode, uint32_t counter, uint8_t status, uint32_
     payload[2] = s_animationTransfer.active() ? 1u : 0u;
     payload[3] = s_animationEngine.instructionIndex();
     TwinSignalAnimation::writeU32(payload + 4u, s_animationEngine.sequenceId());
+    sendResult(opcode, counter, status, rev, payload, sizeof(payload));
+  } else if ((opcode == TS_OP_CUSTOM_ANIM_BEGIN || opcode == TS_OP_CUSTOM_ANIM_DATA) &&
+             status != TS_STATUS_UNAUTHORIZED) {
+    uint8_t payload[8] = {0};
+    s_customAnimTransfer.acknowledgement(payload);
+    sendResult(opcode, counter, status, rev, payload, sizeof(payload));
+  } else if (opcode >= TS_OP_CUSTOM_ANIM_BEGIN && opcode <= TS_OP_CUSTOM_ANIM_CANCEL) {
+    uint8_t payload[8] = {0};
+    payload[0] = static_cast<uint8_t>(s_customAnimEngine.state());
+    payload[1] = s_customAnimEngine.presetCode();
+    payload[2] = s_customAnimTransfer.active() ? 1u : 0u;
+    payload[3] = s_customAnimEngine.currentPhaseIndex(nowMs);
+    TwinSignalAnimation::writeU32(payload + 4u, s_customAnimEngine.crc32());
     sendResult(opcode, counter, status, rev, payload, sizeof(payload));
   } else {
     sendResult(opcode, counter, status, rev);
@@ -398,6 +414,9 @@ uint8_t handleAnimationCommand(
     case TS_OP_ANIMATION_START:
       if (plen != 4u) return TS_STATUS_INVALID_PARAM;
       result = s_animationEngine.start(readU32(payload), ctx.nowMs);
+      if (result == TwinSignalAnimation::Result::Ok) {
+        s_customAnimEngine.stop(ctx.nowMs);
+      }
       break;
     case TS_OP_ANIMATION_STOP:
       if (plen != 0u) return TS_STATUS_INVALID_PARAM;
@@ -414,6 +433,65 @@ uint8_t handleAnimationCommand(
   const uint8_t status = animationResultStatus(result);
   s_animationLastError = (status == TS_STATUS_OK) ? 0u : status;
   publishAnimationStatus(ctx.nowMs, true);
+  return status;
+}
+
+bool isCustomAnimationCommand(uint8_t opcode) {
+  return opcode >= TS_OP_CUSTOM_ANIM_BEGIN && opcode <= TS_OP_CUSTOM_ANIM_CANCEL;
+}
+
+uint8_t handleCustomAnimationCommand(
+    uint8_t opcode,
+    const uint8_t* payload,
+    uint16_t plen,
+    CommandContext& ctx
+) {
+  if (!ctx.isOwnerSession) {
+    return TS_STATUS_UNAUTHORIZED;
+  }
+
+  TwinSignalAnimation::Result result = TwinSignalAnimation::Result::Ok;
+  switch (opcode) {
+    case TS_OP_CUSTOM_ANIM_BEGIN:
+      if (plen != sizeof(TwinSignalCustomAnimBeginPayload)) return TS_STATUS_INVALID_PARAM;
+      result = s_customAnimTransfer.begin(
+          readU16(payload), readU16(payload + 2u), readU16(payload + 4u), ctx.nowMs);
+      break;
+    case TS_OP_CUSTOM_ANIM_DATA:
+      if (plen <= sizeof(TwinSignalCustomAnimDataHeader)) return TS_STATUS_INVALID_PARAM;
+      result = s_customAnimTransfer.data(
+          readU16(payload),
+          readU16(payload + 2u),
+          payload + sizeof(TwinSignalCustomAnimDataHeader),
+          plen - sizeof(TwinSignalCustomAnimDataHeader),
+          ctx.nowMs);
+      break;
+    case TS_OP_CUSTOM_ANIM_COMMIT: {
+      if (plen != sizeof(TwinSignalCustomAnimCommitPayload)) return TS_STATUS_INVALID_PARAM;
+      const bool suppress = !TwinSignalAnimation::canRenderDecorative(
+          ctx.brakeActive,
+          ctx.leftActive,
+          ctx.rightActive,
+          false,
+          s_previewSession.state != TS_PREVIEW_INACTIVE);
+      result = s_customAnimTransfer.commit(
+          readU16(payload), s_customAnimEngine, ctx.nowMs, suppress);
+      if (result == TwinSignalAnimation::Result::Ok) {
+        s_animationEngine.stop(ctx.nowMs);
+      }
+      break;
+    }
+    case TS_OP_CUSTOM_ANIM_CANCEL:
+      if (plen != 0u) return TS_STATUS_INVALID_PARAM;
+      s_customAnimTransfer.cancel();
+      result = TwinSignalAnimation::Result::Ok;
+      break;
+    default:
+      return TS_STATUS_UNSUPPORTED;
+  }
+
+  const uint8_t status = animationResultStatus(result);
+  s_animationLastError = (status == TS_STATUS_OK) ? 0u : status;
   return status;
 }
 
@@ -503,6 +581,9 @@ uint8_t dispatchCommand(
 ) {
   if (isAnimationCommand(opcode)) {
     return handleAnimationCommand(opcode, payload, plen, ctx);
+  }
+  if (isCustomAnimationCommand(opcode)) {
+    return handleCustomAnimationCommand(opcode, payload, plen, ctx);
   }
   const CommandDispatchEntry* entry = findCommandEntry(opcode);
   if (entry == nullptr) return TS_STATUS_UNSUPPORTED;
@@ -743,7 +824,7 @@ void publishSnapshotAndCaps(const TwinSignalRuntimeConfig& cfg) {
     TwinSignalCapabilitiesPacket caps{};
     caps.version = TWINSIGNAL_BLE_PROTOCOL_MAJOR;
     caps.hardwareFamily = TWINSIGNAL_HARDWARE_FAMILY;
-    caps.featureMask = TS_FEATURE_MASK_V3_5;
+    caps.featureMask = TS_FEATURE_MASK_V3_6;
     caps.configRevision = cfg.configRevision;
     caps.firmwareMajor = TWINSIGNAL_FW_VERSION_MAJOR;
     caps.firmwareMinor = TWINSIGNAL_FW_VERSION_MINOR;
@@ -947,16 +1028,28 @@ void animationTick(uint32_t nowMs, bool suppressOutput) {
   const bool disconnected = s_animationDisconnectPending.exchange(false, std::memory_order_acq_rel);
   if (disconnected) {
     s_animationTransfer.disconnect();
+    s_customAnimTransfer.disconnect();
     s_animationLastError = 0u;
   }
   const bool expired = s_animationTransfer.expire(nowMs);
   if (expired) s_animationLastError = TS_STATUS_TIMEOUT;
+  if (s_customAnimTransfer.expire(nowMs)) s_animationLastError = TS_STATUS_TIMEOUT;
   s_animationEngine.tick(nowMs, suppressOutput);
+  s_customAnimEngine.tick(nowMs, suppressOutput);
   publishAnimationStatus(nowMs, disconnected || expired);
 }
 
 bool animationFrame(uint32_t nowMs, TwinSignalAnimation::Frame& out) {
   return detail::s_animationEngine.frame(out, nowMs);
+}
+
+bool customAnimationRender(
+    uint32_t nowMs,
+    Adafruit_NeoPixel& leftStrip,
+    Adafruit_NeoPixel& rightStrip,
+    const TwinSignalRuntimeConfig& cfg
+) {
+  return detail::s_customAnimEngine.render(nowMs, leftStrip, rightStrip, cfg.brightness);
 }
 
 void poll(

@@ -427,9 +427,16 @@ void loop() {
   } else {
     TwinSignalAnimation::Frame animationFrame{};
     if (TwinSignalAnimation::canRenderDecorative(
-            in.brake, in.left, in.right, !startupDone, previewActive) &&
-        TwinSignalBle::animationFrame(now, animationFrame)) {
-      renderAnimationFrame(animationFrame);
+            in.brake, in.left, in.right, !startupDone, previewActive)) {
+      if (TwinSignalBle::customAnimationRender(now, leftStrip, rightStrip, g_cfg)) {
+        g_lastLeftRenderer = FrameRenderer::Animation;
+        g_lastRightRenderer = FrameRenderer::Animation;
+      } else if (TwinSignalBle::animationFrame(now, animationFrame)) {
+        renderAnimationFrame(animationFrame);
+      } else {
+        renderStrip(leftStrip, g_leftStripCfg, true, in.brake, brakeElapsed, in.left, indicatorPulse, pulseElapsed);
+        renderStrip(rightStrip, g_rightStripCfg, false, in.brake, brakeElapsed, in.right, indicatorPulse, pulseElapsed);
+      }
     } else {
       renderStrip(leftStrip, g_leftStripCfg, true, in.brake, brakeElapsed, in.left, indicatorPulse, pulseElapsed);
       renderStrip(rightStrip, g_rightStripCfg, false, in.brake, brakeElapsed, in.right, indicatorPulse, pulseElapsed);

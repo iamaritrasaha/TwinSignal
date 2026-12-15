@@ -1160,14 +1160,17 @@ static size_t buildV3CommandFrame(
 static void sc_twin_signal_v3_2_unified_auth() {
   using namespace TwinSignalSecurity;
 
-  // 1. Protocol constants: major 3 unchanged, minor 5 adds autonomous animations.
+  // 1. Protocol constants: major 3 unchanged, minor 6 adds v3.6 custom TSAN animations.
   CHECK(TWINSIGNAL_BLE_PROTOCOL_MAJOR == 3);
-  CHECK(TWINSIGNAL_BLE_PROTOCOL_MINOR == 5);
+  CHECK(TWINSIGNAL_BLE_PROTOCOL_MINOR == 6);
   CHECK(TWINSIGNAL_FW_VERSION_MAJOR == 1);
-  CHECK(TWINSIGNAL_FW_VERSION_MINOR == 4);
-  CHECK(TWINSIGNAL_FW_VERSION_PATCH == 1);
+  CHECK(TWINSIGNAL_FW_VERSION_MINOR == 5);
+  CHECK(TWINSIGNAL_FW_VERSION_PATCH == 0);
+  CHECK(TS_FEATURE_CUSTOM_ANIMATION == 0x00010000u);
+  CHECK((TS_FEATURE_MASK_V3_5 & TS_FEATURE_CUSTOM_ANIMATION) == 0u);
+  CHECK(TS_FEATURE_MASK_V3_6 == 0x0001FFFFu);
 
-  // 2. Identity & Capabilities packets (the negotiation anchors) report 3.5 / FW 1.4.1.
+  // 2. Identity & Capabilities packets (the negotiation anchors) report 3.6 / FW 1.5.0.
   //    Fields filled exactly as TwinSignalBle::begin() / publishSnapshotAndCaps() fill them.
   {
     TwinSignalDeviceIdentityPacket id{};
@@ -1183,12 +1186,12 @@ static void sc_twin_signal_v3_2_unified_auth() {
     CHECK(id.productId == 0x0002);
     CHECK(id.hardwareFamily == 0x02);
     CHECK(id.protocolMajor == 3);
-    CHECK(id.protocolMinor == 5);
+    CHECK(id.protocolMinor == 6);
     CHECK(id.firmwareMajor == 1);
-    CHECK(id.firmwareMinor == 4);
-    CHECK(id.firmwarePatch == 1);
+    CHECK(id.firmwareMinor == 5);
+    CHECK(id.firmwarePatch == 0);
     CHECK(sizeof(TwinSignalDeviceIdentityPacket) == 16);
-    CHECK(sizeof(TwinSignalCapabilitiesPacket) == 20); // v3.4 keeps 20B layout
+    CHECK(sizeof(TwinSignalCapabilitiesPacket) == 20); // v3.4+ keeps 20B layout
     CHECK(sizeof(TwinSignalLightingExtPacket) == 32);
 
     TwinSignalCapabilitiesPacket caps{};
@@ -1199,8 +1202,8 @@ static void sc_twin_signal_v3_2_unified_auth() {
     caps.firmwarePatch = TWINSIGNAL_FW_VERSION_PATCH;
     CHECK(caps.version == 3);
     CHECK(caps.firmwareMajor == 1);
-    CHECK(caps.firmwareMinor == 4);
-    CHECK(caps.firmwarePatch == 1);
+    CHECK(caps.firmwareMinor == 5);
+    CHECK(caps.firmwarePatch == 0);
   }
 
   // 3. Security flags: every v3.2 bit unchanged, OPTIONAL_AUTH = 0x80 added.
@@ -2056,7 +2059,7 @@ static void sc_twin_signal_v3_2_security_review() {
     const uint8_t capsFlags = TS_SECURITY_AUTH_REQUIRED | TS_SECURITY_OTA_OWNER_ONLY |
                               TS_SECURITY_OWNER_CLAIMED;
     CHECK((capsFlags & TS_SECURITY_OTA_OWNER_ONLY) == 0x40u);
-    CHECK(TWINSIGNAL_BLE_PROTOCOL_MINOR == 5);
+    CHECK(TWINSIGNAL_BLE_PROTOCOL_MINOR == 6);
     CHECK(TS_STATUS_VERSION_MISMATCH == 0x07);
 
     struct ClientRun { uint16_t conn; uint8_t role; bool expectOtaAllowed; };
@@ -2116,11 +2119,13 @@ static void sc_twin_signal_v3_2_security_review() {
                              op == TS_OP_OTA_END || op == TS_OP_OTA_CONFIRM ||
                              op == TS_OP_ANIMATION_BEGIN || op == TS_OP_ANIMATION_CHUNK ||
                              op == TS_OP_ANIMATION_COMMIT || op == TS_OP_ANIMATION_START ||
-                             op == TS_OP_ANIMATION_STOP);
+                             op == TS_OP_ANIMATION_STOP ||
+                             op == TS_OP_CUSTOM_ANIM_BEGIN || op == TS_OP_CUSTOM_ANIM_DATA ||
+                             op == TS_OP_CUSTOM_ANIM_COMMIT || op == TS_OP_CUSTOM_ANIM_CANCEL);
       CHECK(twinsignalOpRequiresOwnerSession(static_cast<uint8_t>(op)) == expected);
       if (expected) ++gatedCount;
     }
-    CHECK(gatedCount == 9);
+    CHECK(gatedCount == 13);
     CHECK(twinsignalOpRequiresOwnerSession(TS_OP_OTA_ABORT) == false);   // 0x63
     CHECK(twinsignalOpRequiresOwnerSession(0x00u) == false);
     CHECK(twinsignalOpRequiresOwnerSession(0xFFu) == false);
@@ -2294,7 +2299,9 @@ static void sc_twin_signal_v3_3_migration_and_optional_auth() {
           opcode == TS_OP_OTA_END || opcode == TS_OP_OTA_CONFIRM ||
           opcode == TS_OP_ANIMATION_BEGIN || opcode == TS_OP_ANIMATION_CHUNK ||
           opcode == TS_OP_ANIMATION_COMMIT || opcode == TS_OP_ANIMATION_START ||
-          opcode == TS_OP_ANIMATION_STOP;
+          opcode == TS_OP_ANIMATION_STOP ||
+          opcode == TS_OP_CUSTOM_ANIM_BEGIN || opcode == TS_OP_CUSTOM_ANIM_DATA ||
+          opcode == TS_OP_CUSTOM_ANIM_COMMIT || opcode == TS_OP_CUSTOM_ANIM_CANCEL;
 
       // Normal mode, unauthenticated: ONLY basic config allowed; restart/owner/OTA ops denied by default.
       CHECK(twinsignalAuthorizeCommand(TS_AUTH_MODE_NORMAL, false, false, opcode) == isBasicConfig);
@@ -2625,7 +2632,7 @@ static uint8_t applyPreviewPacket(
 }
 
 static void sc_preview_protocol_and_lifecycle() {
-  CHECK(TWINSIGNAL_BLE_PROTOCOL_MINOR == 5);
+  CHECK(TWINSIGNAL_BLE_PROTOCOL_MINOR == 6);
   CHECK(TWINSIGNAL_PREVIEW_PROTOCOL_VERSION == 1u);
   CHECK(sizeof(TwinSignalPreviewStatePacket) == 12u);
   CHECK(twinsignalAuthorizeCommand(TS_AUTH_MODE_NORMAL, false, false, TS_OP_HARDWARE_PREVIEW));
@@ -3195,6 +3202,189 @@ static void sc_brake_ble_telemetry_and_polarity_regression() {
   }
 }
 
+static std::vector<uint8_t> buildEnergySpinUpTsanPackage(
+    uint8_t brightness,
+    uint8_t speedPct,
+    uint8_t leftPx,
+    uint8_t rightPx,
+    bool leftRev,
+    bool rightRev
+) {
+  using namespace TwinSignalCustomAnimation;
+  struct VolleyDef { uint16_t startMs; uint16_t durMs; };
+  static constexpr VolleyDef kVolleys[12] = {
+      {300u, 420u}, {1000u, 380u}, {1580u, 340u}, {2050u, 300u},
+      {2430u, 270u}, {2740u, 240u}, {2990u, 220u}, {3200u, 200u},
+      {3380u, 190u}, {3540u, 180u}, {3685u, 175u}, {3820u, 160u}
+  };
+  struct KfDef {
+    uint16_t startMs; uint16_t endMs; uint8_t phase; uint8_t mode;
+    uint8_t sr; uint8_t sg; uint8_t sb;
+    uint8_t er; uint8_t eg; uint8_t eb;
+    uint8_t is; uint8_t ie;
+  };
+  static constexpr KfDef kFrames[5] = {
+      {0u, 300u, 0u, EFFECT_SOLID_IDLE, 18u, 0u, 0u, 18u, 0u, 0u, 100u, 100u},
+      {300u, 3900u, 1u, EFFECT_OUTER_TO_CENTER_VOLLEYS, 185u, 8u, 0u, 255u, 48u, 12u, 45u, 220u},
+      {3900u, 4600u, 2u, EFFECT_CENTER_CONVERGENCE_SHIMMER, 255u, 48u, 12u, 255u, 255u, 255u, 220u, 255u},
+      {4600u, 4700u, 3u, EFFECT_FULL_IMPACT_FLASH, 255u, 255u, 255u, 255u, 255u, 255u, 255u, 255u},
+      {4700u, 6000u, 4u, EFFECT_SMOOTH_COOLDOWN, 255u, 255u, 255u, 9u, 0u, 0u, 255u, 50u}
+  };
+  const size_t bodySize = HEADER_BYTES + 12u * VOLLEY_ENTRY_BYTES + 5u * KEYFRAME_ENTRY_BYTES;
+  std::vector<uint8_t> out(bodySize + TRAILER_CRC_BYTES, 0u);
+  memcpy(out.data(), "TSAN", 4u);
+  out[4] = SCHEMA_VERSION;
+  out[5] = PRESET_ENERGY_SPIN_UP;
+  out[6] = FLAG_SYMMETRICAL | FLAG_RAM_ONLY |
+           (leftRev ? FLAG_LEFT_REVERSE : 0u) |
+           (rightRev ? FLAG_RIGHT_REVERSE : 0u);
+  out[7] = brightness;
+  out[8] = speedPct;
+  out[9] = leftPx;
+  out[10] = rightPx;
+  TwinSignalAnimation::writeU16(out.data() + 11u, 6000u);
+  out[13] = 18u; out[14] = 0u; out[15] = 0u;
+  out[16] = 9u; out[17] = 0u; out[18] = 0u;
+  out[19] = 12u;
+  out[20] = 5u;
+  size_t off = HEADER_BYTES;
+  for (const auto& v : kVolleys) {
+    TwinSignalAnimation::writeU16(out.data() + off, v.startMs);
+    TwinSignalAnimation::writeU16(out.data() + off + 2u, v.durMs);
+    off += VOLLEY_ENTRY_BYTES;
+  }
+  for (const auto& f : kFrames) {
+    TwinSignalAnimation::writeU16(out.data() + off, f.startMs);
+    TwinSignalAnimation::writeU16(out.data() + off + 2u, f.endMs);
+    out[off + 4u] = f.phase;
+    out[off + 5u] = f.mode;
+    out[off + 6u] = f.sr; out[off + 7u] = f.sg; out[off + 8u] = f.sb;
+    out[off + 9u] = f.er; out[off + 10u] = f.eg; out[off + 11u] = f.eb;
+    out[off + 12u] = f.is; out[off + 13u] = f.ie;
+    off += KEYFRAME_ENTRY_BYTES;
+  }
+  const uint32_t crc = TwinSignalAnimation::crc32(out.data(), bodySize);
+  TwinSignalAnimation::writeU32(out.data() + bodySize, crc);
+  return out;
+}
+
+static void sc_custom_animation_safety_and_lifecycle() {
+  using namespace TwinSignalCustomAnimation;
+  bootToIdle();
+
+  CustomAnimationEngine engine;
+  CustomUploadTransfer transfer;
+  TwinSignalBle::hostCustomAnimEngine() = &engine;
+
+  const std::vector<uint8_t> pkg = buildEnergySpinUpTsanPackage(
+      g_cfg.brightness,
+      100u,
+      static_cast<uint8_t>(g_cfg.leftPixelCount),
+      static_cast<uint8_t>(g_cfg.rightPixelCount),
+      g_cfg.leftReverseSweep,
+      g_cfg.rightReverseSweep);
+  constexpr uint16_t chunkBytes = 48u;
+  const uint16_t chunkCount = static_cast<uint16_t>((pkg.size() + chunkBytes - 1u) / chunkBytes);
+  CHECK(transfer.begin(0x1050u, static_cast<uint16_t>(pkg.size()), chunkBytes, g_millis) == Result::Ok);
+  for (uint16_t i = 0u; i < chunkCount; ++i) {
+    const size_t offset = static_cast<size_t>(i) * chunkBytes;
+    const size_t len = (pkg.size() - offset < chunkBytes) ? (pkg.size() - offset) : chunkBytes;
+    CHECK(transfer.data(0x1050u, i, pkg.data() + offset, len, g_millis) == Result::Ok);
+  }
+  CHECK(transfer.commit(0x1050u, engine, g_millis, false) == Result::Ok);
+  CHECK(engine.state() == PlaybackState::Running);
+
+  // Verify brake safety override during EVERY phase of Energy Spin-Up:
+  // Phase 1 (Idle: 0..300), Phase 2 (Spin-Up: 300..3900), Phase 3 (Convergence: 3900..4600),
+  // Phase 4 (Impact: 4600..4700), Phase 5 (Cooldown: 4700..6000).
+  const uint32_t phaseTargets[5] = {100u, 1500u, 4200u, 4620u, 5200u};
+  for (int p = 0; p < 5; ++p) {
+    while (engine.timelineMs(g_millis) < phaseTargets[p]) {
+      pump(16);
+    }
+    CHECK(engine.currentPhaseIndex(g_millis) == static_cast<uint8_t>(p));
+    CHECK(g_lastLeftRenderer == FrameRenderer::Animation);
+    CHECK(g_lastRightRenderer == FrameRenderer::Animation);
+
+    if (ENABLE_BRAKE_INPUT) {
+      setInput(Pins::BRAKE, BRAKE_ACTIVE);
+      pump(DEBOUNCE_MS + 1u);
+      CHECK(brakeTracker.stable == true);
+      CHECK(g_lastLeftRenderer == FrameRenderer::Brake);
+      CHECK(g_lastRightRenderer == FrameRenderer::Brake);
+      CHECK(allPixelsAre(leftStrip, COLOR_RED) || allPixelsAre(leftStrip, COLOR_BRAKE_LOW));
+      CHECK(allPixelsAre(rightStrip, COLOR_RED) || allPixelsAre(rightStrip, COLOR_BRAKE_LOW));
+      CHECK(engine.suppressed() == true);
+      const uint32_t pausedTimeline = engine.timelineMs(g_millis);
+
+      // Hold brake for 120ms: decorative animation must remain suppressed and cannot overwrite brake.
+      pump(120);
+      CHECK(g_lastLeftRenderer == FrameRenderer::Brake);
+      CHECK(g_lastRightRenderer == FrameRenderer::Brake);
+      CHECK(allPixelsAre(leftStrip, COLOR_RED) || allPixelsAre(leftStrip, COLOR_BRAKE_LOW));
+      CHECK(engine.timelineMs(g_millis) == pausedTimeline);
+
+      // Release brake: animation resumes cleanly without corrupting state.
+      setInput(Pins::BRAKE, BRAKE_IDLE);
+      pump(DEBOUNCE_MS + 16u);
+      CHECK(brakeTracker.stable == false);
+      CHECK(engine.suppressed() == false);
+      CHECK(g_lastLeftRenderer == FrameRenderer::Animation);
+      CHECK(g_lastRightRenderer == FrameRenderer::Animation);
+    } else {
+      // Development default: GPIO3 input disabled must never trigger brake even during animation.
+      setInput(Pins::BRAKE, BRAKE_ACTIVE);
+      pump(DEBOUNCE_MS + 20u);
+      CHECK(brakeTracker.stable == false);
+      CHECK(g_lastLeftRenderer == FrameRenderer::Animation);
+      setInput(Pins::BRAKE, BRAKE_IDLE);
+    }
+  }
+
+  // Verify indicator and hazard priority during active custom animation.
+  setInput(Pins::LEFT_SWITCH, SWITCH_ACTIVE);
+  pump(DEBOUNCE_MS + 20u);
+  CHECK(leftTracker.stable == true);
+  CHECK(g_lastLeftRenderer == FrameRenderer::Indicator);
+  CHECK(engine.suppressed() == true);
+  setInput(Pins::LEFT_SWITCH, SWITCH_IDLE);
+  pump(DEBOUNCE_MS + 20u);
+  CHECK(g_lastLeftRenderer == FrameRenderer::Animation);
+
+  setInput(Pins::LEFT_SWITCH, SWITCH_ACTIVE);
+  setInput(Pins::RIGHT_SWITCH, SWITCH_ACTIVE);
+  pump(DEBOUNCE_MS + 20u);
+  CHECK(g_lastLeftRenderer == FrameRenderer::Indicator);
+  CHECK(g_lastRightRenderer == FrameRenderer::Indicator);
+  if (ENABLE_BRAKE_INPUT) {
+    setInput(Pins::BRAKE, BRAKE_ACTIVE);
+    pump(DEBOUNCE_MS + 20u);
+    CHECK(g_lastLeftRenderer == FrameRenderer::BrakeAndIndicator);
+    CHECK(g_lastRightRenderer == FrameRenderer::BrakeAndIndicator);
+    setInput(Pins::BRAKE, BRAKE_IDLE);
+    pump(DEBOUNCE_MS + 20u);
+  }
+  setInput(Pins::LEFT_SWITCH, SWITCH_IDLE);
+  setInput(Pins::RIGHT_SWITCH, SWITCH_IDLE);
+  pump(DEBOUNCE_MS + 20u);
+
+  // Let Energy Spin-Up finish to 6,000 ms -> settles to 50% idle (9,0,0) with no abrupt reset.
+  while (engine.state() != PlaybackState::Completed) {
+    pump(16);
+  }
+  pump(32);
+  CHECK(allPixelsAre(leftStrip, Adafruit_NeoPixel::Color(9u, 0u, 0u)));
+  CHECK(allPixelsAre(rightStrip, Adafruit_NeoPixel::Color(9u, 0u, 0u)));
+
+  // Stop custom animation -> restores normal tail lighting without affecting brake.
+  engine.stop(g_millis);
+  pump(32);
+  CHECK(g_lastLeftRenderer == FrameRenderer::Tail);
+  CHECK(allPixelsAre(leftStrip, tailNeoColor(g_cfg)));
+
+  TwinSignalBle::hostCustomAnimEngine() = nullptr;
+}
+
 int main() {
   std::printf("TwinSignal host tests (pixels: left=%d right=%d, startup=%d, brk_en=%d)\n",
               static_cast<int>(LEFT_STRIP_CONFIG.pixelCount),
@@ -3212,6 +3402,7 @@ int main() {
   runScenario("TwinSignal v3.4 preview protocol, transitions, authorization, timeout and input arbitration", sc_preview_protocol_and_lifecycle);
   runScenario("TwinSignal preview renderer scenarios, color, brightness, timing and idle recovery", sc_preview_renderer_and_recovery);
   runScenario("TwinSignal preview/live rendering parity & throttle wraparound", sc_preview_live_parity_and_throttle_wrap);
+  runScenario("TwinSignal v3.6 custom animation brake/indicator safety & lifecycle", sc_custom_animation_safety_and_lifecycle);
   runScenario("TwinSignal brake BLE telemetry, polarity & debouncer regression", sc_brake_ble_telemetry_and_polarity_regression);
   if (ENABLE_BRAKE_INPUT) {
     runScenario("TwinSignal brake EMI chatter recovery & boot-active diagnostic warning", sc_brake_chatter_and_boot_diag);
