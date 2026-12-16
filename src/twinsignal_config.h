@@ -124,6 +124,13 @@ constexpr bool SKIP_STARTUP_ON_BRAKE = TWIN_SKIP_STARTUP_ON_BRAKE;
 #if defined(TWIN_PRODUCTION_BUILD) && TWIN_PRODUCTION_BUILD
 static_assert(ENABLE_BRAKE_INPUT,
               "TWIN_PRODUCTION_BUILD=1 requires TWIN_ENABLE_BRAKE_INPUT=true for road-ready brake signaling");
+// Production wiring drives GPIO3 from the conditioned motorcycle brake line and
+// reads it active HIGH (marker TWINSIGNAL_BUILD_CFG:brk_en=1;brk_lvl=HIGH). A
+// production build compiled with the inverted default would silently misread
+// every brake input, so refuse to build instead of trusting the tool invocation.
+static_assert(BRAKE_ACTIVE_LEVEL == HIGH,
+              "TWIN_PRODUCTION_BUILD=1 requires TWIN_BRAKE_ACTIVE_LEVEL=HIGH to match the "
+              "qualified brake input conditioning (active HIGH on GPIO3)");
 #endif
 
 #ifndef TWIN_COMET_TAIL_FRACTION

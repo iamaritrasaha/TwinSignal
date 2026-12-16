@@ -179,7 +179,9 @@ $badConfigs = @(
   @{ defines = @('TWIN_BRAKE_STROBE_STEP_MS=0');   why = 'zero strobe divisor' },
   @{ defines = @('TWIN_INDICATOR_PERIOD_MS=0');    why = 'zero period (modulo by zero)' },
   @{ defines = @('TWIN_COMET_TAIL_FRACTION=0.0f'); why = 'zero comet tail fraction' },
-  @{ defines = @('TWIN_PRODUCTION_BUILD=1');       why = 'production build with brake input disabled' }
+  @{ defines = @('TWIN_PRODUCTION_BUILD=1');       why = 'production build with brake input disabled' },
+  @{ defines = @('TWIN_PRODUCTION_BUILD=1', 'TWIN_ENABLE_BRAKE_INPUT=true', 'TWIN_BRAKE_ACTIVE_LEVEL=LOW');
+     why = 'production build with inverted brake polarity (must stay HIGH)' }
 )
 foreach ($case in $badConfigs) {
   Write-Host "==> invalid-config check: $($case.why) [$($case.defines -join ' ')] (compile must fail)"

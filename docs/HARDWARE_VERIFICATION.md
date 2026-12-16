@@ -122,6 +122,20 @@ Before any future bench-to-vehicle integration review:
   - **Alternative (active-HIGH, e.g. `TWIN_BRAKE_ACTIVE_LEVEL=HIGH` as used by [docs/PRODUCTION_BUILD.md](PRODUCTION_BUILD.md)):** Precision resistor divider sized so `16 V` stays `<= 3.1 V`, Schottky clamping diode (`BAT54S`) to `3V3`/`GND`, TVS surge suppressor on the `12 V` input, and `10–100 nF` RC filter before the GPIO.
 - Never connect 12 V or 5 V directly to `GPIO0`/`GPIO1`/`GPIO3`/`GPIO4`/`GPIO5`. Keep all sensing read-only so factory motorcycle lamps never rely on ESP32 power or firmware.
 
+## GPIO3 brake input conditioner — hardware qualification checklist (release v1.6.1)
+
+Status: **PENDING — hardware qualification has not been performed for release v1.6.1.** Firmware v1.6.1 pins the production brake interface to an active-HIGH, conditioned `GPIO3` signal (`BRAKE_ACTIVE_LEVEL=HIGH`, build marker `TWINSIGNAL_BUILD_CFG:brk_en=1;brk_lvl=HIGH`). The compile-time guards, the production build polarity pin, and the host test suite verify software configuration only; none of them qualifies electrical hardware. Every item below must be verified and recorded on the target hardware before release v1.6.1 may be considered hardware-qualified.
+
+Requirements — each item is a pass/fail gate:
+
+- [ ] **No raw 12 V on GPIO3.** `GPIO3` must never be exposed to raw 12 V, in any operating, transient, or fault condition. The conditioner must be the only connection between the motorcycle brake line and `GPIO3`, and the firmware cannot substitute for this isolation.
+- [ ] **Absolute maximum ratings across the motorcycle supply range.** Across the full motorcycle supply range — nominal operation, over-voltage, load dump, and cranking transients — the conditioner must keep the voltage (and current) present at `GPIO3` within the ESP32-C3 absolute maximum ratings at all times, including load dump and cranking transients.
+- [ ] **Logic level and polarity.** With the conditioner installed, the signal at `GPIO3` must be active HIGH, matching `BRAKE_ACTIVE_LEVEL=HIGH`: released brake reads LOW, pressed brake reads HIGH. `BRAKE_DIAG` serial output on the target must confirm that the observed idle and active pin levels agree with the compiled polarity, including the debounced transition direction.
+- [ ] **Debounced behavior with real brake switch chatter.** On the target, with the real brake switch and its wiring, verify that debounced behavior is correct: contact chatter must appear as `raw_edges` activity in `BRAKE_DIAG` without spurious `debounced_edges` increments or unintended brake activation, and deliberate press/release must register exactly once per transition. Bench button tests do not substitute for real switch chatter.
+- [ ] **Conditioner verified before road deployment.** The installed conditioner itself must have passed all items above on the vehicle before any road deployment. Road deployment of release v1.6.1 before this checklist is complete is prohibited.
+
+Until every item above passes on physical hardware, release v1.6.1 remains **pending hardware qualification**, and only bench use per the stages of this document is authorized.
+
 ## Safety boundary
 
 This guide intentionally ends with bench testing. Do not continue to motorcycle wiring or vehicle testing. **Never attach motorcycle 12 V brake or indicator wires directly to GPIO.** Any later vehicle-signal sensing requires a separately designed, protected interface and its own review; it is outside this verification procedure.

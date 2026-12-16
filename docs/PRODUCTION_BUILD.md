@@ -22,7 +22,7 @@ Production builds therefore enable GPIO3 sampling with `INPUT_PULLDOWN` and acti
 -DTWIN_BRAKE_ACTIVE_LEVEL=HIGH
 ```
 
-Other conditioned hardware variants (such as verified active-LOW circuits) remain supported by building with `-DTWIN_BRAKE_ACTIVE_LEVEL=LOW` and `-DTWIN_ENABLE_BRAKE_INPUT=true`.
+Other conditioned hardware variants (such as verified active-LOW circuits) remain supported for bench and development builds with `-DTWIN_BRAKE_ACTIVE_LEVEL=LOW` and `-DTWIN_ENABLE_BRAKE_INPUT=true`. Production builds do not accept an inverted polarity: `-DTWIN_PRODUCTION_BUILD=1` additionally pins `TWIN_BRAKE_ACTIVE_LEVEL` to `HIGH` at compile time so a development configuration can never be mistaken for a production build.
 
 ## Reproducible Production Build Command
 
@@ -53,16 +53,16 @@ powershell -ExecutionPolicy Bypass -File tools\build_production.ps1 `
 
 Three independent checks prevent a release binary from shipping with brake input disabled:
 
-1. **Compile-time guard (`src/twinsignal_config.h`):** Defining `-DTWIN_PRODUCTION_BUILD=1` triggers a `static_assert(ENABLE_BRAKE_INPUT, ...)` that aborts compilation if `TWIN_ENABLE_BRAKE_INPUT` evaluates to `false`.
+1. **Compile-time guard (`src/twinsignal_config.h`):** Defining `-DTWIN_PRODUCTION_BUILD=1` triggers two `static_assert` checks that abort compilation: `static_assert(ENABLE_BRAKE_INPUT, ...)` rejects a build with `TWIN_ENABLE_BRAKE_INPUT=false`, and `static_assert(BRAKE_ACTIVE_LEVEL == HIGH, ...)` rejects a production build compiled with inverted brake polarity. The host test suite exercises both rejections as compile-fail cases (`test/run-host-tests.ps1`: "production build with brake input disabled" and "production build with inverted brake polarity").
 2. **Embedded binary marker verification (`TwinSignal.ino` + `tools/build_production.ps1`):** `setup()` emits `TWINSIGNAL_BUILD_CFG:brk_en=1;brk_lvl=HIGH` (or `LOW` / `brk_en=0`), and `build_production.ps1` verifies the exact `TWINSIGNAL_BUILD_CFG:brk_en=1;brk_lvl=...` marker in `TwinSignal.ino.bin` and rejects `brk_en=0` or insecure dev flags (`TWINSIGNAL_ALLOW_UNSIGNED_OTA=1`, `TWINSIGNAL_ALLOW_OPEN_RESTART=1`).
 3. **OTA signing gate (`tools/sign_firmware.py`):** Signed TSOT packages (`sign` without `--unsigned`) inspect the ESP32 binary image and refuse to sign if `TWINSIGNAL_BUILD_CFG:brk_en=1` is absent or `brk_en=0` is present, unless `--allow-brake-disabled` is explicitly passed for a bench-only build.
 
 ## Production Release Checklist
 
-For firmware `1.6.0` / BLE protocol `3.7` release preparation:
+For firmware `1.6.1` / BLE protocol `3.7` release preparation:
 
 - [ ] Confirm repository branch and HEAD have been reviewed.
-- [ ] Confirm firmware constants report `1.6.0` and protocol `3.7`.
+- [ ] Confirm firmware constants report `1.6.1` and protocol `3.7`.
 - [ ] Confirm the active partition table has 1,280 KiB OTA slots and the reserved SPIFFS partition.
 - [ ] Confirm no signing key or secret is staged in Git.
 - [ ] Run `test\run-host-tests.ps1`.
