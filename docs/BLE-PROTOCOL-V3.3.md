@@ -1,7 +1,7 @@
-# TwinSignal BLE Protocol v3.3 / v3.4 / v3.5 / v3.6 Specification
+# TwinSignal BLE Protocol v3.3 / v3.4 / v3.5 / v3.6 / v3.7 Specification
 
-**Firmware Version:** `1.5.0` (`TWINSIGNAL_FW_VERSION_MAJOR=1`, `MINOR=5`, `PATCH=0`)
-**Protocol Version:** `3.6` (`TWINSIGNAL_BLE_PROTOCOL_MAJOR=3`, `TWINSIGNAL_BLE_PROTOCOL_MINOR=6`)
+**Firmware Version:** `1.6.0` (`TWINSIGNAL_FW_VERSION_MAJOR=1`, `MINOR=6`, `PATCH=0`)
+**Protocol Version:** `3.7` (`TWINSIGNAL_BLE_PROTOCOL_MAJOR=3`, `TWINSIGNAL_BLE_PROTOCOL_MINOR=7`)
 **Scope:** v3.3 lighting configuration and optional authentication, v3.4 transient hardware preview, v3.5 owner-authorized autonomous sequence engine v2, and v3.6 PulseShift TSAN custom multi-phase animation upload/playback. Protocol major remains 3; v3.1-v3.5 clients retain their existing command behavior.
 
 ---
@@ -17,8 +17,8 @@ Service UUID: `fe13d210-3d4f-4b9d-a21c-92782ecb4000` (characteristic UUIDs share
 | `CONFIG_CMD` | `fe13d215-...` | WRITE | var (<=244 B) | v3 authenticated HMAC frames (and Normal-mode open frames `flags=0x01` for allowlisted basic ops); also carries OTA (`0x60`–`0x64`). |
 | `CONFIG_RESULT` | `fe13d216-...` | READ \| NOTIFY | 20 B | Command ack/status (`TwinSignalConfigResultPacketV2`). |
 | `CONFIG_SNAPSHOT` | `fe13d217-...` | READ | 28 B | Effective runtime configuration (`TwinSignalConfigSnapshotPacket`). |
-| `CAPABILITIES` | `fe13d218-...` | READ | 20 B | Hardware family, `featureMask`, revision, firmware `1.5.0`, OTA flags, `securityFlags`, device counts (`TwinSignalCapabilitiesPacket`). |
-| `DEVICE_IDENTITY` | `fe13d219-...` | READ | 16 B | Reports `productId=0x0002`, `hardwareFamily=0x02`, `protocolMajor=3`, `protocolMinor=6`, `firmware=1.5.0`. |
+| `CAPABILITIES` | `fe13d218-...` | READ | 20 B | Hardware family, `featureMask`, revision, firmware `1.6.0`, OTA flags, `securityFlags`, device counts (`TwinSignalCapabilitiesPacket`). |
+| `DEVICE_IDENTITY` | `fe13d219-...` | READ | 16 B | Reports `productId=0x0002`, `hardwareFamily=0x02`, `protocolMajor=3`, `protocolMinor=7`, `firmware=1.6.0`. |
 | `AUTH_CHALLENGE` | `fe13d21a-...` | READ | 127 B | Per-read single-use server nonce + ephemeral P-256 `serverPub[65]` + salts (`TwinSignalAuthChallengePacket`). |
 | `AUTH_PROOF` | `fe13d21b-...` | WRITE | var | `TOKEN_AUTH` (69 B), `CLAIM_OWNER` (181 B), `PIN_PAIR` (159 B), `CHANGE_PIN` (126 B), `RECOVER_OWNER` (213 B). |
 | `AUTH_STATUS` | `fe13d21c-...` | READ \| NOTIFY | 76 B | Handshake status, `sessionRole`, throttle counters, wrapped `deviceKey` (`TwinSignalAuthStatusPacket`). |
@@ -47,6 +47,8 @@ Clients **must** discover newer characteristics optionally and check `Capabiliti
 - `TS_FEATURE_MASK_V3_5 = 0x0000FFFFu`.
 - `0x00010000` (`TS_FEATURE_CUSTOM_ANIMATION`, v3.6): PulseShift TSAN v1 keyframe/volley custom animation upload (`0x76`–`0x79`) and local multi-phase playback.
 - `TS_FEATURE_MASK_V3_6 = 0x0001FFFFu`.
+- `0x00020000` (`TS_FEATURE_CUSTOM_ANIM_LIBRARY`, v3.7): persistent custom animation library (`0x7A`–`0x81`) and flash readback verification.
+- `TS_FEATURE_MASK_V3_7 = 0x0003FFFFu`.
 
 ### `securityFlags` (`TwinSignalSecurityFlag`)
 - `0x01` (`TS_SECURITY_AUTH_REQUIRED`): Set in **Protected** mode (`authMode == 1`); cleared in **Normal** mode (`authMode == 0`).
@@ -124,6 +126,14 @@ v3 command frame header (9 bytes + payload + 16-byte MAC slot):
 | `0x77` | `TS_OP_CUSTOM_ANIM_DATA` *(v3.6)* | `u16 transferId, u16 chunkIndex, data[1..215]` | **Owner session required** | **Owner session required** |
 | `0x78` | `TS_OP_CUSTOM_ANIM_COMMIT` *(v3.6)* | `u16 transferId` (`2 B`) | **Owner session required** | **Owner session required** |
 | `0x79` | `TS_OP_CUSTOM_ANIM_CANCEL` *(v3.6)* | `0 B` | **Owner session required** | **Owner session required** |
+| `0x7A` | `TS_OP_CUSTOM_ANIM_LIB_CAPACITY` *(v3.7)* | `0 B` | **Owner session required** | **Owner session required** |
+| `0x7B` | `TS_OP_CUSTOM_ANIM_LIB_LIST` *(v3.7)* | `u8 pageIndex` (`1 B`) | **Owner session required** | **Owner session required** |
+| `0x7C` | `TS_OP_CUSTOM_ANIM_LIB_META` *(v3.7)* | `u8 slotIndex, u8 chunkIndex` (`2 B`) | **Owner session required** | **Owner session required** |
+| `0x7D` | `TS_OP_CUSTOM_ANIM_LIB_SAVE` *(v3.7)* | `53 B` stable ID, name, slot, CRC32, flags and epoch | **Owner session required** | **Owner session required** |
+| `0x7E` | `TS_OP_CUSTOM_ANIM_LIB_VERIFY` *(v3.7)* | `u8 slotIndex` (`1 B`) | **Owner session required** | **Owner session required** |
+| `0x7F` | `TS_OP_CUSTOM_ANIM_LIB_SELECT` *(v3.7)* | `u8 slotIndex, u8 action, u8 playbackFlags` (`3 B`) | **Owner session required** | **Owner session required** |
+| `0x80` | `TS_OP_CUSTOM_ANIM_LIB_DELETE` *(v3.7)* | `u8 slotIndex` (`1 B`) | **Owner session required** | **Owner session required** |
+| `0x81` | `TS_OP_CUSTOM_ANIM_LIB_RENAME` *(v3.7)* | `u8 slotIndex, u8 nameLen, 24 B name, u32 epoch` (`30 B`) | **Owner session required** | **Owner session required** |
 
 > Notes:
 > - `0x51` (`TS_OP_RESTART_DEVICE`) requires an authenticated session (`TWINSIGNAL_ALLOW_OPEN_RESTART=0` default) even in Normal mode, preventing unauthenticated BLE peers from rebooting the controller.
@@ -281,3 +291,22 @@ All four commands use authenticated v3 HMAC frames and require an **Owner** sess
 ### Package Format & Safety Layering
 
 Parses the exact 21-byte header + volley table (`N * 4 B`) + keyframe table (`M * 14 B`, `M <= 64`) + 4-byte CRC-32 trailer (`<= 2048 B`) serialized by PulseShift Android `TwinSignalAnimationPackageSerializer`. Executes RAM-only with zero heap allocations during playback and clears on reboot. Safety priority remains strict: `Brake > Indicator/Hazard > Startup/Preview > Custom Animation > Tail`. When brake, indicator, hazard, startup, or hardware preview activates, decorative animation is suppressed immediately and resumes cleanly from its paused timestamp once cleared.
+
+---
+
+## 8. Permanent Custom Animation Library (Protocol v3.7)
+
+Protocol v3.7 adds `TS_FEATURE_CUSTOM_ANIM_LIBRARY` (`0x00020000u`) and requires `TS_FEATURE_CUSTOM_ANIMATION` (`0x00010000u`) plus protocol minor `>= 7`.
+
+All library opcodes require an authenticated Owner session:
+
+- `0x7A` `LIB_CAPACITY`, `0 B`: returns store version, readiness, total/used/corrupt slots, selected slot, playback flags, and maximum package size.
+- `0x7B` `LIB_LIST`, `1 B pageIndex`: returns list totals, selected slot, corrupt count, and 16-bit occupied/corrupt masks.
+- `0x7C` `LIB_META`, `2 B slotIndex + chunkIndex`: returns seven 8-byte metadata chunks containing flags, package length, CRC32, stable 16-byte animation ID, 24-byte name, and timestamps.
+- `0x7D` `LIB_SAVE`, `53 B`: persists staged or active RAM TSAN data to flash, with stable ID, slot hint, activation/loop/boot flags, expected CRC32, and epoch timestamp.
+- `0x7E` `LIB_VERIFY`, `1 B slotIndex`: performs flash record CRC and TSAN readback validation.
+- `0x7F` `LIB_SELECT`, `3 B`: stop, play once, play loop, or persist selection only.
+- `0x80` `LIB_DELETE`, `1 B`: crash-safe tombstone delete.
+- `0x81` `LIB_RENAME`, `30 B`: slot, UTF-8 name length, 24-byte name buffer, and update epoch.
+
+The controller library uses the reserved SPIFFS partition, alternating A/B sectors, monotonic sequences, record CRC32, TSAN CRC32, and readback verification. It does not modify NVS or OTA partitions. The maximum logical slot count is derived from partition sector capacity and capped at 16 slots. The default 1.375 MiB SPIFFS partition provides 344 sectors: 2 control sectors plus up to 171 slot pairs, so the firmware reports no more than 16 usable library slots.

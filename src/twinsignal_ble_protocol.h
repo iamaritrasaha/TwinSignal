@@ -6,11 +6,11 @@
 #include <stddef.h>
 
 #define TWINSIGNAL_FW_VERSION_MAJOR 1
-#define TWINSIGNAL_FW_VERSION_MINOR 5
+#define TWINSIGNAL_FW_VERSION_MINOR 6
 #define TWINSIGNAL_FW_VERSION_PATCH 0
 
 #define TWINSIGNAL_BLE_PROTOCOL_MAJOR 3
-#define TWINSIGNAL_BLE_PROTOCOL_MINOR 6
+#define TWINSIGNAL_BLE_PROTOCOL_MINOR 7
 
 #define TWINSIGNAL_PRODUCT_ID       0x0002
 #define TWINSIGNAL_HARDWARE_FAMILY  0x02 // ESP32-C3
@@ -118,7 +118,9 @@ enum TwinSignalFeatureMask : uint32_t {
   TS_FEATURE_AUTONOMOUS_ANIMATION = 0x00008000u,
   TS_FEATURE_MASK_V3_5        = TS_FEATURE_MASK_V3_4 | TS_FEATURE_AUTONOMOUS_ANIMATION,
   TS_FEATURE_CUSTOM_ANIMATION = 0x00010000u,
-  TS_FEATURE_MASK_V3_6        = TS_FEATURE_MASK_V3_5 | TS_FEATURE_CUSTOM_ANIMATION
+  TS_FEATURE_MASK_V3_6        = TS_FEATURE_MASK_V3_5 | TS_FEATURE_CUSTOM_ANIMATION,
+  TS_FEATURE_CUSTOM_ANIM_LIBRARY = 0x00020000u,
+  TS_FEATURE_MASK_V3_7        = TS_FEATURE_MASK_V3_6 | TS_FEATURE_CUSTOM_ANIM_LIBRARY
 };
 
 enum TwinSignalCommandHeaderFlag : uint8_t {
@@ -261,8 +263,28 @@ enum TwinSignalConfigOpcode : uint8_t {
   TS_OP_CUSTOM_ANIM_BEGIN    = 0x76, // v3.6: 6B (transferId:u16, totalLength:u16, chunkBytes:u16)
   TS_OP_CUSTOM_ANIM_DATA     = 0x77, // v3.6: 4B + data (transferId:u16, chunkIndex:u16, data[1..215])
   TS_OP_CUSTOM_ANIM_COMMIT   = 0x78, // v3.6: 2B (transferId:u16)
-  TS_OP_CUSTOM_ANIM_CANCEL   = 0x79  // v3.6: 0B (abort staging transfer)
+  TS_OP_CUSTOM_ANIM_CANCEL   = 0x79, // v3.6: 0B (abort staging transfer)
+  TS_OP_CUSTOM_ANIM_LIB_CAPACITY = 0x7A, // v3.7: 0B -> capacity & active state
+  TS_OP_CUSTOM_ANIM_LIB_LIST     = 0x7B, // v3.7: 1B (pageIndex) -> occupied/corrupt bitmasks
+  TS_OP_CUSTOM_ANIM_LIB_META     = 0x7C, // v3.7: 2B (slotIndex, chunkIndex) -> 8B slot metadata chunk
+  TS_OP_CUSTOM_ANIM_LIB_SAVE     = 0x7D, // v3.7: 53B -> persist staged or active RAM package to flash
+  TS_OP_CUSTOM_ANIM_LIB_VERIFY   = 0x7E, // v3.7: 1B (slotIndex) -> readback CRC & TSAN verify
+  TS_OP_CUSTOM_ANIM_LIB_SELECT   = 0x7F, // v3.7: 3B (slotIndex, action, playbackFlags) -> play/loop/stop/persist
+  TS_OP_CUSTOM_ANIM_LIB_DELETE   = 0x80, // v3.7: 1B (slotIndex) -> crash-safe tombstone delete
+  TS_OP_CUSTOM_ANIM_LIB_RENAME   = 0x81  // v3.7: 30B (slotIndex, nameLen, name[24], updatedEpochSec)
 };
+
+enum TwinSignalCustomAnimLibAction : uint8_t {
+  TS_CUSTOM_ANIM_ACTION_STOP                = 0,
+  TS_CUSTOM_ANIM_ACTION_PLAY_ONCE           = 1,
+  TS_CUSTOM_ANIM_ACTION_PLAY_LOOP           = 2,
+  TS_CUSTOM_ANIM_ACTION_SELECT_PERSIST_ONLY = 3
+};
+
+// Mandatory Pass activation truth rule: active ONLY when all three inputs are active.
+inline constexpr bool twinsignalIsPassActive(bool leftIndicator, bool rightIndicator, bool brake) {
+  return leftIndicator && rightIndicator && brake;
+}
 
 // OTA writes, animation changes, and security management require an OWNER
 // session. OTA_ABORT and animation status remain available to authorized
@@ -282,6 +304,14 @@ inline bool twinsignalOpRequiresOwnerSession(uint8_t opcode) {
     case TS_OP_CUSTOM_ANIM_DATA:
     case TS_OP_CUSTOM_ANIM_COMMIT:
     case TS_OP_CUSTOM_ANIM_CANCEL:
+    case TS_OP_CUSTOM_ANIM_LIB_CAPACITY:
+    case TS_OP_CUSTOM_ANIM_LIB_LIST:
+    case TS_OP_CUSTOM_ANIM_LIB_META:
+    case TS_OP_CUSTOM_ANIM_LIB_SAVE:
+    case TS_OP_CUSTOM_ANIM_LIB_VERIFY:
+    case TS_OP_CUSTOM_ANIM_LIB_SELECT:
+    case TS_OP_CUSTOM_ANIM_LIB_DELETE:
+    case TS_OP_CUSTOM_ANIM_LIB_RENAME:
       return true;
     default:
       return false;
@@ -677,7 +707,7 @@ struct TwinSignalDeviceIdentityPacket {
   uint16_t productId;             // 0x0002 = TwinSignal
   uint8_t  hardwareFamily;        // 0x02 = ESP32-C3
   uint8_t  protocolMajor;         // 3
-  uint8_t  protocolMinor;         // 3.5 (TWINSIGNAL_BLE_PROTOCOL_MINOR)
+  uint8_t  protocolMinor;         // TWINSIGNAL_BLE_PROTOCOL_MINOR
   uint8_t  firmwareMajor;
   uint8_t  firmwareMinor;
   uint8_t  firmwarePatch;
@@ -830,6 +860,43 @@ struct TwinSignalCustomAnimCommitPayload {
   uint16_t transferId;
 };
 
+struct TwinSignalCustomAnimLibListPayload {
+  uint8_t pageIndex;
+};
+
+struct TwinSignalCustomAnimLibMetaPayload {
+  uint8_t slotIndex;
+  uint8_t chunkIndex;
+};
+
+struct TwinSignalCustomAnimLibSavePayload {
+  uint16_t transferId;
+  uint8_t  slotHint;
+  uint8_t  flags;
+  uint32_t expectedCrc32;
+  uint32_t updatedEpochSec;
+  uint8_t  animId[16];
+  uint8_t  nameLen;
+  uint8_t  name[24];
+};
+
+struct TwinSignalCustomAnimLibSlotPayload {
+  uint8_t slotIndex;
+};
+
+struct TwinSignalCustomAnimLibSelectPayload {
+  uint8_t slotIndex;
+  uint8_t action;
+  uint8_t playbackFlags;
+};
+
+struct TwinSignalCustomAnimLibRenamePayload {
+  uint8_t  slotIndex;
+  uint8_t  nameLen;
+  uint8_t  name[24];
+  uint32_t updatedEpochSec;
+};
+
 #pragma pack(pop)
 
 static_assert(sizeof(TwinSignalLiveStatePacket) == 20, "TwinSignalLiveStatePacket must be 20 bytes");
@@ -868,6 +935,12 @@ static_assert(sizeof(TwinSignalOtaDataHeader) == 2, "TwinSignalOtaDataHeader mus
 static_assert(sizeof(TwinSignalCustomAnimBeginPayload) == 6, "TwinSignalCustomAnimBeginPayload must be 6 bytes");
 static_assert(sizeof(TwinSignalCustomAnimDataHeader) == 4, "TwinSignalCustomAnimDataHeader must be 4 bytes");
 static_assert(sizeof(TwinSignalCustomAnimCommitPayload) == 2, "TwinSignalCustomAnimCommitPayload must be 2 bytes");
+static_assert(sizeof(TwinSignalCustomAnimLibListPayload) == 1, "TwinSignalCustomAnimLibListPayload must be 1 byte");
+static_assert(sizeof(TwinSignalCustomAnimLibMetaPayload) == 2, "TwinSignalCustomAnimLibMetaPayload must be 2 bytes");
+static_assert(sizeof(TwinSignalCustomAnimLibSavePayload) == 53, "TwinSignalCustomAnimLibSavePayload must be 53 bytes");
+static_assert(sizeof(TwinSignalCustomAnimLibSlotPayload) == 1, "TwinSignalCustomAnimLibSlotPayload must be 1 byte");
+static_assert(sizeof(TwinSignalCustomAnimLibSelectPayload) == 3, "TwinSignalCustomAnimLibSelectPayload must be 3 bytes");
+static_assert(sizeof(TwinSignalCustomAnimLibRenamePayload) == 30, "TwinSignalCustomAnimLibRenamePayload must be 30 bytes");
 
 // Shared telemetry packet encoders used by both ESP32-C3 BLE transport and host tests.
 inline TwinSignalLiveStatePacket twinsignalEncodeLiveStatePacket(

@@ -5,6 +5,7 @@
 
 #include "twinsignal_ble_internal.h"
 #include "twinsignal_custom_animation.h"
+#include "twinsignal_custom_anim_store.h"
 #include <esp_system.h>
 #include <stdio.h>
 #include <string.h>
@@ -51,6 +52,11 @@ TwinSignalAnimation::SequenceEngine s_animationEngine;
 TwinSignalAnimation::UploadTransfer s_animationTransfer;
 TwinSignalCustomAnimation::CustomAnimationEngine s_customAnimEngine;
 TwinSignalCustomAnimation::CustomUploadTransfer s_customAnimTransfer;
+TwinSignalCustomAnimation::EspPartitionFlashBackend s_customAnimFlash;
+TwinSignalCustomAnimation::CustomAnimationStore s_customAnimStore;
+uint8_t s_customAnimLibPayload[8]{};
+bool s_hasCustomAnimLibPayload = false;
+uint8_t s_customAnimLibScratch[TwinSignalCustomAnimation::MAX_PACKAGE_BYTES]{};
 uint8_t s_animationLastError = 0u;
 uint32_t s_lastAnimationStatusMs = 0u;
 
@@ -236,6 +242,13 @@ void sendCommandResult(uint8_t opcode, uint32_t counter, uint8_t status, uint32_
     payload[3] = s_customAnimEngine.currentPhaseIndex(nowMs);
     TwinSignalAnimation::writeU32(payload + 4u, s_customAnimEngine.crc32());
     sendResult(opcode, counter, status, rev, payload, sizeof(payload));
+  } else if (opcode >= TS_OP_CUSTOM_ANIM_LIB_CAPACITY && opcode <= TS_OP_CUSTOM_ANIM_LIB_RENAME) {
+    if (status != TS_STATUS_UNAUTHORIZED && s_hasCustomAnimLibPayload) {
+      sendResult(opcode, counter, status, rev, s_customAnimLibPayload, sizeof(s_customAnimLibPayload));
+    } else {
+      sendResult(opcode, counter, status, rev);
+    }
+    s_hasCustomAnimLibPayload = false;
   } else {
     sendResult(opcode, counter, status, rev);
   }
@@ -436,8 +449,332 @@ uint8_t handleAnimationCommand(
   return status;
 }
 
+uint8_t storeResultStatus(TwinSignalCustomAnimation::StoreResult result) {
+  using TwinSignalCustomAnimation::StoreResult;
+  switch (result) {
+    case StoreResult::Ok: return TS_STATUS_OK;
+    case StoreResult::InvalidParam:
+    case StoreResult::InvalidPackage:
+    case StoreResult::DuplicateId:
+      return TS_STATUS_INVALID_PARAM;
+    case StoreResult::ChecksumMismatch:
+      return TS_STATUS_CHECKSUM;
+    case StoreResult::NotFound:
+      return TS_STATUS_INVALID_STATE;
+    case StoreResult::Unavailable:
+    case StoreResult::StorageFull:
+    case StoreResult::CorruptRecord:
+    case StoreResult::StorageError:
+      return TS_STATUS_STORAGE_ERROR;
+  }
+  return TS_STATUS_STORAGE_ERROR;
+}
+
 bool isCustomAnimationCommand(uint8_t opcode) {
-  return opcode >= TS_OP_CUSTOM_ANIM_BEGIN && opcode <= TS_OP_CUSTOM_ANIM_CANCEL;
+  return opcode >= TS_OP_CUSTOM_ANIM_BEGIN && opcode <= TS_OP_CUSTOM_ANIM_LIB_RENAME;
+}
+
+uint8_t handleCustomAnimationLibCommand(
+    uint8_t opcode,
+    const uint8_t* payload,
+    uint16_t plen,
+    CommandContext& ctx
+) {
+  using namespace TwinSignalCustomAnimation;
+  memset(s_customAnimLibPayload, 0, sizeof(s_customAnimLibPayload));
+  s_hasCustomAnimLibPayload = false;
+
+  switch (opcode) {
+    case TS_OP_CUSTOM_ANIM_LIB_CAPACITY: {
+      if (plen != 0u) return TS_STATUS_INVALID_PARAM;
+      const uint8_t pbFlags =
+          (s_customAnimEngine.state() == PlaybackState::Running ? LIB_PLAYBACK_FLAG_PLAYING : 0u) |
+          (s_customAnimEngine.loop() ? LIB_PLAYBACK_FLAG_LOOP : 0u) |
+          (s_customAnimStore.autoPlayOnBoot() ? LIB_PLAYBACK_FLAG_BOOT_RESTORE : 0u) |
+          (s_customAnimEngine.state() == PlaybackState::Completed ? LIB_PLAYBACK_FLAG_COMPLETED : 0u);
+      s_customAnimLibPayload[0] = 1u;
+      s_customAnimLibPayload[1] = s_customAnimStore.isReady() ? 1u : 0u;
+      s_customAnimLibPayload[2] = s_customAnimStore.totalSlots();
+      s_customAnimLibPayload[3] = s_customAnimStore.usedSlots();
+      s_customAnimLibPayload[4] = s_customAnimStore.selectedSlot();
+      s_customAnimLibPayload[5] = pbFlags;
+      s_customAnimLibPayload[6] = static_cast<uint8_t>(MAX_PACKAGE_BYTES / 16u);
+      s_customAnimLibPayload[7] = s_customAnimStore.corruptSlots();
+      s_hasCustomAnimLibPayload = true;
+      return TS_STATUS_OK;
+    }
+
+    case TS_OP_CUSTOM_ANIM_LIB_LIST: {
+      if (plen != sizeof(TwinSignalCustomAnimLibListPayload)) return TS_STATUS_INVALID_PARAM;
+      if (!s_customAnimStore.isReady()) return TS_STATUS_STORAGE_ERROR;
+      if (payload[0] != 0u) return TS_STATUS_INVALID_PARAM;
+      s_customAnimLibPayload[0] = s_customAnimStore.totalSlots();
+      s_customAnimLibPayload[1] = s_customAnimStore.usedSlots();
+      s_customAnimLibPayload[2] = s_customAnimStore.selectedSlot();
+      s_customAnimLibPayload[3] = s_customAnimStore.corruptSlots();
+      TwinSignalAnimation::writeU16(s_customAnimLibPayload + 4u, s_customAnimStore.occupiedMask());
+      TwinSignalAnimation::writeU16(s_customAnimLibPayload + 6u, s_customAnimStore.corruptMask());
+      s_hasCustomAnimLibPayload = true;
+      return TS_STATUS_OK;
+    }
+
+    case TS_OP_CUSTOM_ANIM_LIB_META: {
+      if (plen != sizeof(TwinSignalCustomAnimLibMetaPayload)) return TS_STATUS_INVALID_PARAM;
+      if (!s_customAnimStore.isReady()) return TS_STATUS_STORAGE_ERROR;
+      const uint8_t slotIdx = payload[0];
+      const uint8_t chunkIdx = payload[1];
+      const SlotMetadata* meta = s_customAnimStore.slot(slotIdx);
+      if (meta == nullptr || chunkIdx > 6u) return TS_STATUS_INVALID_PARAM;
+      if (chunkIdx == 0u) {
+        const uint8_t flags =
+            (meta->occupied ? 0x01u : 0x00u) |
+            (meta->loop ? 0x02u : 0x00u) |
+            (s_customAnimStore.selectedSlot() == slotIdx ? 0x04u : 0x00u) |
+            (meta->corrupt ? 0x08u : 0x00u) |
+            static_cast<uint8_t>((meta->schemaVersion & 0x0Fu) << 4u);
+        s_customAnimLibPayload[0] = slotIdx;
+        s_customAnimLibPayload[1] = flags;
+        TwinSignalAnimation::writeU16(s_customAnimLibPayload + 2u, meta->pkgLength);
+        TwinSignalAnimation::writeU32(s_customAnimLibPayload + 4u, meta->pkgCrc32);
+      } else if (chunkIdx == 1u) {
+        memcpy(s_customAnimLibPayload, meta->animId, 8u);
+      } else if (chunkIdx == 2u) {
+        memcpy(s_customAnimLibPayload, meta->animId + 8u, 8u);
+      } else if (chunkIdx == 3u) {
+        memcpy(s_customAnimLibPayload, meta->name, 8u);
+      } else if (chunkIdx == 4u) {
+        memcpy(s_customAnimLibPayload, meta->name + 8u, 8u);
+      } else if (chunkIdx == 5u) {
+        memcpy(s_customAnimLibPayload, meta->name + 16u, 8u);
+      } else {
+        s_customAnimLibPayload[0] = meta->nameLen;
+        s_customAnimLibPayload[1] = meta->presetCode;
+        TwinSignalAnimation::writeU16(s_customAnimLibPayload + 2u, meta->totalDurationMs);
+        TwinSignalAnimation::writeU32(s_customAnimLibPayload + 4u, meta->updatedEpochSec);
+      }
+      s_hasCustomAnimLibPayload = true;
+      return TS_STATUS_OK;
+    }
+
+    case TS_OP_CUSTOM_ANIM_LIB_SAVE: {
+      if (plen != sizeof(TwinSignalCustomAnimLibSavePayload)) return TS_STATUS_INVALID_PARAM;
+      if (!s_customAnimStore.isReady()) return TS_STATUS_STORAGE_ERROR;
+      TwinSignalCustomAnimLibSavePayload req{};
+      memcpy(&req, payload, sizeof(req));
+      if (req.nameLen == 0u || req.nameLen > LIB_NAME_MAX_BYTES) {
+        return TS_STATUS_INVALID_PARAM;
+      }
+
+      const uint8_t* srcBytes = nullptr;
+      uint16_t srcLen = 0u;
+      if (req.transferId != 0u) {
+        if (!s_customAnimTransfer.active()) return TS_STATUS_INVALID_STATE;
+        if (req.transferId != s_customAnimTransfer.transferId()) return TS_STATUS_INVALID_PARAM;
+        if (!s_customAnimTransfer.isCompleteFor(req.transferId)) return TS_STATUS_INCOMPLETE;
+        srcBytes = s_customAnimTransfer.stagedBytes();
+        srcLen = s_customAnimTransfer.stagedLength();
+      } else {
+        srcBytes = s_customAnimEngine.activeRawBytes();
+        srcLen = static_cast<uint16_t>(s_customAnimEngine.activeRawLength());
+        if (srcBytes == nullptr || srcLen < MIN_PACKAGE_BYTES) {
+          return TS_STATUS_INVALID_STATE;
+        }
+      }
+
+      Package checkPkg{};
+      const Result parseRes = parsePackage(srcBytes, srcLen, checkPkg);
+      if (parseRes != Result::Ok) {
+        if (req.transferId != 0u) s_customAnimTransfer.finish();
+        return animationResultStatus(parseRes);
+      }
+      if (req.expectedCrc32 != 0u && checkPkg.crc32 != req.expectedCrc32) {
+        if (req.transferId != 0u) s_customAnimTransfer.finish();
+        return TS_STATUS_CHECKSUM;
+      }
+
+      const bool activateAfterSave = (req.flags & 0x01u) != 0u;
+      const bool loop = (req.flags & 0x02u) != 0u;
+      const bool autoPlayOnBoot = (req.flags & 0x04u) != 0u;
+
+      SaveOutcome outcome{};
+      const StoreResult saveRes = s_customAnimStore.saveAnimation(
+          req.animId,
+          req.name,
+          req.nameLen,
+          srcBytes,
+          srcLen,
+          req.slotHint,
+          loop,
+          req.updatedEpochSec,
+          outcome);
+      if (saveRes != StoreResult::Ok) {
+        if (saveRes == StoreResult::ChecksumMismatch || saveRes == StoreResult::InvalidPackage) {
+          if (req.transferId != 0u) s_customAnimTransfer.finish();
+        }
+        return storeResultStatus(saveRes);
+      }
+
+      bool activated = false;
+      if (activateAfterSave) {
+        const bool suppress = !TwinSignalAnimation::canRenderDecorative(
+            ctx.brakeActive,
+            ctx.leftActive,
+            ctx.rightActive,
+            false,
+            s_previewSession.state != TS_PREVIEW_INACTIVE);
+        if (s_customAnimEngine.commitAndActivate(srcBytes, srcLen, ctx.nowMs, suppress, loop) ==
+            Result::Ok) {
+          s_animationEngine.stop(ctx.nowMs);
+          activated = true;
+        }
+      }
+      if (autoPlayOnBoot) {
+        const uint8_t pbFlags = static_cast<uint8_t>(
+            (loop ? LIB_PLAYBACK_FLAG_LOOP : 0u) | LIB_PLAYBACK_FLAG_BOOT_RESTORE);
+        if (s_customAnimStore.setSelected(outcome.slotIndex, pbFlags) != StoreResult::Ok) {
+          if (req.transferId != 0u) s_customAnimTransfer.finish();
+          return TS_STATUS_STORAGE_ERROR;
+        }
+      }
+      if (req.transferId != 0u) {
+        s_customAnimTransfer.finish();
+      }
+
+      s_customAnimLibPayload[0] = outcome.slotIndex;
+      s_customAnimLibPayload[1] = static_cast<uint8_t>(
+          0x01u |
+          (outcome.readbackVerified ? 0x02u : 0x00u) |
+          (activated ? 0x04u : 0x00u) |
+          (outcome.skippedIdentical ? 0x08u : 0x00u));
+      TwinSignalAnimation::writeU16(s_customAnimLibPayload + 2u, outcome.pkgLength);
+      TwinSignalAnimation::writeU32(s_customAnimLibPayload + 4u, outcome.pkgCrc32);
+      s_hasCustomAnimLibPayload = true;
+      return TS_STATUS_OK;
+    }
+
+    case TS_OP_CUSTOM_ANIM_LIB_VERIFY: {
+      if (plen != sizeof(TwinSignalCustomAnimLibSlotPayload)) return TS_STATUS_INVALID_PARAM;
+      if (!s_customAnimStore.isReady()) return TS_STATUS_STORAGE_ERROR;
+      const uint8_t slotIdx = payload[0];
+      if (slotIdx >= s_customAnimStore.totalSlots()) return TS_STATUS_INVALID_PARAM;
+      VerifyOutcome v{};
+      const StoreResult res = s_customAnimStore.verifySlot(slotIdx, v);
+      const bool matchesRam = v.tsanParseOk && s_customAnimEngine.loaded() &&
+                              s_customAnimEngine.crc32() == v.pkgCrc32;
+      s_customAnimLibPayload[0] = slotIdx;
+      s_customAnimLibPayload[1] = static_cast<uint8_t>(
+          (v.occupied ? 0x01u : 0x00u) |
+          (v.recordCrcOk ? 0x02u : 0x00u) |
+          (v.tsanParseOk ? 0x04u : 0x00u) |
+          (matchesRam ? 0x08u : 0x00u));
+      TwinSignalAnimation::writeU16(s_customAnimLibPayload + 2u, v.pkgLength);
+      TwinSignalAnimation::writeU32(s_customAnimLibPayload + 4u, v.pkgCrc32);
+      s_hasCustomAnimLibPayload = true;
+      return storeResultStatus(res);
+    }
+
+    case TS_OP_CUSTOM_ANIM_LIB_SELECT: {
+      if (plen != sizeof(TwinSignalCustomAnimLibSelectPayload)) return TS_STATUS_INVALID_PARAM;
+      if (!s_customAnimStore.isReady()) return TS_STATUS_STORAGE_ERROR;
+      TwinSignalCustomAnimLibSelectPayload req{};
+      memcpy(&req, payload, sizeof(req));
+      const bool persist = (req.playbackFlags & LIB_PLAYBACK_FLAG_BOOT_RESTORE) != 0u;
+      if (req.action == TS_CUSTOM_ANIM_ACTION_STOP) {
+        s_customAnimEngine.stop(ctx.nowMs);
+        if (req.slotIndex == 0xFFu || persist) {
+          s_customAnimStore.setSelected(0xFFu, 0u);
+        }
+      } else if (req.action == TS_CUSTOM_ANIM_ACTION_PLAY_ONCE ||
+                 req.action == TS_CUSTOM_ANIM_ACTION_PLAY_LOOP) {
+        uint16_t pkgLen = 0u;
+        const StoreResult readRes = s_customAnimStore.readPackage(
+            req.slotIndex, s_customAnimLibScratch, sizeof(s_customAnimLibScratch), pkgLen);
+        if (readRes != StoreResult::Ok) return storeResultStatus(readRes);
+        const bool loop = (req.action == TS_CUSTOM_ANIM_ACTION_PLAY_LOOP);
+        const bool suppress = !TwinSignalAnimation::canRenderDecorative(
+            ctx.brakeActive,
+            ctx.leftActive,
+            ctx.rightActive,
+            false,
+            s_previewSession.state != TS_PREVIEW_INACTIVE);
+        const Result actRes = s_customAnimEngine.commitAndActivate(
+            s_customAnimLibScratch, pkgLen, ctx.nowMs, suppress, loop);
+        if (actRes != Result::Ok) return animationResultStatus(actRes);
+        s_animationEngine.stop(ctx.nowMs);
+        if (persist) {
+          const uint8_t pb = static_cast<uint8_t>(
+              (loop ? LIB_PLAYBACK_FLAG_LOOP : 0u) | LIB_PLAYBACK_FLAG_BOOT_RESTORE);
+          if (s_customAnimStore.setSelected(req.slotIndex, pb) != StoreResult::Ok) {
+            return TS_STATUS_STORAGE_ERROR;
+          }
+        }
+      } else if (req.action == TS_CUSTOM_ANIM_ACTION_SELECT_PERSIST_ONLY) {
+        if (req.slotIndex != 0xFFu) {
+          VerifyOutcome v{};
+          const StoreResult vr = s_customAnimStore.verifySlot(req.slotIndex, v);
+          if (vr != StoreResult::Ok || !v.occupied || !v.tsanParseOk) {
+            return (vr == StoreResult::Ok) ? TS_STATUS_INVALID_STATE : storeResultStatus(vr);
+          }
+        }
+        const StoreResult selRes = s_customAnimStore.setSelected(req.slotIndex, req.playbackFlags);
+        if (selRes != StoreResult::Ok) return storeResultStatus(selRes);
+      } else {
+        return TS_STATUS_INVALID_PARAM;
+      }
+
+      s_customAnimLibPayload[0] = static_cast<uint8_t>(s_customAnimEngine.state());
+      s_customAnimLibPayload[1] = s_customAnimEngine.presetCode();
+      s_customAnimLibPayload[2] = s_customAnimStore.selectedSlot();
+      s_customAnimLibPayload[3] = static_cast<uint8_t>(
+          (s_customAnimEngine.loop() ? LIB_PLAYBACK_FLAG_LOOP : 0u) |
+          (s_customAnimStore.autoPlayOnBoot() ? LIB_PLAYBACK_FLAG_BOOT_RESTORE : 0u) |
+          (s_customAnimTransfer.active() ? 0x04u : 0x00u));
+      TwinSignalAnimation::writeU32(s_customAnimLibPayload + 4u, s_customAnimEngine.crc32());
+      s_hasCustomAnimLibPayload = true;
+      return TS_STATUS_OK;
+    }
+
+    case TS_OP_CUSTOM_ANIM_LIB_DELETE: {
+      if (plen != sizeof(TwinSignalCustomAnimLibSlotPayload)) return TS_STATUS_INVALID_PARAM;
+      if (!s_customAnimStore.isReady()) return TS_STATUS_STORAGE_ERROR;
+      const uint8_t slotIdx = payload[0];
+      bool deleted = false;
+      uint32_t prevCrc = 0u;
+      const StoreResult delRes = s_customAnimStore.deleteSlot(slotIdx, deleted, prevCrc);
+      if (delRes != StoreResult::Ok) return storeResultStatus(delRes);
+      if (deleted && prevCrc != 0u && s_customAnimEngine.loaded() &&
+          s_customAnimEngine.crc32() == prevCrc) {
+        s_customAnimEngine.stop(ctx.nowMs);
+      }
+      s_customAnimLibPayload[0] = slotIdx;
+      s_customAnimLibPayload[1] = deleted ? 1u : 0u;
+      s_customAnimLibPayload[2] = s_customAnimStore.usedSlots();
+      s_customAnimLibPayload[3] = s_customAnimStore.selectedSlot();
+      TwinSignalAnimation::writeU32(s_customAnimLibPayload + 4u, prevCrc);
+      s_hasCustomAnimLibPayload = true;
+      return TS_STATUS_OK;
+    }
+
+    case TS_OP_CUSTOM_ANIM_LIB_RENAME: {
+      if (plen != sizeof(TwinSignalCustomAnimLibRenamePayload)) return TS_STATUS_INVALID_PARAM;
+      if (!s_customAnimStore.isReady()) return TS_STATUS_STORAGE_ERROR;
+      TwinSignalCustomAnimLibRenamePayload req{};
+      memcpy(&req, payload, sizeof(req));
+      const StoreResult renRes = s_customAnimStore.renameSlot(
+          req.slotIndex, req.name, req.nameLen, req.updatedEpochSec);
+      if (renRes != StoreResult::Ok) return storeResultStatus(renRes);
+      const SlotMetadata* meta = s_customAnimStore.slot(req.slotIndex);
+      s_customAnimLibPayload[0] = req.slotIndex;
+      s_customAnimLibPayload[1] = meta ? meta->nameLen : 0u;
+      TwinSignalAnimation::writeU16(s_customAnimLibPayload + 2u, meta ? meta->pkgLength : 0u);
+      TwinSignalAnimation::writeU32(s_customAnimLibPayload + 4u, meta ? meta->pkgCrc32 : 0u);
+      s_hasCustomAnimLibPayload = true;
+      return TS_STATUS_OK;
+    }
+
+    default:
+      return TS_STATUS_UNSUPPORTED;
+  }
 }
 
 uint8_t handleCustomAnimationCommand(
@@ -448,6 +785,11 @@ uint8_t handleCustomAnimationCommand(
 ) {
   if (!ctx.isOwnerSession) {
     return TS_STATUS_UNAUTHORIZED;
+  }
+  if (opcode >= TS_OP_CUSTOM_ANIM_LIB_CAPACITY && opcode <= TS_OP_CUSTOM_ANIM_LIB_RENAME) {
+    const uint8_t status = handleCustomAnimationLibCommand(opcode, payload, plen, ctx);
+    s_animationLastError = (status == TS_STATUS_OK) ? 0u : status;
+    return status;
   }
 
   TwinSignalAnimation::Result result = TwinSignalAnimation::Result::Ok;
@@ -824,7 +1166,7 @@ void publishSnapshotAndCaps(const TwinSignalRuntimeConfig& cfg) {
     TwinSignalCapabilitiesPacket caps{};
     caps.version = TWINSIGNAL_BLE_PROTOCOL_MAJOR;
     caps.hardwareFamily = TWINSIGNAL_HARDWARE_FAMILY;
-    caps.featureMask = TS_FEATURE_MASK_V3_6;
+    caps.featureMask = TS_FEATURE_MASK_V3_7;
     caps.configRevision = cfg.configRevision;
     caps.firmwareMajor = TWINSIGNAL_FW_VERSION_MAJOR;
     caps.firmwareMinor = TWINSIGNAL_FW_VERSION_MINOR;
@@ -862,6 +1204,23 @@ void begin(TwinSignalRuntimeConfig& cfg, ConfigApplyFn onConfigApplied, bool bra
   }
 
   initAuthState(millis());
+
+  if (s_customAnimFlash.init() && s_customAnimStore.init(&s_customAnimFlash)) {
+    const uint8_t sel = s_customAnimStore.selectedSlot();
+    if (sel < s_customAnimStore.totalSlots() && s_customAnimStore.autoPlayOnBoot()) {
+      uint16_t pkgLen = 0u;
+      if (s_customAnimStore.readPackage(
+              sel, s_customAnimLibScratch, sizeof(s_customAnimLibScratch), pkgLen) ==
+          TwinSignalCustomAnimation::StoreResult::Ok) {
+        s_customAnimEngine.commitAndActivate(
+            s_customAnimLibScratch,
+            pkgLen,
+            millis(),
+            true,
+            s_customAnimStore.selectedLoop());
+      }
+    }
+  }
 
   if (!NimBLEDevice::init(TWINSIGNAL_BLE_DEVICE_NAME)) return;
   NimBLEDevice::setMTU(512);

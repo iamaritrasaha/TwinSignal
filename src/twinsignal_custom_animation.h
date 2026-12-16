@@ -260,15 +260,24 @@ class CustomAnimationEngine {
  public:
   CustomAnimationEngine() = default;
 
-  Result commitAndActivate(const uint8_t* bytes, size_t length, uint32_t nowMs, bool suppressOutput) {
+  Result commitAndActivate(
+      const uint8_t* bytes,
+      size_t length,
+      uint32_t nowMs,
+      bool suppressOutput,
+      bool loop = false
+  ) {
     const uint8_t next = static_cast<uint8_t>(activeIndex_ ^ 1u);
     const Result res = parsePackage(bytes, length, packages_[next]);
     if (res != Result::Ok) {
       lastResult_ = res;
       return res;
     }
+    memcpy(activeRaw_, bytes, length);
+    activeRawLen_ = length;
     activeIndex_ = next;
     loaded_ = true;
+    loop_ = loop;
     state_ = PlaybackState::Running;
     playbackStartMs_ = nowMs;
     suppressed_ = suppressOutput;
@@ -277,6 +286,23 @@ class CustomAnimationEngine {
     lastResult_ = Result::Ok;
     return Result::Ok;
   }
+
+  bool restart(uint32_t nowMs, bool suppressOutput, bool loop) {
+    if (!loaded_) return false;
+    loop_ = loop;
+    state_ = PlaybackState::Running;
+    playbackStartMs_ = nowMs;
+    suppressed_ = suppressOutput;
+    suppressedSinceMs_ = nowMs;
+    lastElapsedMs_ = 0u;
+    lastResult_ = Result::Ok;
+    return true;
+  }
+
+  void setLoop(bool loop) { loop_ = loop; }
+  bool loop() const { return loop_; }
+  const uint8_t* activeRawBytes() const { return activeRawLen_ > 0u ? activeRaw_ : nullptr; }
+  size_t activeRawLength() const { return activeRawLen_; }
 
   void stop(uint32_t nowMs) {
     if (state_ == PlaybackState::Running) {
@@ -295,6 +321,9 @@ class CustomAnimationEngine {
       return;
     }
     const Package& pkg = packages_[activeIndex_];
+    if (loop_) {
+      return;
+    }
     const uint32_t t = timelineMs(nowMs);
     if (t >= pkg.totalDurationMs) {
       lastElapsedMs_ = pkg.totalDurationMs;
@@ -342,6 +371,9 @@ class CustomAnimationEngine {
     const uint32_t effectiveNow = suppressed_ ? suppressedSinceMs_ : nowMs;
     const uint32_t wallElapsed = effectiveNow - playbackStartMs_;
     const uint64_t scaled = (static_cast<uint64_t>(wallElapsed) * pkg.speedPct) / 100ull;
+    if (loop_ && pkg.totalDurationMs > 0u) {
+      return static_cast<uint32_t>(scaled % pkg.totalDurationMs);
+    }
     return scaled >= pkg.totalDurationMs ? pkg.totalDurationMs : static_cast<uint32_t>(scaled);
   }
   Result lastResult() const { return lastResult_; }
@@ -423,8 +455,11 @@ class CustomAnimationEngine {
 
  private:
   Package packages_[2]{};
+  uint8_t activeRaw_[MAX_PACKAGE_BYTES]{};
+  size_t activeRawLen_ = 0u;
   uint8_t activeIndex_ = 0u;
   bool loaded_ = false;
+  bool loop_ = false;
   bool suppressed_ = false;
   uint32_t playbackStartMs_ = 0u;
   uint32_t suppressedSinceMs_ = 0u;
@@ -539,7 +574,8 @@ class CustomAnimationEngine {
     }
 
     if (kf.effectMode == EFFECT_FULL_IMPACT_FLASH) {
-      const uint32_t packed = encodeScaledPixel(kf.startColor, pkg.brightness, hwMasterBrightness);
+      const TwinSignalRgb impactColor = lerpRgb(kf.startColor, kf.endColor, smoothstep(kfProgress));
+      const uint32_t packed = encodeScaledPixel(impactColor, pkg.brightness, hwMasterBrightness);
       for (uint16_t i = 0u; i < count; ++i) {
         strip.setPixelColor(i, packed);
       }
@@ -668,6 +704,12 @@ class CustomUploadTransfer {
   uint16_t transferId() const { return transferId_; }
   uint16_t chunkCount() const { return chunkCount_; }
   uint16_t receivedCount() const { return receivedCount_; }
+  bool isCompleteFor(uint16_t tid) const {
+    return active_ && tid == transferId_ && receivedCount_ == chunkCount_;
+  }
+  const uint8_t* stagedBytes() const { return package_; }
+  uint16_t stagedLength() const { return totalLength_; }
+  void finish() { reset(); }
   uint16_t firstMissingChunk() const {
     for (uint16_t i = 0u; i < chunkCount_; ++i) {
       if ((received_[i >> 3u] & static_cast<uint8_t>(1u << (i & 7u))) == 0u) {
