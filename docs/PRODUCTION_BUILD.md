@@ -56,3 +56,20 @@ Three independent checks prevent a release binary from shipping with brake input
 1. **Compile-time guard (`src/twinsignal_config.h`):** Defining `-DTWIN_PRODUCTION_BUILD=1` triggers a `static_assert(ENABLE_BRAKE_INPUT, ...)` that aborts compilation if `TWIN_ENABLE_BRAKE_INPUT` evaluates to `false`.
 2. **Embedded binary marker verification (`TwinSignal.ino` + `tools/build_production.ps1`):** `setup()` emits `TWINSIGNAL_BUILD_CFG:brk_en=1;brk_lvl=HIGH` (or `LOW` / `brk_en=0`), and `build_production.ps1` verifies the exact `TWINSIGNAL_BUILD_CFG:brk_en=1;brk_lvl=...` marker in `TwinSignal.ino.bin` and rejects `brk_en=0` or insecure dev flags (`TWINSIGNAL_ALLOW_UNSIGNED_OTA=1`, `TWINSIGNAL_ALLOW_OPEN_RESTART=1`).
 3. **OTA signing gate (`tools/sign_firmware.py`):** Signed TSOT packages (`sign` without `--unsigned`) inspect the ESP32 binary image and refuse to sign if `TWINSIGNAL_BUILD_CFG:brk_en=1` is absent or `brk_en=0` is present, unless `--allow-brake-disabled` is explicitly passed for a bench-only build.
+
+## Production Release Checklist
+
+For firmware `1.6.0` / BLE protocol `3.7` release preparation:
+
+- [ ] Confirm repository branch and HEAD have been reviewed.
+- [ ] Confirm firmware constants report `1.6.0` and protocol `3.7`.
+- [ ] Confirm the active partition table has 1,280 KiB OTA slots and the reserved SPIFFS partition.
+- [ ] Confirm no signing key or secret is staged in Git.
+- [ ] Run `test\run-host-tests.ps1`.
+- [ ] Run `tools\build_production.ps1`.
+- [ ] Verify the production binary marker is `TWINSIGNAL_BUILD_CFG:brk_en=1;brk_lvl=HIGH`.
+- [ ] Record the binary size and SHA-256 from the build helper.
+- [ ] Verify `Pass` activates only with left, right, and brake simultaneously.
+- [ ] Verify brake, indicators, hazards, startup, preview, and custom animations preserve safety priority.
+- [ ] Verify persistent library tests cover save, verify, reboot recovery, deletion, rename, and interrupted writes.
+- [ ] Perform physical ESP32-C3 power-cycle, BLE library, LED, brake-priority, and OTA validation before release publication.

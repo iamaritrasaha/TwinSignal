@@ -1160,17 +1160,19 @@ static size_t buildV3CommandFrame(
 static void sc_twin_signal_v3_2_unified_auth() {
   using namespace TwinSignalSecurity;
 
-  // 1. Protocol constants: major 3 unchanged, minor 6 adds v3.6 custom TSAN animations.
+  // 1. Protocol constants: major 3 unchanged, minor 7 adds v3.7 persistent custom animation library.
   CHECK(TWINSIGNAL_BLE_PROTOCOL_MAJOR == 3);
-  CHECK(TWINSIGNAL_BLE_PROTOCOL_MINOR == 6);
+  CHECK(TWINSIGNAL_BLE_PROTOCOL_MINOR == 7);
   CHECK(TWINSIGNAL_FW_VERSION_MAJOR == 1);
-  CHECK(TWINSIGNAL_FW_VERSION_MINOR == 5);
+  CHECK(TWINSIGNAL_FW_VERSION_MINOR == 6);
   CHECK(TWINSIGNAL_FW_VERSION_PATCH == 0);
   CHECK(TS_FEATURE_CUSTOM_ANIMATION == 0x00010000u);
+  CHECK(TS_FEATURE_CUSTOM_ANIM_LIBRARY == 0x00020000u);
   CHECK((TS_FEATURE_MASK_V3_5 & TS_FEATURE_CUSTOM_ANIMATION) == 0u);
-  CHECK(TS_FEATURE_MASK_V3_6 == 0x0001FFFFu);
+  CHECK((TS_FEATURE_MASK_V3_6 & TS_FEATURE_CUSTOM_ANIM_LIBRARY) == 0u);
+  CHECK(TS_FEATURE_MASK_V3_7 == 0x0003FFFFu);
 
-  // 2. Identity & Capabilities packets (the negotiation anchors) report 3.6 / FW 1.5.0.
+  // 2. Identity & Capabilities packets (the negotiation anchors) report 3.7 / FW 1.6.0.
   //    Fields filled exactly as TwinSignalBle::begin() / publishSnapshotAndCaps() fill them.
   {
     TwinSignalDeviceIdentityPacket id{};
@@ -1186,9 +1188,9 @@ static void sc_twin_signal_v3_2_unified_auth() {
     CHECK(id.productId == 0x0002);
     CHECK(id.hardwareFamily == 0x02);
     CHECK(id.protocolMajor == 3);
-    CHECK(id.protocolMinor == 6);
+    CHECK(id.protocolMinor == 7);
     CHECK(id.firmwareMajor == 1);
-    CHECK(id.firmwareMinor == 5);
+    CHECK(id.firmwareMinor == 6);
     CHECK(id.firmwarePatch == 0);
     CHECK(sizeof(TwinSignalDeviceIdentityPacket) == 16);
     CHECK(sizeof(TwinSignalCapabilitiesPacket) == 20); // v3.4+ keeps 20B layout
@@ -1202,7 +1204,7 @@ static void sc_twin_signal_v3_2_unified_auth() {
     caps.firmwarePatch = TWINSIGNAL_FW_VERSION_PATCH;
     CHECK(caps.version == 3);
     CHECK(caps.firmwareMajor == 1);
-    CHECK(caps.firmwareMinor == 5);
+    CHECK(caps.firmwareMinor == 6);
     CHECK(caps.firmwarePatch == 0);
   }
 
@@ -1257,7 +1259,7 @@ static void sc_twin_signal_v3_2_unified_auth() {
     CHECK(!twinsignalOpRequiresOwnerSession(TS_OP_REVOKE_DEVICE));
     CHECK(!twinsignalOpRequiresOwnerSession(TS_OP_REVOKE_OTHER_DEVICES));
     CHECK(!twinsignalOpRequiresOwnerSession(TS_OP_RENAME_DEVICE));
-    CHECK(!twinsignalOpRequiresOwnerSession(0x7Fu)); // unknown opcodes never owner-gated
+    CHECK(!twinsignalOpRequiresOwnerSession(0xFEu)); // unknown opcodes never owner-gated
   }
 
   // 5. Dispatcher boundary with a real AuthSession (OTA engine stubbed):
@@ -2059,7 +2061,7 @@ static void sc_twin_signal_v3_2_security_review() {
     const uint8_t capsFlags = TS_SECURITY_AUTH_REQUIRED | TS_SECURITY_OTA_OWNER_ONLY |
                               TS_SECURITY_OWNER_CLAIMED;
     CHECK((capsFlags & TS_SECURITY_OTA_OWNER_ONLY) == 0x40u);
-    CHECK(TWINSIGNAL_BLE_PROTOCOL_MINOR == 6);
+    CHECK(TWINSIGNAL_BLE_PROTOCOL_MINOR == 7);
     CHECK(TS_STATUS_VERSION_MISMATCH == 0x07);
 
     struct ClientRun { uint16_t conn; uint8_t role; bool expectOtaAllowed; };
@@ -2121,11 +2123,15 @@ static void sc_twin_signal_v3_2_security_review() {
                              op == TS_OP_ANIMATION_COMMIT || op == TS_OP_ANIMATION_START ||
                              op == TS_OP_ANIMATION_STOP ||
                              op == TS_OP_CUSTOM_ANIM_BEGIN || op == TS_OP_CUSTOM_ANIM_DATA ||
-                             op == TS_OP_CUSTOM_ANIM_COMMIT || op == TS_OP_CUSTOM_ANIM_CANCEL);
+                             op == TS_OP_CUSTOM_ANIM_COMMIT || op == TS_OP_CUSTOM_ANIM_CANCEL ||
+                             op == TS_OP_CUSTOM_ANIM_LIB_CAPACITY || op == TS_OP_CUSTOM_ANIM_LIB_LIST ||
+                             op == TS_OP_CUSTOM_ANIM_LIB_META || op == TS_OP_CUSTOM_ANIM_LIB_SAVE ||
+                             op == TS_OP_CUSTOM_ANIM_LIB_VERIFY || op == TS_OP_CUSTOM_ANIM_LIB_SELECT ||
+                             op == TS_OP_CUSTOM_ANIM_LIB_DELETE || op == TS_OP_CUSTOM_ANIM_LIB_RENAME);
       CHECK(twinsignalOpRequiresOwnerSession(static_cast<uint8_t>(op)) == expected);
       if (expected) ++gatedCount;
     }
-    CHECK(gatedCount == 13);
+    CHECK(gatedCount == 21);
     CHECK(twinsignalOpRequiresOwnerSession(TS_OP_OTA_ABORT) == false);   // 0x63
     CHECK(twinsignalOpRequiresOwnerSession(0x00u) == false);
     CHECK(twinsignalOpRequiresOwnerSession(0xFFu) == false);
@@ -2301,7 +2307,11 @@ static void sc_twin_signal_v3_3_migration_and_optional_auth() {
           opcode == TS_OP_ANIMATION_COMMIT || opcode == TS_OP_ANIMATION_START ||
           opcode == TS_OP_ANIMATION_STOP ||
           opcode == TS_OP_CUSTOM_ANIM_BEGIN || opcode == TS_OP_CUSTOM_ANIM_DATA ||
-          opcode == TS_OP_CUSTOM_ANIM_COMMIT || opcode == TS_OP_CUSTOM_ANIM_CANCEL;
+          opcode == TS_OP_CUSTOM_ANIM_COMMIT || opcode == TS_OP_CUSTOM_ANIM_CANCEL ||
+          opcode == TS_OP_CUSTOM_ANIM_LIB_CAPACITY || opcode == TS_OP_CUSTOM_ANIM_LIB_LIST ||
+          opcode == TS_OP_CUSTOM_ANIM_LIB_META || opcode == TS_OP_CUSTOM_ANIM_LIB_SAVE ||
+          opcode == TS_OP_CUSTOM_ANIM_LIB_VERIFY || opcode == TS_OP_CUSTOM_ANIM_LIB_SELECT ||
+          opcode == TS_OP_CUSTOM_ANIM_LIB_DELETE || opcode == TS_OP_CUSTOM_ANIM_LIB_RENAME;
 
       // Normal mode, unauthenticated: ONLY basic config allowed; restart/owner/OTA ops denied by default.
       CHECK(twinsignalAuthorizeCommand(TS_AUTH_MODE_NORMAL, false, false, opcode) == isBasicConfig);
@@ -2632,7 +2642,7 @@ static uint8_t applyPreviewPacket(
 }
 
 static void sc_preview_protocol_and_lifecycle() {
-  CHECK(TWINSIGNAL_BLE_PROTOCOL_MINOR == 6);
+  CHECK(TWINSIGNAL_BLE_PROTOCOL_MINOR == 7);
   CHECK(TWINSIGNAL_PREVIEW_PROTOCOL_VERSION == 1u);
   CHECK(sizeof(TwinSignalPreviewStatePacket) == 12u);
   CHECK(twinsignalAuthorizeCommand(TS_AUTH_MODE_NORMAL, false, false, TS_OP_HARDWARE_PREVIEW));
@@ -3381,6 +3391,21 @@ static void sc_custom_animation_safety_and_lifecycle() {
   pump(32);
   CHECK(g_lastLeftRenderer == FrameRenderer::Tail);
   CHECK(allPixelsAre(leftStrip, tailNeoColor(g_cfg)));
+
+  // Verify Pass activation truth table & owner-only library opcodes (0x7A..0x81).
+  for (int l = 0; l <= 1; ++l) {
+    for (int r = 0; r <= 1; ++r) {
+      for (int b = 0; b <= 1; ++b) {
+        CHECK(twinsignalIsPassActive(l == 1, r == 1, b == 1) == (l == 1 && r == 1 && b == 1));
+      }
+    }
+  }
+  for (uint8_t op = TS_OP_CUSTOM_ANIM_LIB_CAPACITY; op <= TS_OP_CUSTOM_ANIM_LIB_RENAME; ++op) {
+    CHECK(twinsignalOpRequiresOwnerSession(op));
+    CHECK(!twinsignalAuthorizeCommand(TS_AUTH_MODE_NORMAL, false, false, op));
+    CHECK(!twinsignalAuthorizeCommand(TS_AUTH_MODE_PROTECTED, true, false, op));
+    CHECK(twinsignalAuthorizeCommand(TS_AUTH_MODE_PROTECTED, true, true, op));
+  }
 
   TwinSignalBle::hostCustomAnimEngine() = nullptr;
 }

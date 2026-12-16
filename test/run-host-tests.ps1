@@ -139,7 +139,7 @@ if ($r.code -ne 0 -or -not (Test-Path $animationExe)) {
   if ($LASTEXITCODE -ne 0) { Write-Host 'RESULT: autonomous animation suite FAILED'; $ok = $false }
 }
 
-Write-Host '==> build + run: v3.6 custom TSAN animation suite'
+Write-Host '==> build + run: v3.7 persistent custom TSAN animation suite'
 $customAnimExe = Join-Path $hostDir 'twinsignal_custom_animation_tests.exe'
 if ($vcvars) {
   $r = Invoke-BuildCmd "cl /nologo /EHsc /std:c++17 /W3 /I `"$hostDir`" /Fe:`"$customAnimExe`" /Fo:`"$hostDir\custom_animation.obj`" `"$hostDir\test_custom_animation.cpp`""
@@ -147,11 +147,11 @@ if ($vcvars) {
   $r = Invoke-BuildCmd "g++ -std=c++17 -Wall -I `"$hostDir`" -o `"$customAnimExe`" `"$hostDir\test_custom_animation.cpp`""
 }
 if ($r.code -ne 0 -or -not (Test-Path $customAnimExe)) {
-  Write-Host 'RESULT: v3.6 custom animation suite FAILED (build)'; $ok = $false
+  Write-Host 'RESULT: v3.7 persistent custom animation suite FAILED (build)'; $ok = $false
 } else {
   $run = & $customAnimExe
   $run | ForEach-Object { Write-Host "    $_" }
-  if ($LASTEXITCODE -ne 0) { Write-Host 'RESULT: v3.6 custom animation suite FAILED'; $ok = $false }
+  if ($LASTEXITCODE -ne 0) { Write-Host 'RESULT: v3.7 persistent custom animation suite FAILED'; $ok = $false }
 }
 
 Write-Host '==> build + run: OTA signing build-marker regression suite'

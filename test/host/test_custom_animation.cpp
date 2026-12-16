@@ -1,9 +1,10 @@
-// v3.6 custom TSAN animation package parser, upload transfer, Energy Spin-Up renderer, and auth tests.
+// v3.7 custom TSAN package parser, persistent library, upload transfer, renderer, and auth tests.
 // SPDX-License-Identifier: Apache-2.0
 
 #include "Arduino.h"
 #include "Adafruit_NeoPixel.h"
 #include "../../src/twinsignal_custom_animation.h"
+#include "../../src/twinsignal_custom_anim_store.h"
 #include "../../src/twinsignal_ble_protocol.h"
 
 #include <cstdio>
@@ -459,12 +460,14 @@ void testAsymmetricalStripsReverseSweepAndSpeed() {
 
 void testV36ProtocolAndAuthPolicy() {
   CHECK(TWINSIGNAL_BLE_PROTOCOL_MAJOR == 3u);
-  CHECK(TWINSIGNAL_BLE_PROTOCOL_MINOR == 6u);
+  CHECK(TWINSIGNAL_BLE_PROTOCOL_MINOR == 7u);
   CHECK(TS_FEATURE_CUSTOM_ANIMATION == 0x00010000u);
+  CHECK(TS_FEATURE_CUSTOM_ANIM_LIBRARY == 0x00020000u);
   CHECK((TS_FEATURE_MASK_V3_5 & TS_FEATURE_CUSTOM_ANIMATION) == 0u);
-  CHECK(TS_FEATURE_MASK_V3_6 == 0x0001FFFFu);
+  CHECK((TS_FEATURE_MASK_V3_6 & TS_FEATURE_CUSTOM_ANIM_LIBRARY) == 0u);
+  CHECK(TS_FEATURE_MASK_V3_7 == 0x0003FFFFu);
 
-  for (uint8_t op = TS_OP_CUSTOM_ANIM_BEGIN; op <= TS_OP_CUSTOM_ANIM_CANCEL; ++op) {
+  for (uint8_t op = TS_OP_CUSTOM_ANIM_BEGIN; op <= TS_OP_CUSTOM_ANIM_LIB_RENAME; ++op) {
     CHECK(twinsignalOpRequiresOwnerSession(op));
     CHECK(!twinsignalOpAllowedWithoutAuthInNormalMode(op));
     CHECK(!twinsignalAuthorizeCommand(TS_AUTH_MODE_NORMAL, false, false, op));
@@ -474,6 +477,238 @@ void testV36ProtocolAndAuthPolicy() {
     CHECK(!twinsignalAuthorizeCommand(TS_AUTH_MODE_PROTECTED, true, false, op));
     CHECK(twinsignalAuthorizeCommand(TS_AUTH_MODE_PROTECTED, true, true, op));
   }
+
+  // Mandatory Pass truth table: active ONLY when all 3 inputs are active simultaneously.
+  for (int l = 0; l <= 1; ++l) {
+    for (int r = 0; r <= 1; ++r) {
+      for (int b = 0; b <= 1; ++b) {
+        const bool expected = (l == 1 && r == 1 && b == 1);
+        CHECK(twinsignalIsPassActive(l == 1, r == 1, b == 1) == expected);
+      }
+    }
+  }
+}
+
+class SimulatedFlashBackend final : public FlashBackend {
+ public:
+  explicit SimulatedFlashBackend(size_t sectors)
+      : sectors_(sectors), mem_(sectors * FLASH_SECTOR_BYTES, 0xFFu) {}
+
+  bool isReady() const override { return ready_; }
+  size_t sectorSize() const override { return FLASH_SECTOR_BYTES; }
+  size_t sectorCount() const override { return sectors_; }
+
+  bool read(size_t offset, uint8_t* dst, size_t len) override {
+    if (!ready_ || dst == nullptr || offset + len > mem_.size()) return false;
+    memcpy(dst, mem_.data() + offset, len);
+    return true;
+  }
+
+  bool eraseSector(size_t sectorIndex) override {
+    if (!ready_ || sectorIndex >= sectors_ || failErase_) return false;
+    ++eraseCount_;
+    memset(mem_.data() + sectorIndex * FLASH_SECTOR_BYTES, 0xFFu, FLASH_SECTOR_BYTES);
+    return true;
+  }
+
+  bool write(size_t offset, const uint8_t* src, size_t len) override {
+    if (!ready_ || src == nullptr || offset + len > mem_.size()) return false;
+    ++writeCount_;
+    if (abortWriteAfterBytes_ >= 0) {
+      const size_t partial = static_cast<size_t>(abortWriteAfterBytes_) < len
+                                 ? static_cast<size_t>(abortWriteAfterBytes_)
+                                 : len;
+      for (size_t i = 0u; i < partial; ++i) {
+        mem_[offset + i] &= src[i];
+      }
+      abortWriteAfterBytes_ = -1;
+      return false;
+    }
+    for (size_t i = 0u; i < len; ++i) {
+      mem_[offset + i] &= src[i];
+    }
+    return true;
+  }
+
+  void corruptByte(size_t offset) {
+    if (offset < mem_.size()) mem_[offset] ^= 0x55u;
+  }
+
+  void setAbortWriteAfterBytes(int bytes) { abortWriteAfterBytes_ = bytes; }
+  void setFailErase(bool fail) { failErase_ = fail; }
+  void setReady(bool r) { ready_ = r; }
+  uint32_t eraseCount() const { return eraseCount_; }
+  uint32_t writeCount() const { return writeCount_; }
+
+ private:
+  size_t sectors_;
+  std::vector<uint8_t> mem_;
+  bool ready_ = true;
+  bool failErase_ = false;
+  int abortWriteAfterBytes_ = -1;
+  uint32_t eraseCount_ = 0u;
+  uint32_t writeCount_ = 0u;
+};
+
+void makeAnimId(uint8_t seed, uint8_t out[LIB_ID_BYTES]) {
+  for (uint8_t i = 0u; i < LIB_ID_BYTES; ++i) {
+    out[i] = static_cast<uint8_t>(seed + i + 1u);
+  }
+}
+
+void testPersistentFlashStoreLifecycleAndCrashRecovery() {
+  // Too few sectors -> unavailable
+  {
+    SimulatedFlashBackend tinyFlash(2u);
+    CustomAnimationStore store;
+    CHECK(!store.init(&tinyFlash));
+    CHECK(!store.isReady());
+  }
+
+  // Small 10-sector flash -> 2 ctrl + 4 A/B slots (derived from partition capacity)
+  SimulatedFlashBackend flash(10u);
+  CustomAnimationStore store;
+  CHECK(store.init(&flash));
+  CHECK(store.isReady());
+  CHECK(store.totalSlots() == 4u);
+  CHECK(store.usedSlots() == 0u);
+
+  const std::vector<uint8_t> pkgA1 = makeEnergySpinUp(220u, 100u, 12u, 12u);
+  const std::vector<uint8_t> pkgA2 = makeEnergySpinUp(180u, 150u, 14u, 14u);
+  const std::vector<uint8_t> pkgB = makeMultiKeyframePackage(6u, 2u);
+  const std::vector<uint8_t> pkgC = makeMultiKeyframePackage(8u, 1u);
+  const std::vector<uint8_t> pkgD = makeMultiKeyframePackage(10u, 0u);
+  const std::vector<uint8_t> pkgE = makeMultiKeyframePackage(12u, 0u);
+
+  uint8_t idA[LIB_ID_BYTES]{}, idB[LIB_ID_BYTES]{}, idC[LIB_ID_BYTES]{},
+      idD[LIB_ID_BYTES]{}, idE[LIB_ID_BYTES]{};
+  makeAnimId(10u, idA);
+  makeAnimId(30u, idB);
+  makeAnimId(50u, idC);
+  makeAnimId(70u, idD);
+  makeAnimId(90u, idE);
+
+  SaveOutcome saveOut{};
+  const uint8_t nameA[] = "SpinUp Alpha";
+  CHECK(store.saveAnimation(
+            idA, nameA, 12u, pkgA1.data(), static_cast<uint16_t>(pkgA1.size()),
+            0xFFu, true, 1000u, saveOut) == StoreResult::Ok);
+  CHECK(saveOut.slotIndex == 0u);
+  CHECK(saveOut.readbackVerified);
+  CHECK(!saveOut.skippedIdentical);
+  CHECK(store.usedSlots() == 1u);
+
+  // Write-frequency protection: identical save skips flash erase & write!
+  const uint32_t erasesBefore = flash.eraseCount();
+  const uint32_t writesBefore = flash.writeCount();
+  CHECK(store.saveAnimation(
+            idA, nameA, 12u, pkgA1.data(), static_cast<uint16_t>(pkgA1.size()),
+            0xFFu, true, 1001u, saveOut) == StoreResult::Ok);
+  CHECK(saveOut.skippedIdentical);
+  CHECK(flash.eraseCount() == erasesBefore);
+  CHECK(flash.writeCount() == writesBefore);
+
+  // Interrupted A/B write: simulate power cut mid-write during update of idA to pkgA2.
+  flash.setAbortWriteAfterBytes(80);
+  CHECK(store.saveAnimation(
+            idA, nameA, 12u, pkgA2.data(), static_cast<uint16_t>(pkgA2.size()),
+            0xFFu, true, 1002u, saveOut) == StoreResult::StorageError);
+
+  // Reboot store from flash -> previous valid pkgA1 MUST survive intact!
+  CustomAnimationStore rebooted1;
+  CHECK(rebooted1.init(&flash));
+  CHECK(rebooted1.usedSlots() == 1u);
+  std::vector<uint8_t> readBack(MAX_PACKAGE_BYTES, 0u);
+  uint16_t readLen = 0u;
+  CHECK(rebooted1.readPackage(0u, readBack.data(), readBack.size(), readLen) == StoreResult::Ok);
+  CHECK(readLen == pkgA1.size());
+  CHECK(memcmp(readBack.data(), pkgA1.data(), pkgA1.size()) == 0);
+
+  // Clean update of idA to pkgA2 succeeds on inactive half, then survives reboot.
+  CHECK(rebooted1.saveAnimation(
+            idA, nameA, 12u, pkgA2.data(), static_cast<uint16_t>(pkgA2.size()),
+            0xFFu, true, 1003u, saveOut) == StoreResult::Ok);
+  CHECK(saveOut.slotIndex == 0u);
+
+  // Duplicate ID rejection if explicit slotHint != existing slot
+  CHECK(rebooted1.saveAnimation(
+            idA, nameA, 12u, pkgA2.data(), static_cast<uint16_t>(pkgA2.size()),
+            1u, true, 1003u, saveOut) == StoreResult::DuplicateId);
+
+  // Invalid package rejection
+  auto badPkg = pkgB;
+  badPkg.back() ^= 0xFFu;
+  CHECK(rebooted1.saveAnimation(
+            idB, reinterpret_cast<const uint8_t*>("Bad"), 3u,
+            badPkg.data(), static_cast<uint16_t>(badPkg.size()),
+            0xFFu, false, 1004u, saveOut) == StoreResult::ChecksumMismatch);
+
+  // Fill remaining 3 slots -> verify StorageFull on 5th distinct ID
+  CHECK(rebooted1.saveAnimation(
+            idB, reinterpret_cast<const uint8_t*>("Beta"), 4u,
+            pkgB.data(), static_cast<uint16_t>(pkgB.size()),
+            0xFFu, false, 1005u, saveOut) == StoreResult::Ok);
+  CHECK(rebooted1.saveAnimation(
+            idC, reinterpret_cast<const uint8_t*>("Gamma"), 5u,
+            pkgC.data(), static_cast<uint16_t>(pkgC.size()),
+            0xFFu, false, 1006u, saveOut) == StoreResult::Ok);
+  CHECK(rebooted1.saveAnimation(
+            idD, reinterpret_cast<const uint8_t*>("Delta"), 5u,
+            pkgD.data(), static_cast<uint16_t>(pkgD.size()),
+            0xFFu, false, 1007u, saveOut) == StoreResult::Ok);
+  CHECK(rebooted1.usedSlots() == 4u);
+  CHECK(rebooted1.saveAnimation(
+            idE, reinterpret_cast<const uint8_t*>("Epsilon"), 7u,
+            pkgE.data(), static_cast<uint16_t>(pkgE.size()),
+            0xFFu, false, 1008u, saveOut) == StoreResult::StorageFull);
+
+  // Rename slot 1 ("Beta" -> "Beta Prime")
+  CHECK(rebooted1.renameSlot(1u, reinterpret_cast<const uint8_t*>("Beta Prime"), 10u, 1009u) == StoreResult::Ok);
+  CHECK(rebooted1.slot(1u)->nameLen == 10u);
+  CHECK(memcmp(rebooted1.slot(1u)->name, "Beta Prime", 10u) == 0);
+
+  // Select slot 0 for loop + boot restore, verify after reboot
+  CHECK(rebooted1.setSelected(0u, LIB_PLAYBACK_FLAG_LOOP | LIB_PLAYBACK_FLAG_BOOT_RESTORE) == StoreResult::Ok);
+
+  // Corrupt slot 2's active half on flash -> verify isolation without losing slots 0, 1, 3!
+  const uint8_t corruptHalf = rebooted1.slot(2u)->activeHalf;
+  const size_t corruptSectorOffset = (2u + 2u * 2u + corruptHalf) * FLASH_SECTOR_BYTES;
+  flash.corruptByte(corruptSectorOffset + LIB_RECORD_HEADER_BYTES + 10u);
+
+  CustomAnimationStore rebooted2;
+  CHECK(rebooted2.init(&flash));
+  CHECK(rebooted2.usedSlots() == 3u);
+  CHECK(rebooted2.corruptSlots() == 1u);
+  CHECK((rebooted2.corruptMask() & (1u << 2u)) != 0u);
+  CHECK(rebooted2.selectedSlot() == 0u);
+  CHECK(rebooted2.autoPlayOnBoot());
+  CHECK(rebooted2.selectedLoop());
+
+  VerifyOutcome vOut{};
+  CHECK(rebooted2.verifySlot(0u, vOut) == StoreResult::Ok);
+  CHECK(vOut.occupied && vOut.recordCrcOk && vOut.tsanParseOk);
+
+  // Load selected slot into CustomAnimationEngine after reboot and verify loop playback!
+  CHECK(rebooted2.readPackage(0u, readBack.data(), readBack.size(), readLen) == StoreResult::Ok);
+  CustomAnimationEngine engine;
+  CHECK(engine.commitAndActivate(readBack.data(), readLen, 0u, false, rebooted2.selectedLoop()) == Result::Ok);
+  CHECK(engine.loop());
+  // pkgA2 is 150% speed, 6000ms total -> 1 cycle = 4000ms wall time. At 4100ms, timeline wraps cleanly!
+  engine.tick(4100u, false);
+  CHECK(engine.state() == PlaybackState::Running);
+  CHECK(engine.timelineMs(4100u) == 150u);
+
+  // Crash-safe tombstone delete of slot 1
+  bool deleted = false;
+  uint32_t prevCrc = 0u;
+  CHECK(rebooted2.deleteSlot(1u, deleted, prevCrc) == StoreResult::Ok);
+  CHECK(deleted);
+  CHECK(rebooted2.usedSlots() == 2u);
+
+  CustomAnimationStore rebooted3;
+  CHECK(rebooted3.init(&flash));
+  CHECK(!rebooted3.slot(1u)->occupied);
+  CHECK(rebooted3.usedSlots() == 2u);
 }
 
 } // namespace
@@ -484,6 +719,7 @@ int main() {
   testEnergySpinUpRenderingParity();
   testAsymmetricalStripsReverseSweepAndSpeed();
   testV36ProtocolAndAuthPolicy();
+  testPersistentFlashStoreLifecycleAndCrashRecovery();
   if (failures != 0) {
     std::printf("Custom animation suite: %d/%d checks failed\n", failures, checks);
     return 1;
