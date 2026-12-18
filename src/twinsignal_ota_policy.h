@@ -61,4 +61,45 @@ inline bool isSignatureModeAllowed(SignatureMode mode) {
   return false;
 }
 
+// ---------------------------------------------------------------------------
+// OTA session lifecycle policy (recovery and confirmation rules).
+//
+// The firmware's OtaState (twinsignal_ble_internal.h, ESP32-only) mirrors this
+// enum value-for-value; the static_assert in twinsignal_ble_ota.cpp keeps them
+// in lockstep. Keeping the decisions here makes them host-testable, so the
+// recovery contract cannot drift between the firmware, the Android app and the
+// bench tooling.
+// ---------------------------------------------------------------------------
+
+enum class OtaSessionState : uint8_t {
+  Idle = 0,           // no transfer; safe to BEGIN and safe to CONFIRM
+  Active = 1,         // a transfer is in progress on the inactive slot
+  RebootPending = 2   // END accepted; the device restarts momentarily
+};
+
+// CONFIRM finalizes the image that is currently RUNNING (esp_ota_mark_app_
+// valid_cancel_rollback acts on the running partition only). It is therefore
+// only meaningful once the transferred image has rebooted and the session is
+// back to Idle: during an Active transfer the running image is still the old
+// firmware, and while RebootPending the new image has not started yet.
+// Confirming in either state would mark the wrong image valid, so the handler
+// rejects it instead. In Idle the command is idempotent: repeated CONFIRM (a
+// lost acknowledgement retried, a client recovering after its own restart)
+// simply re-marks the running image valid and re-persists the anti-rollback
+// floor, with no harmful side effect.
+inline bool isOtaConfirmAllowed(OtaSessionState state) {
+  return state == OtaSessionState::Idle;
+}
+
+// An Active session that has not received a DATA chunk for this long has been
+// abandoned (client crash, or a silent link loss that never produced a
+// disconnect event). The firmware auto-aborts it so the next OTA can start
+// and the LED progress indication cannot stick forever.
+inline constexpr uint32_t OTA_STALL_TIMEOUT_MS = 30000u;
+
+// Wraparound-safe "no activity for at least the stall timeout" check.
+inline bool isOtaSessionStalled(uint32_t nowMs, uint32_t lastActivityMs) {
+  return static_cast<uint32_t>(nowMs - lastActivityMs) >= OTA_STALL_TIMEOUT_MS;
+}
+
 } // namespace twinsignal_ota

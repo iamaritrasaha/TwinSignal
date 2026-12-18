@@ -59,5 +59,47 @@ int main() {
   assert(!twinsignal_ota::isSignatureModeAllowed(SignatureMode::Unsigned));
   printf("PASS: TSOT trailer policy (signed-only enforced in production; unsigned rejected)\n");
 #endif
+
+  // ------------------------------------------------------------------
+  // OTA session lifecycle policy (recovery and confirmation rules).
+  //
+  // CONFIRM finalizes the RUNNING image, so it is only meaningful once the
+  // transferred image has rebooted (session back to Idle). This is the exact
+  // policy the firmware handler and the recovery tooling rely on: a lost
+  // CONFIRM acknowledgement after a successful transfer must be recovered by
+  // reconnecting and re-confirming, never by re-transferring the package.
+  // ------------------------------------------------------------------
+  using twinsignal_ota::OtaSessionState;
+  static_assert(static_cast<uint8_t>(OtaSessionState::Idle) == 0 &&
+                    static_cast<uint8_t>(OtaSessionState::Active) == 1 &&
+                    static_cast<uint8_t>(OtaSessionState::RebootPending) == 2,
+                "OtaSessionState values are part of the recovery contract");
+
+  // Confirm allowed only in Idle.
+  assert(twinsignal_ota::isOtaConfirmAllowed(OtaSessionState::Idle));
+  assert(!twinsignal_ota::isOtaConfirmAllowed(OtaSessionState::Active));
+  assert(!twinsignal_ota::isOtaConfirmAllowed(OtaSessionState::RebootPending));
+
+  // Duplicate CONFIRM stays allowed: idempotent re-mark of the running image.
+  assert(twinsignal_ota::isOtaConfirmAllowed(OtaSessionState::Idle));
+
+  // Stall detection: exact boundary is inclusive, below it is not stalled.
+  const uint32_t stall = twinsignal_ota::OTA_STALL_TIMEOUT_MS;
+  assert(!twinsignal_ota::isOtaSessionStalled(0u + stall - 1u, 0u));
+  assert(twinsignal_ota::isOtaSessionStalled(0u + stall, 0u));
+  assert(twinsignal_ota::isOtaSessionStalled(0u + stall + 1u, 0u));
+  assert(!twinsignal_ota::isOtaSessionStalled(1000u, 0u));
+  assert(!twinsignal_ota::isOtaSessionStalled(40000u, 20000u));
+
+  // Wraparound safety: millis() rollover must not break the comparison.
+  // lastActivity = 0xFFFFFF00; 456 ms after it the counter has wrapped and the
+  // elapsed time is 456 ms (not ~4 billion), and the stall threshold is hit at
+  // exactly +30000 ms (which lands at 29744 after the wrap).
+  const uint32_t nearWrap = 0xFFFFFF00u;
+  assert(!twinsignal_ota::isOtaSessionStalled(nearWrap + 500u, nearWrap));
+  assert(!twinsignal_ota::isOtaSessionStalled(200u, nearWrap));
+  assert(twinsignal_ota::isOtaSessionStalled(29744u, nearWrap));
+
+  printf("PASS: OTA session lifecycle policy (confirm gating, stall timeout, wraparound)\n");
   return 0;
 }

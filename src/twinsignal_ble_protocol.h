@@ -7,7 +7,7 @@
 
 #define TWINSIGNAL_FW_VERSION_MAJOR 1
 #define TWINSIGNAL_FW_VERSION_MINOR 6
-#define TWINSIGNAL_FW_VERSION_PATCH 3
+#define TWINSIGNAL_FW_VERSION_PATCH 4
 
 #define TWINSIGNAL_BLE_PROTOCOL_MAJOR 3
 #define TWINSIGNAL_BLE_PROTOCOL_MINOR 7
@@ -143,7 +143,17 @@ enum TwinSignalBrakeEffect : uint8_t {
 enum TwinSignalStartupEffect : uint8_t {
   TS_STARTUP_EFFECT_COMET_FILL    = 0,
   TS_STARTUP_EFFECT_CENTER_EXPAND = 1,
-  TS_STARTUP_EFFECT_PULSE_WAVE    = 2
+  TS_STARTUP_EFFECT_PULSE_WAVE    = 2,
+  // Custom preset effects (3..9) are rendered by the firmware startup engine
+  // with the same procedural math as the PulseShift preview renderer
+  // (EnergySpinUpAnimation.kt), so phone preview and device output match.
+  TS_STARTUP_EFFECT_ENERGY_SPINUP   = 3,
+  TS_STARTUP_EFFECT_GATLING_STRETCH = 4,
+  TS_STARTUP_EFFECT_WAR_MACHINE     = 5,
+  TS_STARTUP_EFFECT_BLADE_STORM     = 6,
+  TS_STARTUP_EFFECT_PREDATOR_HUNT   = 7,
+  TS_STARTUP_EFFECT_GLITCH_STORM    = 8,
+  TS_STARTUP_EFFECT_THUNDER         = 9
 };
 
 enum TwinSignalPassEffect : uint8_t {
@@ -490,7 +500,7 @@ inline bool validateTwinSignalAnimation(const TwinSignalRuntimeConfig& cfg) {
   }
   if (cfg.indicatorEffect > TS_IND_EFFECT_PULSE) return false;
   if (cfg.brakeEffect > TS_BRAKE_EFFECT_PULSE_HOLD) return false;
-  if (cfg.startupEffect > TS_STARTUP_EFFECT_PULSE_WAVE) return false;
+  if (cfg.startupEffect > TS_STARTUP_EFFECT_THUNDER) return false;
   if (cfg.passEffect > TS_PASS_EFFECT_SOLID_FLASH) return false;
   return true;
 }
@@ -522,7 +532,7 @@ inline bool migrateLegacyTwinSignalConfig(TwinSignalRuntimeConfig& cfg) {
   }
   if (cfg.indicatorEffect > TS_IND_EFFECT_PULSE) cfg.indicatorEffect = TS_IND_EFFECT_SWEEP;
   if (cfg.brakeEffect > TS_BRAKE_EFFECT_PULSE_HOLD) cfg.brakeEffect = TS_BRAKE_EFFECT_STROBE_SOLID;
-  if (cfg.startupEffect > TS_STARTUP_EFFECT_PULSE_WAVE) cfg.startupEffect = TS_STARTUP_EFFECT_COMET_FILL;
+  if (cfg.startupEffect > TS_STARTUP_EFFECT_THUNDER) cfg.startupEffect = TS_STARTUP_EFFECT_COMET_FILL;
   if (cfg.passEffect > TS_PASS_EFFECT_SOLID_FLASH) cfg.passEffect = TS_PASS_EFFECT_DOUBLE_FLASH;
   if (!isValidTailRgb(cfg.tailColor)) cfg.tailColor = TWINSIGNAL_DEFAULT_TAIL_RGB;
   if (!isValidBrakeRgb(cfg.brakeColor)) cfg.brakeColor = TWINSIGNAL_DEFAULT_BRAKE_RGB;

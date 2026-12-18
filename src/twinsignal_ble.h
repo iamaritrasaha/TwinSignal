@@ -15,6 +15,14 @@ namespace TwinSignalBle {
 
 using ConfigApplyFn = void (*)(const TwinSignalRuntimeConfig& cfg);
 
+// LED-visible OTA transfer state for the main-loop render arbitration.
+enum class OtaLedPhase : uint8_t { None = 0, Progress = 1, Success = 2, Failed = 3 };
+
+struct OtaLedStatus {
+  OtaLedPhase phase = OtaLedPhase::None;
+  uint8_t progressPercent = 0;  // valid when phase == Progress
+};
+
 struct PreviewSnapshot {
   uint8_t state;
   uint8_t scenario;
@@ -53,6 +61,7 @@ void maintainPreview(
     ConfigApplyFn onConfigApplied
 );
 bool previewSnapshot(uint32_t nowMs, PreviewSnapshot& out);
+OtaLedStatus otaLedStatus();
 void animationTick(uint32_t nowMs, bool suppressOutput);
 bool animationFrame(uint32_t nowMs, TwinSignalAnimation::Frame& out);
 bool customAnimationRender(
@@ -74,6 +83,7 @@ inline TwinSignalCustomAnimation::CustomAnimationEngine*& hostCustomAnimEngine()
 inline void begin(TwinSignalRuntimeConfig&, ConfigApplyFn, bool) {}
 inline void maintainPreview(uint32_t, bool, bool, bool, bool, TwinSignalRuntimeConfig&, ConfigApplyFn) {}
 inline bool previewSnapshot(uint32_t, PreviewSnapshot&) { return false; }
+inline OtaLedStatus otaLedStatus() { return OtaLedStatus{}; }
 inline void animationTick(uint32_t nowMs, bool suppressOutput) {
   if (hostCustomAnimEngine() != nullptr) {
     hostCustomAnimEngine()->tick(nowMs, suppressOutput);

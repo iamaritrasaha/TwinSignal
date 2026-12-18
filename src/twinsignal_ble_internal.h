@@ -222,6 +222,7 @@ uint8_t handleCmdSetAuthMode(const uint8_t* payload, uint16_t plen, CommandConte
 void abortOtaSession();
 void requestOtaAbortFromDisconnect();
 void pollOtaMaintenance(uint32_t nowMs);
+OtaLedStatus otaLedStatusImpl();
 void scheduleDeviceRestart(uint32_t nowMs);
 uint8_t activeOtaSlot();
 uint8_t computeOtaFlags();

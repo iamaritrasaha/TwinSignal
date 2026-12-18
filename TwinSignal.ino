@@ -326,6 +326,41 @@ void setup() {
   }
 }
 
+// OTA transfer progress rendered on both strips: cyan fill bar while the
+// transfer runs, solid green while the confirmed image waits to reboot, and a
+// 2 s red blink when a started transfer is abandoned. Safety inputs always
+// take the strips back (checked before calling this).
+void renderOtaProgressFrame(const TwinSignalBle::OtaLedStatus& status, uint32_t nowMs) {
+  const uint16_t n = leftStrip.numPixels();
+  switch (status.phase) {
+    case TwinSignalBle::OtaLedPhase::Progress: {
+      const uint16_t lit = static_cast<uint16_t>(
+          (static_cast<uint32_t>(n) * status.progressPercent + 50u) / 100u);
+      const uint32_t filled = Adafruit_NeoPixel::Color(0, 160, 255);
+      const uint32_t pending = Adafruit_NeoPixel::Color(0, 24, 48);
+      for (uint16_t i = 0; i < n; ++i) {
+        const uint32_t c = (i < lit) ? filled : pending;
+        leftStrip.setPixelColor(i, c);
+        rightStrip.setPixelColor(i, c);
+      }
+      break;
+    }
+    case TwinSignalBle::OtaLedPhase::Success:
+      fillStrip(leftStrip, Adafruit_NeoPixel::Color(0, 255, 0));
+      fillStrip(rightStrip, Adafruit_NeoPixel::Color(0, 255, 0));
+      break;
+    case TwinSignalBle::OtaLedPhase::Failed: {
+      const uint32_t c = (((nowMs / 250u) % 2u) == 0u) ? Adafruit_NeoPixel::Color(255, 0, 0)
+                                                       : COLOR_BLACK;
+      fillStrip(leftStrip, c);
+      fillStrip(rightStrip, c);
+      break;
+    }
+    case TwinSignalBle::OtaLedPhase::None:
+      break;
+  }
+}
+
 void loop() {
   const uint32_t now = millis();
 
@@ -429,8 +464,16 @@ void loop() {
 #endif
     telemetryIndicatorPulse = false;
   } else {
+    // OTA transfer indication sits above idle/decorative output but below
+    // brake, indicator and hazard rendering (which own the strips whenever
+    // any safety input is active).
+    const TwinSignalBle::OtaLedStatus otaLed = TwinSignalBle::otaLedStatus();
+    const bool otaVisible =
+        (otaLed.phase != TwinSignalBle::OtaLedPhase::None) && !in.brake && !in.left && !in.right;
     TwinSignalAnimation::Frame animationFrame{};
-    if (TwinSignalAnimation::canRenderDecorative(
+    if (otaVisible) {
+      renderOtaProgressFrame(otaLed, now);
+    } else if (TwinSignalAnimation::canRenderDecorative(
             in.brake, in.left, in.right, !startupDone, previewActive)) {
       if (TwinSignalBle::customAnimationRender(now, leftStrip, rightStrip, g_cfg)) {
         g_lastLeftRenderer = FrameRenderer::Animation;

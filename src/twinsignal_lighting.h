@@ -409,8 +409,220 @@ inline StartupPhase startupNextPhase(StartupPhase phase) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Custom startup presets (TS_STARTUP_EFFECT 3..9)
+//
+// Procedural ports of the PulseShift phone renderers in
+// EnergySpinUpAnimation.kt so device output matches the preview. All custom
+// presets run on the app's flat 1550 ms startup cycle (2x340 comet + 420 fill
+// + 450 settle, speed-normalized); renderCustomStartupFrame receives that
+// scaled cycle value. Safety arbitration (brake/indicator priority) is
+// unchanged: these only render when the caller allows startup output.
+// ---------------------------------------------------------------------------
+
+// Energy Spin-Up: 6000 ms timeline (compressed to its first 1550 ms here).
+// Twelve accelerating volleys sweep from tail to center between 300 and
+// 3980 ms; convergence shimmer, white impact and cooldown start later and are
+// unreachable inside the 1550 ms cycle, matching the phone preview exactly.
+struct TwinSignalVolley { uint16_t startMs; uint16_t endMs; };
+constexpr TwinSignalVolley kCustomVolleys[12] = {
+    {300, 720}, {1000, 1380}, {1580, 1920}, {2050, 2350}, {2430, 2700},
+    {2740, 2980}, {2990, 3210}, {3200, 3400}, {3380, 3570}, {3540, 3720},
+    {3685, 3860}, {3820, 3980},
+};
+
+inline uint32_t spinUpBackground(uint32_t idle, float p1, float normPos) {
+  const uint32_t deepGlowPeak = Adafruit_NeoPixel::Color(185, 8, 0);
+  const float centerWeightedGlow = smoothstep(p1) * (0.78f + 0.22f * (1.0f - normPos));
+  return lerpColor(idle, deepGlowPeak, centerWeightedGlow);
+}
+
+inline uint32_t spinUpVolleyBlend(uint32_t background, float p1, float normPos, uint32_t timelineMs) {
+  const uint32_t volleyCoreStart = Adafruit_NeoPixel::Color(255, 22, 4);
+  const uint32_t volleyCorePeak = Adafruit_NeoPixel::Color(255, 64, 18);
+  float volleyAlpha = 0.0f;
+  for (const auto& volley : kCustomVolleys) {
+    if (timelineMs < volley.startMs || timelineMs >= volley.endMs) continue;
+    const float vp = static_cast<float>(timelineMs - volley.startMs) /
+                     static_cast<float>(volley.endMs - volley.startMs);
+    const float headPos = 1.0f - vp;
+    float spatialAlpha;
+    if (normPos < headPos) {
+      spatialAlpha = clamp01(1.0f - (headPos - normPos) / 0.10f);
+    } else {
+      spatialAlpha = powf(clamp01(1.0f - (normPos - headPos) / 0.34f), 1.6f);
+    }
+    const float entryEnvelope = smoothstep(vp / 0.08f);
+    const float contribution = spatialAlpha * entryEnvelope;
+    if (contribution > volleyAlpha) volleyAlpha = contribution;
+  }
+  if (volleyAlpha <= 0.0f) return background;
+  const float volleyStrength = 0.72f + 0.28f * p1;
+  const uint32_t coreColor = lerpColor(volleyCoreStart, volleyCorePeak, p1);
+  return lerpColor(background, coreColor, clamp01(volleyAlpha * volleyStrength));
+}
+
+inline void renderSpinUpStrip(Adafruit_NeoPixel& strip, const TwinSignalRuntimeConfig& cfg,
+                              bool reverse, uint32_t timelineMs) {
+  const uint16_t count = strip.numPixels();
+  if (count == 0u) return;
+  const uint32_t idle = tailNeoColor(cfg);
+  const uint32_t deepGlowPeak = Adafruit_NeoPixel::Color(185, 8, 0);
+  const float p1 = smoothstep(clamp01(static_cast<float>(timelineMs) / 3900.0f));
+  for (uint16_t i = 0; i < count; ++i) {
+    const float normPos = (count > 1u) ? static_cast<float>(i) / static_cast<float>(count - 1u) : 0.0f;
+    uint32_t color;
+    if (timelineMs < 300u) {
+      color = idle;
+    } else if (timelineMs < 3900u) {
+      color = spinUpVolleyBlend(spinUpBackground(idle, p1, normPos), p1, normPos, timelineMs);
+    } else {
+      color = lerpColor(idle, deepGlowPeak, smoothstep(p1) * (0.78f + 0.22f * (1.0f - normPos)));
+    }
+    strip.setPixelColor(physicalPixelIndex(i, count, reverse), color);
+  }
+}
+
+inline void renderGatlingStretchStrip(Adafruit_NeoPixel& strip, const TwinSignalRuntimeConfig& cfg,
+                                      bool reverse, uint32_t t) {
+  const uint16_t count = strip.numPixels();
+  const uint32_t tail = tailNeoColor(cfg);
+  const uint32_t burst = Adafruit_NeoPixel::Color(255, 120, 20);
+  const uint32_t core = Adafruit_NeoPixel::Color(255, 240, 200);
+  const float cycle = static_cast<float>(t % 800u) / 800.0f;
+  const float stretchHead = (static_cast<float>(t) / 4000.0f) * static_cast<float>(count);
+  for (uint16_t i = 0; i < count; ++i) {
+    const float dist = fabsf(static_cast<float>(i) - stretchHead * cycle);
+    const uint32_t color = (dist < 2.5f) ? lerpColor(burst, core, 1.0f - dist / 2.5f) : tail;
+    strip.setPixelColor(physicalPixelIndex(i, count, reverse), color);
+  }
+}
+
+inline uint32_t warMachineColor(const TwinSignalRuntimeConfig& cfg, uint32_t t) {
+  const uint32_t armorRed = lerpColor(tailNeoColor(cfg), Adafruit_NeoPixel::Color(220, 10, 0), 0.6f);
+  const uint32_t metallicWhite = Adafruit_NeoPixel::Color(240, 245, 255);
+  const float pulsePhase = clamp01(sinf((static_cast<float>(t) / 300.0f) * 3.14159265f));
+  const uint32_t blend = lerpColor(armorRed, metallicWhite, pulsePhase * 0.7f);
+  if (t >= 3200u && t < 3900u) return blend;
+  return lerpColor(tailNeoColor(cfg), blend, pulsePhase);
+}
+
+inline void renderBladeStormStrip(Adafruit_NeoPixel& strip, const TwinSignalRuntimeConfig& cfg,
+                                  bool reverse, uint32_t t) {
+  const uint16_t count = strip.numPixels();
+  const uint32_t tail = tailNeoColor(cfg);
+  const uint32_t cyan = Adafruit_NeoPixel::Color(0, 220, 255);
+  const uint32_t white = Adafruit_NeoPixel::Color(255, 255, 255);
+  const float pos = static_cast<float>(t % 1200u) / 1200.0f;
+  const float head = pos * static_cast<float>(count);
+  for (uint16_t i = 0; i < count; ++i) {
+    const float dist = fabsf(static_cast<float>(i) - head);
+    const uint32_t color = (dist < 1.8f) ? lerpColor(cyan, white, 1.0f - dist / 1.8f) : tail;
+    strip.setPixelColor(physicalPixelIndex(i, count, reverse), color);
+  }
+}
+
+inline void renderPredatorHuntStrip(Adafruit_NeoPixel& strip, const TwinSignalRuntimeConfig& cfg,
+                                    uint32_t t) {
+  const uint16_t count = strip.numPixels();
+  const uint32_t tail = tailNeoColor(cfg);
+  const uint32_t core = Adafruit_NeoPixel::Color(255, 0, 30);
+  const uint32_t glow = Adafruit_NeoPixel::Color(255, 180, 180);
+  const float scanPos = fabsf(sinf((static_cast<float>(t) / 1500.0f) * 3.14159265f));
+  const float head = scanPos * static_cast<float>(count - 1u);
+  for (uint16_t i = 0; i < count; ++i) {
+    const float dist = fabsf(static_cast<float>(i) - head);
+    strip.setPixelColor(i, (dist < 1.5f) ? lerpColor(core, glow, 1.0f - dist / 1.5f) : tail);
+  }
+}
+
+inline uint32_t glitchStormColor(const TwinSignalRuntimeConfig& cfg, uint32_t t, uint16_t i,
+                                 uint8_t seed) {
+  const uint32_t tail = tailNeoColor(cfg);
+  const uint32_t palette[3] = {
+      Adafruit_NeoPixel::Color(0, 255, 230),
+      Adafruit_NeoPixel::Color(255, 0, 180),
+      Adafruit_NeoPixel::Color(255, 255, 255),
+  };
+  const uint32_t step = t / 90u;
+  if (((step + i * 7u + seed) % 5u) == 0u) {
+    return palette[(step + i) % 3u];
+  }
+  return tail;
+}
+
+inline void renderThunderFrame(Adafruit_NeoPixel& left, Adafruit_NeoPixel& right, uint32_t t) {
+  const bool strike = (t >= 600u && t < 720u) || (t >= 1100u && t < 1180u) ||
+                      (t >= 1900u && t < 2080u);
+  const uint32_t color = strike
+      ? (((t / 50u) % 2u == 0u) ? Adafruit_NeoPixel::Color(255, 255, 255)
+                                : Adafruit_NeoPixel::Color(120, 200, 255))
+      : COLOR_BLACK;
+  fillStrip(left, color);
+  fillStrip(right, color);
+}
+
+inline void renderCustomStartupFrame(Adafruit_NeoPixel& left, Adafruit_NeoPixel& right,
+                                     const TwinSignalRuntimeConfig& cfg, uint32_t scaledCycleMs) {
+  const uint32_t t = scaledCycleMs;
+  switch (cfg.startupEffect) {
+    case TS_STARTUP_EFFECT_ENERGY_SPINUP:
+      renderSpinUpStrip(left, cfg, g_leftStripCfg.reverseSweep, t);
+      renderSpinUpStrip(right, cfg, g_rightStripCfg.reverseSweep, t);
+      break;
+    case TS_STARTUP_EFFECT_GATLING_STRETCH:
+      renderGatlingStretchStrip(left, cfg, g_leftStripCfg.reverseSweep, t);
+      renderGatlingStretchStrip(right, cfg, g_rightStripCfg.reverseSweep, t);
+      break;
+    case TS_STARTUP_EFFECT_WAR_MACHINE: {
+      const uint32_t color = warMachineColor(cfg, t);
+      fillStrip(left, color);
+      fillStrip(right, color);
+      break;
+    }
+    case TS_STARTUP_EFFECT_BLADE_STORM:
+      renderBladeStormStrip(left, cfg, g_leftStripCfg.reverseSweep, t);
+      renderBladeStormStrip(right, cfg, g_rightStripCfg.reverseSweep, t);
+      break;
+    case TS_STARTUP_EFFECT_PREDATOR_HUNT:
+      renderPredatorHuntStrip(left, cfg, t);
+      renderPredatorHuntStrip(right, cfg, t);
+      break;
+    case TS_STARTUP_EFFECT_GLITCH_STORM:
+      for (uint16_t i = 0; i < left.numPixels(); ++i) {
+        left.setPixelColor(i, glitchStormColor(cfg, t, i, 1u));
+        right.setPixelColor(i, glitchStormColor(cfg, t, i, 2u));
+      }
+      break;
+    case TS_STARTUP_EFFECT_THUNDER:
+      renderThunderFrame(left, right, t);
+      break;
+    default:
+      break;
+  }
+}
+
+// Reconstruct the app's flat speed-scaled startup cycle (0..1549 ms) from the
+// phase cursor: sum of preceding base phase durations plus the in-phase
+// fraction times the current phase's base duration.
+inline uint32_t customStartupCycleMs(const TwinSignalRuntimeConfig& cfg, StartupPhase phase, float t) {
+  static constexpr uint32_t kPhaseBaseMs[4] = {340u, 340u, 420u, 450u};
+  uint32_t offset = 0u;
+  for (int i = 0; i < static_cast<int>(phase) && i < 4; ++i) offset += kPhaseBaseMs[i];
+  if (phase == StartupPhase::Done) return offset;
+  const float clamped = clamp01(t);
+  uint32_t scaled = offset + static_cast<uint32_t>(clamped * static_cast<float>(kPhaseBaseMs[static_cast<int>(phase)]) + 0.5f);
+  const uint32_t total = scaleDurationBySpeed(cfg, 1550u);
+  return (scaled > total) ? total : scaled;
+}
+
 inline void renderStartupFrame(Adafruit_NeoPixel& left, Adafruit_NeoPixel& right,
                                const TwinSignalRuntimeConfig& cfg, StartupPhase phase, float t) {
+  if (cfg.startupEffect >= TS_STARTUP_EFFECT_ENERGY_SPINUP &&
+      phase != StartupPhase::Done) {
+    renderCustomStartupFrame(left, right, cfg, customStartupCycleMs(cfg, phase, t));
+    return;
+  }
   const uint32_t startupColor = toNeoColor(cfg.startupColor);
   const uint32_t tailColor = tailNeoColor(cfg);
 

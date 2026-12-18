@@ -1270,14 +1270,14 @@ static void sc_twin_signal_v3_2_unified_auth() {
   CHECK(TWINSIGNAL_BLE_PROTOCOL_MINOR == 7);
   CHECK(TWINSIGNAL_FW_VERSION_MAJOR == 1);
   CHECK(TWINSIGNAL_FW_VERSION_MINOR == 6);
-  CHECK(TWINSIGNAL_FW_VERSION_PATCH == 3);
+  CHECK(TWINSIGNAL_FW_VERSION_PATCH == 4);
   CHECK(TS_FEATURE_CUSTOM_ANIMATION == 0x00010000u);
   CHECK(TS_FEATURE_CUSTOM_ANIM_LIBRARY == 0x00020000u);
   CHECK((TS_FEATURE_MASK_V3_5 & TS_FEATURE_CUSTOM_ANIMATION) == 0u);
   CHECK((TS_FEATURE_MASK_V3_6 & TS_FEATURE_CUSTOM_ANIM_LIBRARY) == 0u);
   CHECK(TS_FEATURE_MASK_V3_7 == 0x0003FFFFu);
 
-  // 2. Identity & Capabilities packets (the negotiation anchors) report 3.7 / FW 1.6.3.
+  // 2. Identity & Capabilities packets (the negotiation anchors) report 3.7 / FW 1.6.4.
   //    Fields filled exactly as TwinSignalBle::begin() / publishSnapshotAndCaps() fill them.
   {
     TwinSignalDeviceIdentityPacket id{};
@@ -1296,7 +1296,7 @@ static void sc_twin_signal_v3_2_unified_auth() {
     CHECK(id.protocolMinor == 7);
     CHECK(id.firmwareMajor == 1);
     CHECK(id.firmwareMinor == 6);
-    CHECK(id.firmwarePatch == 3);
+    CHECK(id.firmwarePatch == 4);
     CHECK(sizeof(TwinSignalDeviceIdentityPacket) == 16);
     CHECK(sizeof(TwinSignalCapabilitiesPacket) == 20); // v3.4+ keeps 20B layout
     CHECK(sizeof(TwinSignalLightingExtPacket) == 32);
@@ -1310,7 +1310,7 @@ static void sc_twin_signal_v3_2_unified_auth() {
     CHECK(caps.version == 3);
     CHECK(caps.firmwareMajor == 1);
     CHECK(caps.firmwareMinor == 6);
-    CHECK(caps.firmwarePatch == 3);
+    CHECK(caps.firmwarePatch == 4);
   }
 
   // 3. Security flags: every v3.2 bit unchanged, OPTIONAL_AUTH = 0x80 added.
@@ -2337,7 +2337,7 @@ static void sc_twin_signal_config_validation() {
   badAnim.brakeEffect = 3;
   CHECK(!validateTwinSignalConfig(badAnim));
   badAnim.brakeEffect = 0;
-  badAnim.startupEffect = 3;
+  badAnim.startupEffect = TS_STARTUP_EFFECT_THUNDER + 1;
   CHECK(!validateTwinSignalConfig(badAnim));
   badAnim.startupEffect = 0;
   badAnim.passEffect = 3;
@@ -3515,6 +3515,109 @@ static void sc_custom_animation_safety_and_lifecycle() {
   TwinSignalBle::hostCustomAnimEngine() = nullptr;
 }
 
+static void sc_custom_startup_presets_range_render_lifecycle() {
+  // App-side preset codes 3..9 (Energy Spin-Up .. Thunder) must validate,
+  // render on-device identically to the preview path, and respect the boot
+  // once-only lifecycle. Codes past Thunder must still be rejected.
+  TwinSignalRuntimeConfig cfg = g_cfg;
+  cfg.animationSpeedPct = 100u;
+  cfg.brightness = 160u;
+  cfg.leftPixelCount = 12u;
+  cfg.rightPixelCount = 12u;
+  cfg.indicatorPeriodMs = 1000u;
+  cfg.indicatorOnMs = 500u;
+  cfg.indicatorFadeMs = 60u;
+  cfg.sweepDurationMs = 300u;
+  cfg.brakeStrobeMs = 400u;
+  cfg.brakeStrobeStepMs = 80u;
+  cfg.tailColor = TwinSignalRgb{120u, 20u, 8u};
+  cfg.brakeColor = TwinSignalRgb{255u, 0u, 0u};
+  cfg.leftIndicatorColor = TwinSignalRgb{255u, 120u, 0u};
+  cfg.rightIndicatorColor = TwinSignalRgb{255u, 120u, 0u};
+  cfg.passColor = TwinSignalRgb{255u, 255u, 255u};
+  cfg.startupColor = TwinSignalRgb{255u, 140u, 0u};
+  cfg.runStartupAnimation = true;
+  cfg.skipStartupOnBrake = true;
+  CHECK(validateTwinSignalConfig(cfg));
+
+  for (uint8_t effect = TS_STARTUP_EFFECT_ENERGY_SPINUP;
+       effect <= TS_STARTUP_EFFECT_THUNDER; ++effect) {
+    cfg.startupEffect = static_cast<TwinSignalStartupEffect>(effect);
+    CHECK(validateTwinSignalAnimation(cfg));
+    CHECK(validateTwinSignalConfig(cfg));
+  }
+  cfg.startupEffect = static_cast<TwinSignalStartupEffect>(TS_STARTUP_EFFECT_THUNDER + 1);
+  CHECK(!validateTwinSignalAnimation(cfg));
+  CHECK(!validateTwinSignalConfig(cfg));
+
+  // Legacy migration clamps out-of-range preset codes back to comet fill.
+  TwinSignalRuntimeConfig legacy = cfg;
+  legacy.startupEffect = static_cast<TwinSignalStartupEffect>(200);
+  CHECK(migrateLegacyTwinSignalConfig(legacy));
+  CHECK(legacy.startupEffect == TS_STARTUP_EFFECT_COMET_FILL);
+
+  // Thunder renders full-strip electric frames inside the flat 1550 ms cycle:
+  // cycle 655 ms sits inside the 600..720 ms strike window on the 50 ms
+  // alternator (655/50 = 13 -> odd -> electric blue).
+  cfg.startupEffect = TS_STARTUP_EFFECT_THUNDER;
+  renderPreviewStartupCycle(leftStrip, rightStrip, cfg, 655u);
+  const uint32_t electric = Adafruit_NeoPixel::Color(120, 200, 255);
+  CHECK(allPixelsAre(leftStrip, electric));
+  CHECK(allPixelsAre(rightStrip, electric));
+
+  // Glitch storm is deterministic per seed: at cycle 0 (step 0) pixel 2 on the
+  // left strip (seed 1) glitches to white while pixel 0 keeps the tail color.
+  cfg.startupEffect = TS_STARTUP_EFFECT_GLITCH_STORM;
+  renderPreviewStartupCycle(leftStrip, rightStrip, cfg, 0u);
+  CHECK(leftStrip.getPixelColor(0) == tailNeoColor(cfg));
+  CHECK(leftStrip.getPixelColor(2) == Adafruit_NeoPixel::Color(255, 255, 255));
+
+  // Every custom preset renders the same frame for the same cycle
+  // (determinism) and produces at least one lit pixel. Thunder idles black
+  // before its first strike window (600 ms), so it is probed mid-strike.
+  for (uint8_t effect = TS_STARTUP_EFFECT_ENERGY_SPINUP;
+       effect <= TS_STARTUP_EFFECT_THUNDER; ++effect) {
+    cfg.startupEffect = static_cast<TwinSignalStartupEffect>(effect);
+    const uint32_t probe = (effect == TS_STARTUP_EFFECT_THUNDER) ? 655u : 170u;
+    renderPreviewStartupCycle(leftStrip, rightStrip, cfg, probe);
+    uint32_t snapshot[24];
+    bool anyLit = false;
+    for (uint16_t i = 0; i < leftStrip.numPixels() && i < 24; ++i) {
+      snapshot[i] = leftStrip.getPixelColor(i);
+      if (snapshot[i] != COLOR_BLACK) anyLit = true;
+    }
+    CHECK(anyLit);
+    renderPreviewStartupCycle(leftStrip, rightStrip, cfg, probe);
+    for (uint16_t i = 0; i < leftStrip.numPixels() && i < 24; ++i) {
+      CHECK(leftStrip.getPixelColor(i) == snapshot[i]);
+    }
+  }
+
+  // Boot lifecycle with a custom preset still completes exactly once and
+  // never restarts on subsequent main-loop iterations.
+  cfg.startupEffect = TS_STARTUP_EFFECT_WAR_MACHINE;
+  g_cfg = cfg;
+  startupPhase = StartupPhase::CometOut;
+  startupPhaseStart = 0;
+  uint32_t now = 0;
+  int completions = 0;
+  bool wasRunning = (startupPhase != StartupPhase::Done);
+  for (int i = 0; i < 400; ++i) {
+    now += 10;
+    const bool done = advanceStartupState(now, false);
+    if (wasRunning && done) ++completions;
+    wasRunning = (startupPhase != StartupPhase::Done);
+  }
+  CHECK(startupPhase == StartupPhase::Done);
+  CHECK(completions == 1);
+
+  // Brake during a custom preset keeps the safety policy: skip-to-done.
+  startupPhase = StartupPhase::CometOut;
+  startupPhaseStart = 0;
+  CHECK(advanceStartupState(now + 10u, true));
+  CHECK(startupPhase == StartupPhase::Done);
+}
+
 int main() {
   std::printf("TwinSignal host tests (pixels: left=%d right=%d, startup=%d, brk_en=%d)\n",
               static_cast<int>(LEFT_STRIP_CONFIG.pixelCount),
@@ -3565,6 +3668,7 @@ int main() {
   if (RUN_STARTUP_ANIMATION) {
     runScenario("10. startup animation completes to tail light", sc_startup_completes);
     runScenario("10f. startup lifecycle runs exactly once and never restarts", sc_startup_lifecycle_runs_exactly_once);
+    runScenario("10i. custom startup presets validate, render and complete once", sc_custom_startup_presets_range_render_lifecycle);
     if (ENABLE_BRAKE_INPUT) {
       if (SKIP_STARTUP_ON_BRAKE) {
         runScenario("10. startup animation interrupted by brake", sc_startup_interrupt);

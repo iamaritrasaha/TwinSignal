@@ -20,9 +20,22 @@ std::atomic<bool> s_otaRebootScheduled{false};
 
 namespace {
 
+// The firmware OtaState and the host-testable policy enum must stay in
+// lockstep; isOtaConfirmAllowed() and isOtaSessionStalled() below decide the
+// recovery contract for both.
+static_assert(static_cast<uint8_t>(OtaState::Idle) ==
+                  static_cast<uint8_t>(twinsignal_ota::OtaSessionState::Idle) &&
+              static_cast<uint8_t>(OtaState::Active) ==
+                  static_cast<uint8_t>(twinsignal_ota::OtaSessionState::Active) &&
+              static_cast<uint8_t>(OtaState::RebootPending) ==
+                  static_cast<uint8_t>(twinsignal_ota::OtaSessionState::RebootPending),
+              "OtaState must mirror twinsignal_ota::OtaSessionState values");
+
 OtaState s_otaState = OtaState::Idle;
 uint32_t s_otaTotalSize = 0;
 uint32_t s_otaBytesWritten = 0;
+uint32_t s_otaFailMarkerMs = 0;  // millis() of a mid-transfer abort, for the LED fail window
+uint32_t s_otaLastChunkMs = 0;   // millis() of the last accepted DATA chunk, for stall detection
 uint16_t s_otaExpectedChunk = 0;
 uint32_t s_otaRunningCrc32 = 0xFFFFFFFFu;
 uint8_t s_otaTrailerBuf[sizeof(TwinSignalOtaTrailer)] = {0};
@@ -74,6 +87,9 @@ void abortOtaSession() {
   if (s_otaState == OtaState::RebootPending) {
     return;
   }
+  if (s_otaBytesWritten > 0u) {
+    s_otaFailMarkerMs = millis();
+  }
   if (s_otaHandle != 0) {
     esp_ota_abort(s_otaHandle);
     s_otaHandle = 0;
@@ -85,6 +101,7 @@ void abortOtaSession() {
   s_otaState = OtaState::Idle;
   s_otaTotalSize = 0;
   s_otaBytesWritten = 0;
+  s_otaLastChunkMs = 0;
   s_otaExpectedChunk = 0;
   s_otaRunningCrc32 = 0xFFFFFFFFu;
   memset(s_otaTrailerBuf, 0, sizeof(s_otaTrailerBuf));
@@ -104,10 +121,44 @@ void pollOtaMaintenance(uint32_t nowMs) {
   if (s_otaAbortPending.exchange(false, std::memory_order_acq_rel)) {
     abortOtaSession();
   }
+  // An Active session whose client stopped sending chunks is abandoned (the
+  // client crashed, or the link died without a disconnect event). Free it so
+  // the next OTA can BEGIN and the LED progress bar cannot stick forever.
+  if (s_otaState == OtaState::Active && s_otaLastChunkMs != 0u &&
+      twinsignal_ota::isOtaSessionStalled(nowMs, s_otaLastChunkMs)) {
+    abortOtaSession();
+  }
   if (s_otaRebootScheduled.load(std::memory_order_acquire) &&
       static_cast<int32_t>(nowMs - s_otaRebootAtMs) >= 0) {
     esp_restart();
   }
+}
+
+// Main-loop view of the OTA transfer for the LED progress indication. State
+// and counters are written by the NimBLE host task; the aligned 32-bit loads
+// here are single instructions on RISC-V, matching the existing cross-task
+// read pattern used for preview state.
+OtaLedStatus otaLedStatusImpl() {
+  const OtaState state = s_otaState;
+  if (state == OtaState::Active) {
+    const uint32_t total = s_otaTotalSize;
+    const uint32_t written = s_otaBytesWritten;
+    uint8_t percent = 0;
+    if (total > 0u) {
+      percent = (written >= total) ? 100u
+                                   : static_cast<uint8_t>((written * 100u) / total);
+    }
+    return {OtaLedPhase::Progress, percent};
+  }
+  if (state == OtaState::RebootPending) {
+    return {OtaLedPhase::Success, 100u};
+  }
+  const uint32_t failAt = s_otaFailMarkerMs;
+  if (failAt != 0u && static_cast<int32_t>(millis() - failAt) >= 0 &&
+      static_cast<uint32_t>(millis() - failAt) < 2000u) {
+    return {OtaLedPhase::Failed, 0u};
+  }
+  return {OtaLedPhase::None, 0u};
 }
 
 void scheduleDeviceRestart(uint32_t nowMs) {
@@ -144,7 +195,7 @@ uint8_t handleCmdRestartDevice(const uint8_t*, uint16_t, CommandContext& ctx) {
   return TS_STATUS_OK;
 }
 
-uint8_t handleCmdOtaBegin(const uint8_t* payload, uint16_t, CommandContext&) {
+uint8_t handleCmdOtaBegin(const uint8_t* payload, uint16_t, CommandContext& ctx) {
   if (s_otaState != OtaState::Idle) return TS_STATUS_BUSY;
 
   const esp_partition_t* running = esp_ota_get_running_partition();
@@ -173,6 +224,9 @@ uint8_t handleCmdOtaBegin(const uint8_t* payload, uint16_t, CommandContext&) {
 
   s_otaTotalSize = req.totalSize;
   s_otaBytesWritten = 0;
+  s_otaLastChunkMs = ctx.nowMs;
+  // A fresh transfer supersedes the failure blink of an earlier aborted one.
+  s_otaFailMarkerMs = 0;
   s_otaExpectedChunk = 0;
   s_otaRunningCrc32 = 0xFFFFFFFFu;
   memset(s_otaTrailerBuf, 0, sizeof(s_otaTrailerBuf));
@@ -188,10 +242,13 @@ uint8_t handleCmdOtaBegin(const uint8_t* payload, uint16_t, CommandContext&) {
   return TS_STATUS_OK;
 }
 
-uint8_t handleCmdOtaData(const uint8_t* payload, uint16_t plen, CommandContext&) {
+uint8_t handleCmdOtaData(const uint8_t* payload, uint16_t plen, CommandContext& ctx) {
   if (s_otaState != OtaState::Active || s_otaBytesWritten >= s_otaTotalSize) {
     return TS_STATUS_INVALID_STATE;
   }
+  // Any received DATA chunk is transfer activity, even a rejected one: only a
+  // fully silent client counts as stalled.
+  s_otaLastChunkMs = ctx.nowMs;
   if (plen <= sizeof(TwinSignalOtaDataHeader)) {
     return TS_STATUS_INVALID_PARAM;
   }
@@ -330,6 +387,15 @@ uint8_t handleCmdOtaAbort(const uint8_t*, uint16_t, CommandContext&) {
 }
 
 uint8_t handleCmdOtaConfirm(const uint8_t*, uint16_t, CommandContext&) {
+  // CONFIRM finalizes the RUNNING image (see twinsignal_ota_policy.h). It is
+  // only meaningful once the transferred image has rebooted: during an Active
+  // transfer it would mark the old firmware valid, and during RebootPending
+  // the new image has not started yet. Rejections are safe for clients to
+  // retry after the reboot; in Idle the command is idempotent.
+  if (!twinsignal_ota::isOtaConfirmAllowed(
+          static_cast<twinsignal_ota::OtaSessionState>(s_otaState))) {
+    return TS_STATUS_INVALID_STATE;
+  }
   if (esp_ota_mark_app_valid_cancel_rollback() != ESP_OK) {
     return TS_STATUS_OTA_FLASH;
   }
@@ -345,6 +411,10 @@ uint8_t handleCmdOtaConfirm(const uint8_t*, uint16_t, CommandContext&) {
 }
 
 } // namespace detail
+
+OtaLedStatus otaLedStatus() {
+  return detail::otaLedStatusImpl();
+}
 } // namespace TwinSignalBle
 
 #endif
