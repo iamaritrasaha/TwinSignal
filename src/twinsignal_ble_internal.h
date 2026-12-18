@@ -23,6 +23,30 @@ namespace detail {
 
 inline constexpr size_t CMD_QUEUE_CAP = 16;
 inline constexpr uint8_t DEFAULT_BRIGHTNESS = 220;
+
+// Full restore-defaults runtime config. Effect, color and animation-speed
+// fields come from TwinSignalRuntimeConfig's default member initializers (the
+// single source of truth for protocol defaults); only the core fields, which
+// have no NSDMI, are explicit here. KEEP IN SYNC with makeDefaultRuntimeConfig()
+// only where the two contracts intentionally coincide: this one restores the
+// fixed command-layer defaults, the boot factory uses the TWIN_* build knobs.
+inline TwinSignalRuntimeConfig makeRestoreDefaultsConfig() {
+  TwinSignalRuntimeConfig cfg{};
+  cfg.brightness = DEFAULT_BRIGHTNESS;
+  cfg.leftPixelCount = TWINSIGNAL_DEFAULT_PIXELS;
+  cfg.rightPixelCount = TWINSIGNAL_DEFAULT_PIXELS;
+  cfg.leftReverseSweep = false;
+  cfg.rightReverseSweep = false;
+  cfg.indicatorPeriodMs = 1000;
+  cfg.indicatorOnMs = 500;
+  cfg.sweepDurationMs = 260;
+  cfg.indicatorFadeMs = 80;
+  cfg.brakeStrobeMs = 360;
+  cfg.brakeStrobeStepMs = 60;
+  cfg.runStartupAnimation = true;
+  cfg.skipStartupOnBrake = true;
+  return cfg;
+}
 inline constexpr size_t BLE_CMD_MAX_BYTES =
     TWINSIGNAL_CMD_V3_HEADER_BYTES + TWINSIGNAL_CMD_V3_MAX_PAYLOAD + TWINSIGNAL_AUTH_CMD_MAC_BYTES;
 inline constexpr size_t OTA_APP_DESC_OFFSET = 32;

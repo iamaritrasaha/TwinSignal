@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include "twinsignal_crc.h"
 
 namespace TwinSignalAnimation {
 
@@ -91,17 +92,8 @@ struct Frame {
   uint8_t instructionIndex = 0;
 };
 
-inline uint32_t crc32(const uint8_t* bytes, size_t length) {
-  uint32_t crc = 0xFFFFFFFFu;
-  for (size_t i = 0; i < length; ++i) {
-    crc ^= bytes[i];
-    for (uint8_t bit = 0; bit < 8u; ++bit) {
-      const uint32_t mask = 0u - (crc & 1u);
-      crc = (crc >> 1u) ^ (0xEDB88320u & mask);
-    }
-  }
-  return ~crc;
-}
+// CRC-32 comes from the shared, single implementation in twinsignal_crc.h.
+using TwinSignalCrc::crc32;
 
 inline uint16_t readU16(const uint8_t* p) {
   return static_cast<uint16_t>(p[0]) |

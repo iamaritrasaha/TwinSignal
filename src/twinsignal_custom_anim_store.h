@@ -316,7 +316,6 @@ class CustomAnimationStore {
     const uint8_t targetHalf = cur.hasActiveHalf ? static_cast<uint8_t>(cur.activeHalf ^ 1u) : 0u;
     const uint32_t nextSeq = cur.seq + 1u;
     const size_t sectorIdx = slotSector(targetSlot, targetHalf);
-    const size_t sectorOff = sectorIdx * FLASH_SECTOR_BYTES;
     const size_t recordSize = LIB_RECORD_HEADER_BYTES + tsanLength + TRAILER_CRC_BYTES;
 
     memset(scratchRecord_, 0xFF, recordSize);
@@ -340,14 +339,7 @@ class CustomAnimationStore {
     TwinSignalAnimation::writeU32(
         scratchRecord_ + LIB_RECORD_HEADER_BYTES + tsanLength, recCrc);
 
-    if (!backend_->eraseSector(sectorIdx) ||
-        !backend_->write(sectorOff, scratchRecord_, recordSize)) {
-      return StoreResult::StorageError;
-    }
-
-    // Read back from flash to verify write integrity before committing metadata.
-    if (!backend_->read(sectorOff, scratchVerify_, recordSize) ||
-        memcmp(scratchVerify_, scratchRecord_, recordSize) != 0) {
+    if (!writeAndVerify(sectorIdx, scratchRecord_, scratchVerify_, recordSize)) {
       return StoreResult::StorageError;
     }
 
@@ -421,7 +413,6 @@ class CustomAnimationStore {
     const uint8_t targetHalf = cur.hasActiveHalf ? static_cast<uint8_t>(cur.activeHalf ^ 1u) : 0u;
     const uint32_t nextSeq = cur.seq + 1u;
     const size_t sectorIdx = slotSector(slotIndex, targetHalf);
-    const size_t sectorOff = sectorIdx * FLASH_SECTOR_BYTES;
     const size_t tombSize = LIB_RECORD_HEADER_BYTES + TRAILER_CRC_BYTES;
 
     uint8_t zerosId[LIB_ID_BYTES]{};
@@ -444,10 +435,7 @@ class CustomAnimationStore {
     const uint32_t recCrc = TwinSignalAnimation::crc32(scratchRecord_, LIB_RECORD_HEADER_BYTES);
     TwinSignalAnimation::writeU32(scratchRecord_ + LIB_RECORD_HEADER_BYTES, recCrc);
 
-    if (!backend_->eraseSector(sectorIdx) ||
-        !backend_->write(sectorOff, scratchRecord_, tombSize) ||
-        !backend_->read(sectorOff, scratchVerify_, tombSize) ||
-        memcmp(scratchVerify_, scratchRecord_, tombSize) != 0) {
+    if (!writeAndVerify(sectorIdx, scratchRecord_, scratchVerify_, tombSize)) {
       return StoreResult::StorageError;
     }
 
@@ -484,51 +472,35 @@ class CustomAnimationStore {
     if (!backend_->read(sectorOff, scratchVerify_, LIB_RECORD_MAX_BYTES)) {
       return StoreResult::StorageError;
     }
-    if (memcmp(scratchVerify_, "TSAR", 4u) != 0 ||
-        scratchVerify_[4] != LIB_RECORD_VERSION ||
-        scratchVerify_[5] != slotIndex) {
-      cur.corrupt = true;
-      cur.occupied = false;
-      return StoreResult::CorruptRecord;
-    }
-    const uint8_t flags = scratchVerify_[6];
-    const uint16_t pkgLen = TwinSignalAnimation::readU16(scratchVerify_ + 54u);
-    if ((flags & LIB_SLOT_FLAG_OCCUPIED) == 0u ||
-        pkgLen < MIN_PACKAGE_BYTES || pkgLen > MAX_PACKAGE_BYTES) {
-      cur.corrupt = true;
-      cur.occupied = false;
-      return StoreResult::CorruptRecord;
-    }
-    const size_t recSize = LIB_RECORD_HEADER_BYTES + pkgLen + TRAILER_CRC_BYTES;
-    const uint32_t expectedRecCrc = TwinSignalAnimation::crc32(
-        scratchVerify_, LIB_RECORD_HEADER_BYTES + pkgLen);
-    const uint32_t actualRecCrc = TwinSignalAnimation::readU32(
-        scratchVerify_ + LIB_RECORD_HEADER_BYTES + pkgLen);
-    if (expectedRecCrc != actualRecCrc) {
-      cur.corrupt = true;
-      cur.occupied = false;
-      return StoreResult::ChecksumMismatch;
+
+    // The shared record decoder performs the same header, bounds, record-CRC,
+    // and embedded-package checks as the historical inline path; the stage
+    // code only preserves its per-stage error mapping.
+    SlotMetadata decoded{};
+    uint16_t decodedLen = 0u;
+    RecordStage stage = RecordStage::Ok;
+    if (decodeAndValidateRecord(
+            scratchVerify_, LIB_RECORD_MAX_BYTES, slotIndex, decoded, nullptr, decodedLen, &stage) &&
+        decoded.occupied) {
+      out.occupied = true;
+      out.recordCrcOk = true;
+      out.pkgLength = decoded.pkgLength;
+      out.pkgCrc32 = decoded.pkgCrc32;
+      out.tsanParseOk = true;
+      return StoreResult::Ok;
     }
 
-    out.occupied = true;
-    out.recordCrcOk = true;
-    out.pkgLength = pkgLen;
-    out.pkgCrc32 = TwinSignalAnimation::readU32(scratchVerify_ + 56u);
-
-    Package parsed{};
-    const Result parseRes = parsePackage(
-        scratchVerify_ + LIB_RECORD_HEADER_BYTES, pkgLen, parsed);
-    if (parseRes != Result::Ok || parsed.crc32 != out.pkgCrc32) {
-      cur.corrupt = true;
-      cur.occupied = false;
-      out.tsanParseOk = false;
-      return (parseRes == Result::ChecksumMismatch)
-                 ? StoreResult::ChecksumMismatch
-                 : StoreResult::InvalidPackage;
+    cur.corrupt = true;
+    cur.occupied = false;
+    switch (stage) {
+      case RecordStage::CrcMismatch:
+      case RecordStage::PackageCrcMismatch:
+        return StoreResult::ChecksumMismatch;
+      case RecordStage::PackageInvalid:
+        return StoreResult::InvalidPackage;
+      default:
+        return StoreResult::CorruptRecord;
     }
-
-    out.tsanParseOk = true;
-    return StoreResult::Ok;
   }
 
   StoreResult readPackage(
@@ -600,12 +572,8 @@ class CustomAnimationStore {
     const uint32_t crc = TwinSignalAnimation::crc32(buf, LIB_CTRL_BYTES - 4u);
     TwinSignalAnimation::writeU32(buf + LIB_CTRL_BYTES - 4u, crc);
 
-    const size_t sectorOff = static_cast<size_t>(targetHalf) * FLASH_SECTOR_BYTES;
     uint8_t readBack[LIB_CTRL_BYTES]{};
-    if (!backend_->eraseSector(targetHalf) ||
-        !backend_->write(sectorOff, buf, sizeof(buf)) ||
-        !backend_->read(sectorOff, readBack, sizeof(readBack)) ||
-        memcmp(buf, readBack, sizeof(buf)) != 0) {
+    if (!writeAndVerify(targetHalf, buf, readBack, sizeof(buf))) {
       return StoreResult::StorageError;
     }
 
@@ -635,6 +603,18 @@ class CustomAnimationStore {
   uint8_t scratchVerify_[LIB_RECORD_MAX_BYTES]{};
   uint8_t scratchTsan_[MAX_PACKAGE_BYTES]{};
   uint8_t scratchRename_[MAX_PACKAGE_BYTES]{};
+
+  // Erases the sector, writes the payload, reads it back, and compares byte
+  // for byte before the caller commits any in-RAM metadata. On failure the
+  // half may hold a partial record; A/B selection treats the uncommitted half
+  // as stale, so crash safety is unchanged.
+  bool writeAndVerify(size_t sectorIdx, const uint8_t* src, uint8_t* readback, size_t len) {
+    const size_t offset = sectorIdx * FLASH_SECTOR_BYTES;
+    return backend_->eraseSector(sectorIdx) &&
+           backend_->write(offset, src, len) &&
+           backend_->read(offset, readback, len) &&
+           memcmp(readback, src, len) == 0;
+  }
 
   static size_t slotSector(uint8_t slotIndex, uint8_t half) {
     return 2u + static_cast<size_t>(slotIndex) * 2u + (half & 1u);
@@ -689,15 +669,31 @@ class CustomAnimationStore {
     TwinSignalAnimation::writeU32(dst + 64u, updatedEpochSec);
   }
 
+  // Failure stages of decodeAndValidateRecord, in check order. verifySlot uses
+  // them to keep its historical per-stage StoreResult mapping; all other
+  // callers only look at the boolean result.
+  enum class RecordStage : uint8_t {
+    Ok = 0,
+    BadHeader,           // magic, version, or slot mismatch
+    BadSeq,              // zero sequence number
+    TombstoneInvalid,    // unoccupied record failed tombstone validation
+    BadBounds,           // name, schema, package length, or id validation
+    CrcMismatch,         // record CRC mismatch
+    PackageCrcMismatch,  // embedded TSAN package CRC mismatch
+    PackageInvalid       // embedded TSAN parse failure or header CRC-field mismatch
+  };
+
   static bool decodeAndValidateRecord(
       const uint8_t* rec,
       size_t bufLen,
       uint8_t expectedSlot,
       SlotMetadata& outMeta,
       uint8_t* outTsan,
-      uint16_t& outTsanLen
+      uint16_t& outTsanLen,
+      RecordStage* stage = nullptr
   ) {
     outTsanLen = 0u;
+    if (stage != nullptr) *stage = RecordStage::BadHeader;
     if (rec == nullptr || bufLen < LIB_RECORD_HEADER_BYTES + TRAILER_CRC_BYTES) return false;
     if (memcmp(rec, "TSAR", 4u) != 0 || rec[4] != LIB_RECORD_VERSION || rec[5] != expectedSlot) {
       return false;
@@ -712,6 +708,7 @@ class CustomAnimationStore {
     const uint16_t totalDur = TwinSignalAnimation::readU16(rec + 60u);
     const uint32_t updatedSec = TwinSignalAnimation::readU32(rec + 64u);
 
+    if (stage != nullptr) *stage = RecordStage::BadSeq;
     if (seq == 0u) return false;
     const bool occupied = (flags & LIB_SLOT_FLAG_OCCUPIED) != 0u;
     if (!occupied) {
@@ -719,6 +716,7 @@ class CustomAnimationStore {
       const size_t tombSize = LIB_RECORD_HEADER_BYTES + TRAILER_CRC_BYTES;
       if (bufLen < tombSize) return false;
       const uint32_t crc = TwinSignalAnimation::crc32(rec, LIB_RECORD_HEADER_BYTES);
+      if (stage != nullptr) *stage = RecordStage::TombstoneInvalid;
       if (crc != TwinSignalAnimation::readU32(rec + LIB_RECORD_HEADER_BYTES)) return false;
       outMeta = SlotMetadata{};
       outMeta.occupied = false;
@@ -726,6 +724,7 @@ class CustomAnimationStore {
       return true;
     }
 
+    if (stage != nullptr) *stage = RecordStage::BadBounds;
     if (nameLen == 0u || nameLen > LIB_NAME_MAX_BYTES ||
         pkgSchema != SCHEMA_VERSION ||
         pkgLen < MIN_PACKAGE_BYTES || pkgLen > MAX_PACKAGE_BYTES ||
@@ -735,14 +734,19 @@ class CustomAnimationStore {
     const size_t recSize = LIB_RECORD_HEADER_BYTES + pkgLen + TRAILER_CRC_BYTES;
     if (bufLen < recSize) return false;
 
+    if (stage != nullptr) *stage = RecordStage::CrcMismatch;
     const uint32_t recCrc = TwinSignalAnimation::crc32(rec, LIB_RECORD_HEADER_BYTES + pkgLen);
     if (recCrc != TwinSignalAnimation::readU32(rec + LIB_RECORD_HEADER_BYTES + pkgLen)) {
       return false;
     }
 
     Package parsed{};
-    if (parsePackage(rec + LIB_RECORD_HEADER_BYTES, pkgLen, parsed) != Result::Ok ||
-        parsed.crc32 != pkgCrc) {
+    const Result parseRes = parsePackage(rec + LIB_RECORD_HEADER_BYTES, pkgLen, parsed);
+    if (parseRes != Result::Ok || parsed.crc32 != pkgCrc) {
+      if (stage != nullptr) {
+        *stage = (parseRes == Result::ChecksumMismatch) ? RecordStage::PackageCrcMismatch
+                                                        : RecordStage::PackageInvalid;
+      }
       return false;
     }
 
@@ -765,6 +769,7 @@ class CustomAnimationStore {
     outMeta.updatedEpochSec = updatedSec;
     memcpy(outMeta.animId, rec + 12u, LIB_ID_BYTES);
     memcpy(outMeta.name, rec + 28u, nameLen);
+    if (stage != nullptr) *stage = RecordStage::Ok;
     return true;
   }
 

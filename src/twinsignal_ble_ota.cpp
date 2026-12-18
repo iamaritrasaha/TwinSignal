@@ -4,6 +4,7 @@
 #if defined(ARDUINO_ARCH_ESP32)
 
 #include "twinsignal_ble_internal.h"
+#include "twinsignal_crc.h"
 #include <esp_app_desc.h>
 #include <esp_system.h>
 #include <mbedtls/ecdsa.h>
@@ -35,16 +36,6 @@ esp_ota_handle_t s_otaHandle = 0;
 const esp_partition_t* s_otaPartition = nullptr;
 mbedtls_sha256_context s_shaCtx;
 bool s_shaActive = false;
-
-uint32_t crc32Update(uint32_t crc, const uint8_t* data, size_t len) {
-  for (size_t i = 0; i < len; ++i) {
-    crc ^= data[i];
-    for (int b = 0; b < 8; ++b) {
-      crc = (crc & 1u) ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
-    }
-  }
-  return crc;
-}
 
 bool verifyTsotSignature(const uint8_t sha256[32], const uint8_t sig64[64]) {
   mbedtls_ecp_group grp;
@@ -261,7 +252,7 @@ uint8_t handleCmdOtaData(const uint8_t* payload, uint16_t plen, CommandContext&)
       }
     }
 
-    s_otaRunningCrc32 = crc32Update(s_otaRunningCrc32, chunkData, toApp);
+    s_otaRunningCrc32 = TwinSignalCrc::crc32Update(s_otaRunningCrc32, chunkData, toApp);
     mbedtls_sha256_update(&s_shaCtx, chunkData, toApp);
     if (esp_ota_write(s_otaHandle, chunkData, toApp) != ESP_OK) {
       abortOtaSession();

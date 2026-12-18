@@ -599,6 +599,111 @@ static void sc_brake_during_startup_noskip() {
   CHECK(allPixelsAre(rightStrip, COLOR_TAIL));
 }
 
+// Startup animation lifecycle: NotStarted -> Playing -> Completed exactly once.
+// Repeated loop() iterations must never restart a completed startup greeting.
+static void sc_startup_lifecycle_runs_exactly_once() {
+  // Playing: a fresh boot enters CometOut exactly once.
+  pumpTo(60);
+  CHECK(startupPhase == StartupPhase::CometOut);
+  CHECK(g_lastLeftRenderer == FrameRenderer::Startup);
+  CHECK(g_lastRightRenderer == FrameRenderer::Startup);
+  CHECK(anyPixelHasRed(leftStrip));
+
+  // Frames advance monotonically through the middle phases (no index reset).
+  pumpTo(500);  // inside CometIn (340..680)
+  CHECK(startupPhase == StartupPhase::CometIn);
+  pumpTo(900);  // inside Fill (680..1100)
+  CHECK(startupPhase == StartupPhase::Fill);
+  pumpTo(1300); // inside Settle (1100..1550)
+  CHECK(startupPhase == StartupPhase::Settle);
+
+  // Completed: the final frame lands on the idle tail and completion is recorded.
+  pumpTo(1650);
+  CHECK(startupPhase == StartupPhase::Done);
+  CHECK(allPixelsAre(leftStrip, COLOR_TAIL));
+  CHECK(allPixelsAre(rightStrip, COLOR_TAIL));
+
+  // Repeated main-loop iterations over a one-minute horizon never restart it.
+  for (uint32_t chunk = 0; chunk < 12u; ++chunk) {
+    pump(5000);
+    CHECK(startupPhase == StartupPhase::Done);
+    CHECK(g_lastLeftRenderer != FrameRenderer::Startup);
+    CHECK(g_lastRightRenderer != FrameRenderer::Startup);
+    CHECK(allPixelsAre(leftStrip, COLOR_TAIL));
+    CHECK(allPixelsAre(rightStrip, COLOR_TAIL));
+  }
+  // Idle dedup: the settled tail is not re-transmitted while looping.
+  clearTx();
+  pump(5000);
+  CHECK(txCount(Pins::LEFT_STRIP) == 0);
+  CHECK(txCount(Pins::RIGHT_STRIP) == 0);
+  CHECK(g_delayCalls == 0);
+
+  // A fixture reset (fresh boot) starts a new lifecycle from CometOut.
+  resetFixture();
+  pumpTo(60);
+  CHECK(startupPhase == StartupPhase::CometOut);
+  CHECK(g_lastLeftRenderer == FrameRenderer::Startup);
+}
+
+// Indicators and hazard must take rendering priority away from the startup
+// greeting immediately, while the startup clock still completes exactly once
+// in the background and never restarts afterwards.
+static void sc_indicator_during_startup_preserves_priority() {
+  pumpTo(100); // comet mid-flight
+  CHECK(g_lastLeftRenderer == FrameRenderer::Startup);
+
+  // Left indicator during startup: left strip must leave the startup renderer.
+  setInput(Pins::LEFT_SWITCH, SWITCH_ACTIVE);
+  pump(60); // debounce (~30 ms) settles
+  CHECK(leftTracker.stable);
+  CHECK(startupPhase != StartupPhase::Done); // lifecycle still running
+  CHECK(g_lastLeftRenderer != FrameRenderer::Startup);
+  CHECK(g_lastRightRenderer != FrameRenderer::Startup); // right shows tail, not comet
+
+  // Held through the natural end: startup completes in the background once.
+  pumpTo(1700);
+  CHECK(startupPhase == StartupPhase::Done);
+
+  // Release: idle tail takes over; the completed startup must not restart.
+  setInput(Pins::LEFT_SWITCH, SWITCH_IDLE);
+  pump(100);
+  CHECK(startupPhase == StartupPhase::Done);
+  CHECK(allPixelsAre(leftStrip, COLOR_TAIL));
+  CHECK(allPixelsAre(rightStrip, COLOR_TAIL));
+  clearTx();
+  pump(2000);
+  CHECK(startupPhase == StartupPhase::Done);
+  CHECK(g_lastLeftRenderer != FrameRenderer::Startup);
+  CHECK(txCount(Pins::LEFT_STRIP) == 0);
+}
+
+// Hazard (both indicators) during startup keeps priority on both strips and
+// still records startup completion exactly once.
+static void sc_hazard_during_startup_preserves_priority() {
+  pumpTo(100);
+  CHECK(g_lastLeftRenderer == FrameRenderer::Startup);
+
+  setInput(Pins::LEFT_SWITCH, SWITCH_ACTIVE);
+  setInput(Pins::RIGHT_SWITCH, SWITCH_ACTIVE);
+  pump(60);
+  CHECK(leftTracker.stable);
+  CHECK(rightTracker.stable);
+  CHECK(startupPhase != StartupPhase::Done);
+  CHECK(g_lastLeftRenderer != FrameRenderer::Startup);
+  CHECK(g_lastRightRenderer != FrameRenderer::Startup);
+
+  pumpTo(1700);
+  CHECK(startupPhase == StartupPhase::Done);
+
+  setInput(Pins::LEFT_SWITCH, SWITCH_IDLE);
+  setInput(Pins::RIGHT_SWITCH, SWITCH_IDLE);
+  pump(100);
+  CHECK(startupPhase == StartupPhase::Done);
+  CHECK(allPixelsAre(leftStrip, COLOR_TAIL));
+  CHECK(allPixelsAre(rightStrip, COLOR_TAIL));
+}
+
 static void sc_brake_raw_vs_debounced_diag() {
   bootToIdle();
   Serial.buf.clear();
@@ -1165,14 +1270,14 @@ static void sc_twin_signal_v3_2_unified_auth() {
   CHECK(TWINSIGNAL_BLE_PROTOCOL_MINOR == 7);
   CHECK(TWINSIGNAL_FW_VERSION_MAJOR == 1);
   CHECK(TWINSIGNAL_FW_VERSION_MINOR == 6);
-  CHECK(TWINSIGNAL_FW_VERSION_PATCH == 2);
+  CHECK(TWINSIGNAL_FW_VERSION_PATCH == 3);
   CHECK(TS_FEATURE_CUSTOM_ANIMATION == 0x00010000u);
   CHECK(TS_FEATURE_CUSTOM_ANIM_LIBRARY == 0x00020000u);
   CHECK((TS_FEATURE_MASK_V3_5 & TS_FEATURE_CUSTOM_ANIMATION) == 0u);
   CHECK((TS_FEATURE_MASK_V3_6 & TS_FEATURE_CUSTOM_ANIM_LIBRARY) == 0u);
   CHECK(TS_FEATURE_MASK_V3_7 == 0x0003FFFFu);
 
-  // 2. Identity & Capabilities packets (the negotiation anchors) report 3.7 / FW 1.6.2.
+  // 2. Identity & Capabilities packets (the negotiation anchors) report 3.7 / FW 1.6.3.
   //    Fields filled exactly as TwinSignalBle::begin() / publishSnapshotAndCaps() fill them.
   {
     TwinSignalDeviceIdentityPacket id{};
@@ -1191,7 +1296,7 @@ static void sc_twin_signal_v3_2_unified_auth() {
     CHECK(id.protocolMinor == 7);
     CHECK(id.firmwareMajor == 1);
     CHECK(id.firmwareMinor == 6);
-    CHECK(id.firmwarePatch == 2);
+    CHECK(id.firmwarePatch == 3);
     CHECK(sizeof(TwinSignalDeviceIdentityPacket) == 16);
     CHECK(sizeof(TwinSignalCapabilitiesPacket) == 20); // v3.4+ keeps 20B layout
     CHECK(sizeof(TwinSignalLightingExtPacket) == 32);
@@ -1205,7 +1310,7 @@ static void sc_twin_signal_v3_2_unified_auth() {
     CHECK(caps.version == 3);
     CHECK(caps.firmwareMajor == 1);
     CHECK(caps.firmwareMinor == 6);
-    CHECK(caps.firmwarePatch == 2);
+    CHECK(caps.firmwarePatch == 3);
   }
 
   // 3. Security flags: every v3.2 bit unchanged, OPTIONAL_AUTH = 0x80 added.
@@ -3459,11 +3564,14 @@ int main() {
   }
   if (RUN_STARTUP_ANIMATION) {
     runScenario("10. startup animation completes to tail light", sc_startup_completes);
+    runScenario("10f. startup lifecycle runs exactly once and never restarts", sc_startup_lifecycle_runs_exactly_once);
     if (ENABLE_BRAKE_INPUT) {
       if (SKIP_STARTUP_ON_BRAKE) {
         runScenario("10. startup animation interrupted by brake", sc_startup_interrupt);
       }
       runScenario("10e. brake overrides startup even with skipStartupOnBrake=false", sc_brake_during_startup_noskip);
+      runScenario("10g. left indicator during startup preserves safety priority", sc_indicator_during_startup_preserves_priority);
+      runScenario("10h. hazard during startup preserves safety priority", sc_hazard_during_startup_preserves_priority);
     }
   } else {
     runScenario("10. boot straight to tail light", sc_boot_straight_to_tail);

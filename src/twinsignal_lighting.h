@@ -6,6 +6,7 @@
 #include <math.h>
 #include <stdint.h>
 #include "twinsignal_config.h"
+#include "twinsignal_math.h"
 #include "twinsignal_preview.h"
 #include "twinsignal_animation.h"
 
@@ -26,17 +27,6 @@ extern FrameRenderer g_lastRightRenderer;
 // ---------------------------------------------------------------------------
 // Math & color helpers
 // ---------------------------------------------------------------------------
-
-inline float clamp01(float v) {
-  if (v < 0.0f) return 0.0f;
-  if (v > 1.0f) return 1.0f;
-  return v;
-}
-
-inline float smoothstep(float t) {
-  t = clamp01(t);
-  return t * t * (3.0f - 2.0f * t);
-}
 
 inline uint32_t lerpColor(uint32_t from, uint32_t to, float t) {
   t = clamp01(t);
