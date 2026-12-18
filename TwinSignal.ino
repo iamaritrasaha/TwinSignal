@@ -414,7 +414,11 @@ void loop() {
   if (previewActive) {
     renderPreviewFrame(preview.config, preview.scenario, preview.elapsedMs);
     presentStrips();
-  } else if (!startupDone && !in.brake) {
+  } else if (!startupDone && !in.brake && !in.left && !in.right) {
+    // Startup greeting renders only while no safety input is active. Brake,
+    // either indicator, or a hazard hand the strips to the safety renderer
+    // immediately; the startup clock keeps advancing in the background and
+    // still completes exactly once (never restarts) via advanceStartupState.
     const uint32_t duration = startupPhaseDurationMs(startupPhase);
     const uint32_t elapsed = now - startupPhaseStart;
     const float t = (duration == 0u) ? 1.0f : clamp01(static_cast<float>(elapsed) / static_cast<float>(duration));
