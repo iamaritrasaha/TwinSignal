@@ -17,7 +17,10 @@
 
 param(
   [string]$OutputDir = '',
-  [ValidateSet('HIGH', 'LOW')]
+  # Production builds are pinned to the qualified active-HIGH brake interface
+  # (TWINSIGNAL_BUILD_CFG:brk_en=1;brk_lvl=HIGH). A LOW request now fails with a
+  # clear preflight error instead of an opaque compile-time static_assert.
+  [ValidateSet('HIGH')]
   [string]$BrakeActiveLevel = 'HIGH',
   [string]$KeyPath = '',
   [string]$ExtraCppFlags = ''

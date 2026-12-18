@@ -628,9 +628,15 @@ uint8_t handleCustomAnimationLibCommand(
           activated = true;
         }
       }
-      if (autoPlayOnBoot) {
+      // The control block must always describe the animation that is actually
+      // playing: track every activation (with or without boot persistence),
+      // otherwise LIB_CAPACITY reports a stale selectedSlot, the phone library
+      // disagrees with the controller, and a later reboot restores an older
+      // animation instead of the one the user last activated.
+      if (activated || autoPlayOnBoot) {
         const uint8_t pbFlags = static_cast<uint8_t>(
-            (loop ? LIB_PLAYBACK_FLAG_LOOP : 0u) | LIB_PLAYBACK_FLAG_BOOT_RESTORE);
+            (loop ? LIB_PLAYBACK_FLAG_LOOP : 0u) |
+            (autoPlayOnBoot ? LIB_PLAYBACK_FLAG_BOOT_RESTORE : 0u));
         if (s_customAnimStore.setSelected(outcome.slotIndex, pbFlags) != StoreResult::Ok) {
           if (req.transferId != 0u) s_customAnimTransfer.finish();
           return TS_STATUS_STORAGE_ERROR;
@@ -639,6 +645,16 @@ uint8_t handleCustomAnimationLibCommand(
       if (req.transferId != 0u) {
         s_customAnimTransfer.finish();
       }
+
+      Serial.printf(
+          "TSLIB save slot=%u len=%u crc=0x%08X verified=%u identical=%u activated=%u sel=%u\r\n",
+          static_cast<unsigned>(outcome.slotIndex),
+          static_cast<unsigned>(outcome.pkgLength),
+          static_cast<unsigned>(outcome.pkgCrc32),
+          outcome.readbackVerified ? 1u : 0u,
+          outcome.skippedIdentical ? 1u : 0u,
+          activated ? 1u : 0u,
+          static_cast<unsigned>(s_customAnimStore.selectedSlot()));
 
       s_customAnimLibPayload[0] = outcome.slotIndex;
       s_customAnimLibPayload[1] = static_cast<uint8_t>(
@@ -701,13 +717,24 @@ uint8_t handleCustomAnimationLibCommand(
             s_customAnimLibScratch, pkgLen, ctx.nowMs, suppress, loop);
         if (actRes != Result::Ok) return animationResultStatus(actRes);
         s_animationEngine.stop(ctx.nowMs);
-        if (persist) {
+        // Track the activated animation as the store selection even when the
+        // caller did not request boot persistence (see the SAVE handler note).
+        {
           const uint8_t pb = static_cast<uint8_t>(
-              (loop ? LIB_PLAYBACK_FLAG_LOOP : 0u) | LIB_PLAYBACK_FLAG_BOOT_RESTORE);
+              (loop ? LIB_PLAYBACK_FLAG_LOOP : 0u) |
+              (persist ? LIB_PLAYBACK_FLAG_BOOT_RESTORE : 0u));
           if (s_customAnimStore.setSelected(req.slotIndex, pb) != StoreResult::Ok) {
             return TS_STATUS_STORAGE_ERROR;
           }
         }
+        Serial.printf(
+            "TSLIB select slot=%u action=%u loop=%u boot=%u state=%u crc=0x%08X\r\n",
+            static_cast<unsigned>(req.slotIndex),
+            static_cast<unsigned>(req.action),
+            loop ? 1u : 0u,
+            persist ? 1u : 0u,
+            static_cast<unsigned>(s_customAnimEngine.state()),
+            static_cast<unsigned>(s_customAnimEngine.crc32()));
       } else if (req.action == TS_CUSTOM_ANIM_ACTION_SELECT_PERSIST_ONLY) {
         if (req.slotIndex != 0xFFu) {
           VerifyOutcome v{};
@@ -1206,6 +1233,13 @@ void begin(TwinSignalRuntimeConfig& cfg, ConfigApplyFn onConfigApplied, bool bra
   initAuthState(millis());
 
   if (s_customAnimFlash.init() && s_customAnimStore.init(&s_customAnimFlash)) {
+    Serial.printf(
+        "TSLIB store ready slots=%u used=%u corrupt=%u sel=%u boot=%u\r\n",
+        static_cast<unsigned>(s_customAnimStore.totalSlots()),
+        static_cast<unsigned>(s_customAnimStore.usedSlots()),
+        static_cast<unsigned>(s_customAnimStore.corruptSlots()),
+        static_cast<unsigned>(s_customAnimStore.selectedSlot()),
+        s_customAnimStore.autoPlayOnBoot() ? 1u : 0u);
     const uint8_t sel = s_customAnimStore.selectedSlot();
     if (sel < s_customAnimStore.totalSlots() && s_customAnimStore.autoPlayOnBoot()) {
       uint16_t pkgLen = 0u;
@@ -1218,8 +1252,18 @@ void begin(TwinSignalRuntimeConfig& cfg, ConfigApplyFn onConfigApplied, bool bra
             millis(),
             true,
             s_customAnimStore.selectedLoop());
+        Serial.printf(
+            "TSLIB boot-restore slot=%u len=%u state=%u crc=0x%08X\r\n",
+            static_cast<unsigned>(sel),
+            static_cast<unsigned>(pkgLen),
+            static_cast<unsigned>(s_customAnimEngine.state()),
+            static_cast<unsigned>(s_customAnimEngine.crc32()));
+      } else {
+        Serial.println("TSLIB boot-restore read failed; selected slot unreadable");
       }
     }
+  } else {
+    Serial.println("TSLIB store unavailable (SPIFFS partition missing or too small)");
   }
 
   if (!NimBLEDevice::init(TWINSIGNAL_BLE_DEVICE_NAME)) return;

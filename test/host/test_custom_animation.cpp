@@ -711,6 +711,271 @@ void testPersistentFlashStoreLifecycleAndCrashRecovery() {
   CHECK(rebooted3.usedSlots() == 2u);
 }
 
+// Distinctive-package builder used by the library lifecycle test: every
+// keyframe paints one exact signature color, so selecting A vs B produces
+// visibly different (and exactly assertable) rendered frames.
+std::vector<uint8_t> makeDistinctPackage(
+    uint8_t presetCode,
+    uint8_t idleR, uint8_t idleG, uint8_t idleB,
+    uint8_t sigR, uint8_t sigG, uint8_t sigB
+) {
+  const size_t bodySize = HEADER_BYTES + 3u * KEYFRAME_ENTRY_BYTES;
+  std::vector<uint8_t> out(bodySize + TRAILER_CRC_BYTES, 0u);
+  memcpy(out.data(), "TSAN", 4u);
+  out[4] = SCHEMA_VERSION;
+  out[5] = presetCode;
+  out[6] = FLAG_SYMMETRICAL | FLAG_RAM_ONLY;
+  out[7] = 255u;  // package brightness: full scale, no encodeScaledPixel rescale
+  out[8] = 100u;  // speed 100%: timeline == wall clock
+  out[9] = 12u;
+  out[10] = 12u;
+  TwinSignalAnimation::writeU16(out.data() + 11u, 300u);
+  out[13] = idleR; out[14] = idleG; out[15] = idleB;
+  out[16] = idleR; out[17] = idleG; out[18] = idleB;
+  out[19] = 0u;   // no volleys
+  out[20] = 3u;   // 3 contiguous SOLID_IDLE keyframes of 100 ms each
+  size_t off = HEADER_BYTES;
+  for (uint8_t i = 0u; i < 3u; ++i) {
+    TwinSignalAnimation::writeU16(out.data() + off, static_cast<uint16_t>(i * 100u));
+    TwinSignalAnimation::writeU16(out.data() + off + 2u, static_cast<uint16_t>((i + 1u) * 100u));
+    out[off + 4u] = i;
+    out[off + 5u] = EFFECT_SOLID_IDLE;
+    out[off + 6u] = sigR; out[off + 7u] = sigG; out[off + 8u] = sigB;
+    out[off + 9u] = sigR; out[off + 10u] = sigG; out[off + 11u] = sigB;
+    out[off + 12u] = 255u; out[off + 13u] = 255u;
+    off += KEYFRAME_ENTRY_BYTES;
+  }
+  refreshCrc(out);
+  return out;
+}
+
+void testLibrarySixteenSlotDistinctiveABSelectRebootLifecycle() {
+  // Full product shape: 2 control sectors + 2 sectors per slot x 16 slots.
+  SimulatedFlashBackend flash(2u + 2u * static_cast<size_t>(MAX_LIB_SLOTS));
+  CustomAnimationStore store;
+  CHECK(store.init(&flash));
+  CHECK(store.totalSlots() == MAX_LIB_SLOTS);
+  CHECK(store.usedSlots() == 0u);
+
+  const std::vector<uint8_t> pkgA =
+      makeDistinctPackage(PRESET_CENTER_EXPAND, 0u, 40u, 0u, 0u, 200u, 0u);
+  const std::vector<uint8_t> pkgB =
+      makeDistinctPackage(PRESET_PULSE_WAVE, 40u, 0u, 0u, 0u, 0u, 200u);
+  uint8_t idA[LIB_ID_BYTES];
+  uint8_t idB[LIB_ID_BYTES];
+  makeAnimId(0x10, idA);
+  makeAnimId(0x20, idB);
+  const uint8_t* nameA = reinterpret_cast<const uint8_t*>("Alpha Green");
+  const uint8_t* nameB = reinterpret_cast<const uint8_t*>("Beta Blue");
+  const uint8_t nameALen = 11u;
+  const uint8_t nameBLen = 9u;
+
+  Package parsedA{};
+  CHECK(parsePackage(pkgA.data(), pkgA.size(), parsedA) == Result::Ok);
+  bool deleted = false;
+  uint32_t prevCrc = 0u;
+
+  // 1. Save A: verified readback, CRC and ID must echo the request.
+  SaveOutcome out{};
+  CHECK(store.saveAnimation(
+            idA, nameA, nameALen, pkgA.data(), static_cast<uint16_t>(pkgA.size()),
+            0xFFu, true, 100u, out) == StoreResult::Ok);
+  const uint8_t slotA = out.slotIndex;
+  CHECK(slotA < MAX_LIB_SLOTS);
+  CHECK(out.readbackVerified);
+  CHECK(out.skippedIdentical == false);
+  CHECK(out.pkgLength == pkgA.size());
+  CHECK(out.pkgCrc32 == parsedA.crc32);
+  CHECK(memcmp(store.slot(slotA)->animId, idA, LIB_ID_BYTES) == 0);
+
+  // 2. Fill all 16 slots; a 17th distinct save must report StorageFull.
+  for (uint8_t i = 0u; i + 2u < MAX_LIB_SLOTS + 2u && i < MAX_LIB_SLOTS - 1u; ++i) {
+    uint8_t fillerId[LIB_ID_BYTES];
+    makeAnimId(static_cast<uint8_t>(0x40 + i), fillerId);
+    std::vector<uint8_t> filler = makeDistinctPackage(
+        PRESET_ENERGY_SPIN_UP, 30u, 30u, 0u, 60u, 60u, 60u);
+    CHECK(store.saveAnimation(
+              fillerId, reinterpret_cast<const uint8_t*>("Filler"), 6u,
+              filler.data(), static_cast<uint16_t>(filler.size()),
+              0xFFu, false, 110u, out) == StoreResult::Ok);
+  }
+  CHECK(store.usedSlots() == MAX_LIB_SLOTS);
+  uint8_t idX[LIB_ID_BYTES];
+  makeAnimId(0xAA, idX);
+  CHECK(store.saveAnimation(
+            idX, reinterpret_cast<const uint8_t*>("Extra"), 5u,
+            pkgB.data(), static_cast<uint16_t>(pkgB.size()),
+            0xFFu, false, 120u, out) == StoreResult::StorageFull);
+
+  // Re-saving an existing ID while full upserts its own slot instead of failing.
+  CHECK(store.saveAnimation(
+            idA, nameA, nameALen, pkgA.data(), static_cast<uint16_t>(pkgA.size()),
+            0xFFu, true, 130u, out) == StoreResult::Ok);
+  CHECK(out.slotIndex == slotA);
+  CHECK(out.skippedIdentical);
+
+  // 3. Select A (loop + boot restore), then reboot: selection, flags and the
+  //    exact uploaded bytes must survive.
+  CHECK(store.setSelected(slotA, LIB_PLAYBACK_FLAG_LOOP | LIB_PLAYBACK_FLAG_BOOT_RESTORE) ==
+        StoreResult::Ok);
+  CustomAnimationStore boot1;
+  CHECK(boot1.init(&flash));
+  CHECK(boot1.usedSlots() == MAX_LIB_SLOTS);
+  CHECK(boot1.selectedSlot() == slotA);
+  CHECK(boot1.autoPlayOnBoot());
+  CHECK(boot1.selectedLoop());
+
+  std::vector<uint8_t> back(MAX_PACKAGE_BYTES, 0u);
+  uint16_t backLen = 0u;
+  CHECK(boot1.readPackage(slotA, back.data(), back.size(), backLen) == StoreResult::Ok);
+  CHECK(backLen == pkgA.size());
+  CHECK(memcmp(back.data(), pkgA.data(), pkgA.size()) == 0);
+
+  // 4. The playback engine must activate the recovered record and render A's
+  //    exact signature color at t=50 ms (not the default, not B).
+  CustomAnimationEngine engine;
+  CHECK(engine.commitAndActivate(back.data(), backLen, 0u, false, boot1.selectedLoop()) ==
+        Result::Ok);
+  CHECK(engine.crc32() == parsedA.crc32);
+  engine.tick(50u, false);
+  Adafruit_NeoPixel left(12u, 4, NEO_GRB + NEO_KHZ800);
+  Adafruit_NeoPixel right(12u, 5, NEO_GRB + NEO_KHZ800);
+  CHECK(engine.render(50u, left, right, 255u));
+  for (uint16_t i = 0u; i < 12u; ++i) {
+    CHECK(left.getPixelColor(i) == Adafruit_NeoPixel::Color(0u, 200u, 0u));
+    CHECK(right.getPixelColor(i) == Adafruit_NeoPixel::Color(0u, 200u, 0u));
+  }
+
+  // 5. Free one filler slot, then save B (distinct ID, visibly different
+  //    frames) after the reboot; the store stays at 16/16 used.
+  const uint8_t freedSlot = static_cast<uint8_t>((slotA + 1u) % MAX_LIB_SLOTS);
+  CHECK(freedSlot != slotA);
+  CHECK(boot1.deleteSlot(freedSlot, deleted, prevCrc) == StoreResult::Ok);
+  CHECK(deleted);
+  CHECK(boot1.usedSlots() == MAX_LIB_SLOTS - 1u);
+  CHECK(boot1.saveAnimation(
+            idB, nameB, nameBLen, pkgB.data(), static_cast<uint16_t>(pkgB.size()),
+            0xFFu, true, 200u, out) == StoreResult::Ok);
+  const uint8_t slotB = out.slotIndex;
+  CHECK(slotB != slotA);
+  CHECK(out.readbackVerified);
+  CHECK(boot1.usedSlots() == MAX_LIB_SLOTS);
+
+  // 6. Select B: engine must switch to B's exact frames; selection tracks B.
+  Package parsedB{};
+  CHECK(parsePackage(pkgB.data(), pkgB.size(), parsedB) == Result::Ok);
+  CHECK(boot1.setSelected(slotB, LIB_PLAYBACK_FLAG_LOOP) == StoreResult::Ok);
+  CHECK(boot1.readPackage(slotB, back.data(), back.size(), backLen) == StoreResult::Ok);
+  CHECK(backLen == pkgB.size());
+  CHECK(memcmp(back.data(), pkgB.data(), pkgB.size()) == 0);
+  CHECK(engine.commitAndActivate(back.data(), backLen, 0u, false, true) == Result::Ok);
+  CHECK(engine.crc32() == parsedB.crc32);
+  engine.tick(50u, false);
+  CHECK(engine.render(50u, left, right, 255u));
+  for (uint16_t i = 0u; i < 12u; ++i) {
+    CHECK(left.getPixelColor(i) == Adafruit_NeoPixel::Color(0u, 0u, 200u));
+    CHECK(right.getPixelColor(i) == Adafruit_NeoPixel::Color(0u, 0u, 200u));
+  }
+
+  // 7. Switch back to A: A must render again (A -> B -> A round trip).
+  CHECK(boot1.setSelected(slotA, LIB_PLAYBACK_FLAG_LOOP) == StoreResult::Ok);
+  CHECK(boot1.readPackage(slotA, back.data(), back.size(), backLen) == StoreResult::Ok);
+  CHECK(engine.commitAndActivate(back.data(), backLen, 0u, false, true) == Result::Ok);
+  CHECK(engine.crc32() == parsedA.crc32);
+  engine.tick(50u, false);
+  CHECK(engine.render(50u, left, right, 255u));
+  for (uint16_t i = 0u; i < 12u; ++i) {
+    CHECK(left.getPixelColor(i) == Adafruit_NeoPixel::Color(0u, 200u, 0u));
+  }
+
+  // 8. Boot-flag semantics: the last activation carried no BOOT_RESTORE flag,
+  //    so a reboot must retain the selection but NOT auto-play it.
+  CustomAnimationStore boot2;
+  CHECK(boot2.init(&flash));
+  CHECK(boot2.selectedSlot() == slotA);
+  CHECK(boot2.selectedLoop());
+  CHECK(!boot2.autoPlayOnBoot());
+
+  // 9. Deleting the selected slot clears the selection (no dangling reference).
+  CHECK(boot2.deleteSlot(slotA, deleted, prevCrc) == StoreResult::Ok);
+  CHECK(deleted);
+  CHECK(boot2.selectedSlot() == 0xFFu);
+  // A brand-new ID reuses the freed slot (lowest-first free-slot search).
+  CHECK(boot2.saveAnimation(
+            idX, reinterpret_cast<const uint8_t*>("Extra"), 5u,
+            pkgB.data(), static_cast<uint16_t>(pkgB.size()),
+            0xFFu, true, 300u, out) == StoreResult::Ok);
+  CHECK(out.slotIndex == slotA);
+}
+
+// Shared golden TSAN vector: the exact 67 bytes also asserted by the Android suite
+// (TwinSignalControllerLibraryProtocolTest#goldenTsanPackageParsesWithMatchingCrcAndFields).
+// Both sides must agree byte-for-byte on serialization, layout and CRC32.
+void testSharedGoldenTsanVector() {
+  static const char* kGoldenHex =
+      "5453414E010303FF640C0C2C010028000028000003"
+      "00006400000000C80000C800FFFF"
+      "6400C800010000C80000C800FFFF"
+      "C8002C01020000C80000C800FFFF"
+      "B3403C33";
+  auto nibble = [](char c) -> uint8_t {
+    if (c >= '0' && c <= '9') return static_cast<uint8_t>(c - '0');
+    if (c >= 'A' && c <= 'F') return static_cast<uint8_t>(c - 'A' + 10);
+    if (c >= 'a' && c <= 'f') return static_cast<uint8_t>(c - 'a' + 10);
+    return 0u;
+  };
+  std::vector<uint8_t> golden;
+  for (size_t i = 0u; kGoldenHex[i] != '\0' && kGoldenHex[i + 1u] != '\0'; i += 2u) {
+    golden.push_back(
+        static_cast<uint8_t>((nibble(kGoldenHex[i]) << 4) | nibble(kGoldenHex[i + 1u])));
+  }
+  CHECK(golden.size() == 67u);
+
+  // The distinctive-package builder must reproduce the exact golden bytes:
+  // CENTER_EXPAND preset, idle/cooldown color (0,40,0), signature color (0,200,0).
+  const std::vector<uint8_t> built =
+      makeDistinctPackage(PRESET_CENTER_EXPAND, 0u, 40u, 0u, 0u, 200u, 0u);
+  CHECK(built.size() == golden.size());
+  CHECK(std::memcmp(built.data(), golden.data(), golden.size()) == 0);
+
+  Package parsed{};
+  CHECK(parsePackage(golden.data(), golden.size(), parsed) == Result::Ok);
+  CHECK(parsed.presetCode == PRESET_CENTER_EXPAND);
+  CHECK(parsed.brightness == 255u);
+  CHECK(parsed.speedPct == 100u);
+  CHECK(parsed.leftPixelCount == 12u);
+  CHECK(parsed.rightPixelCount == 12u);
+  CHECK(!parsed.leftReverseSweep);
+  CHECK(!parsed.rightReverseSweep);
+  CHECK(parsed.totalDurationMs == 300u);
+  CHECK(parsed.volleyCount == 0u);
+  CHECK(parsed.keyframeCount == 3u);
+  CHECK(parsed.crc32 == 0x333C40B3u);
+  CHECK(parsed.idleColor.r == 0u && parsed.idleColor.g == 40u && parsed.idleColor.b == 0u);
+  CHECK(parsed.cooldownTarget.r == 0u && parsed.cooldownTarget.g == 40u &&
+        parsed.cooldownTarget.b == 0u);
+  CHECK(parsed.keyframes[0].startMs == 0u && parsed.keyframes[0].endMs == 100u);
+  CHECK(parsed.keyframes[1].startMs == 100u && parsed.keyframes[1].endMs == 200u);
+  CHECK(parsed.keyframes[2].startMs == 200u && parsed.keyframes[2].endMs == 300u);
+  for (uint8_t i = 0u; i < 3u; ++i) {
+    CHECK(parsed.keyframes[i].phaseIndex == i);
+    CHECK(parsed.keyframes[i].effectMode == EFFECT_SOLID_IDLE);
+    CHECK(parsed.keyframes[i].startColor.r == 0u);
+    CHECK(parsed.keyframes[i].startColor.g == 200u);
+    CHECK(parsed.keyframes[i].startColor.b == 0u);
+    CHECK(parsed.keyframes[i].endColor.r == 0u);
+    CHECK(parsed.keyframes[i].endColor.g == 200u);
+    CHECK(parsed.keyframes[i].endColor.b == 0u);
+    CHECK(parsed.keyframes[i].intensityStart == 255u);
+    CHECK(parsed.keyframes[i].intensityEnd == 255u);
+  }
+
+  // One flipped body byte must be rejected by CRC verification.
+  auto corrupted = golden;
+  corrupted[30u] = static_cast<uint8_t>(corrupted[30u] ^ 0x01u);
+  CHECK(parsePackage(corrupted.data(), corrupted.size(), parsed) == Result::ChecksumMismatch);
+}
+
 } // namespace
 
 int main() {
@@ -720,6 +985,8 @@ int main() {
   testAsymmetricalStripsReverseSweepAndSpeed();
   testV36ProtocolAndAuthPolicy();
   testPersistentFlashStoreLifecycleAndCrashRecovery();
+  testLibrarySixteenSlotDistinctiveABSelectRebootLifecycle();
+  testSharedGoldenTsanVector();
   if (failures != 0) {
     std::printf("Custom animation suite: %d/%d checks failed\n", failures, checks);
     return 1;
