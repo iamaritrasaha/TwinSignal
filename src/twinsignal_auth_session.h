@@ -975,9 +975,6 @@ public:
 
   const uint8_t* authorizedClientId() const { return authorizedClientId_; }
   const uint8_t* sessionMacKey() const { return sessionMacKey_; }
-  bool hasPendingChallenge(uint16_t connHandle) const {
-    return pending_ && pendingConn_ == connHandle;
-  }
 
   void clearChallenge() {
     pending_ = false;

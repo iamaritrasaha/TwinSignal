@@ -11,6 +11,7 @@
 #include "twinsignal_animation.h"
 #include "twinsignal_ble_protocol.h"
 #include "twinsignal_config.h"
+#include "twinsignal_math.h"
 
 namespace TwinSignalCustomAnimation {
 
@@ -92,17 +93,6 @@ struct Package {
   Volley volleys[MAX_VOLLEYS]{};
   Keyframe keyframes[MAX_FRAMES]{};
 };
-
-inline float clamp01(float v) {
-  if (v < 0.0f) return 0.0f;
-  if (v > 1.0f) return 1.0f;
-  return v;
-}
-
-inline float smoothstep(float v) {
-  const float t = clamp01(v);
-  return t * t * (3.0f - 2.0f * t);
-}
 
 inline uint8_t lerpChannel(uint8_t from, uint8_t to, float t) {
   const float p = clamp01(t);
@@ -299,7 +289,6 @@ class CustomAnimationEngine {
     return true;
   }
 
-  void setLoop(bool loop) { loop_ = loop; }
   bool loop() const { return loop_; }
   const uint8_t* activeRawBytes() const { return activeRawLen_ > 0u ? activeRaw_ : nullptr; }
   size_t activeRawLength() const { return activeRawLen_; }
@@ -703,7 +692,6 @@ class CustomUploadTransfer {
   bool active() const { return active_; }
   uint16_t transferId() const { return transferId_; }
   uint16_t chunkCount() const { return chunkCount_; }
-  uint16_t receivedCount() const { return receivedCount_; }
   bool isCompleteFor(uint16_t tid) const {
     return active_ && tid == transferId_ && receivedCount_ == chunkCount_;
   }

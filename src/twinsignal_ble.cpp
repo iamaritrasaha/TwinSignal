@@ -41,6 +41,24 @@ std::atomic<bool> s_diagSub{false};
 std::atomic<bool> s_resSub{false};
 std::atomic<bool> s_previewSub{false};
 std::atomic<bool> s_animationStateSub{false};
+
+// Emits a characteristic notification only when the link is up, the central
+// has subscribed to that characteristic, and a connection handle is known.
+// Call sites keep their own setValue ordering; this guards only the notify.
+void notifySubscribed(NimBLECharacteristic* characteristic,
+                      const std::atomic<bool>& subscribed,
+                      const void* data,
+                      size_t length) {
+  if (characteristic == nullptr ||
+      !s_connected.load(std::memory_order_acquire) ||
+      !subscribed.load(std::memory_order_acquire)) {
+    return;
+  }
+  const uint16_t conn = s_connHandle.load(std::memory_order_acquire);
+  if (conn == BLE_HS_CONN_HANDLE_NONE) return;
+  characteristic->notify(reinterpret_cast<const uint8_t*>(data), length, conn);
+}
+
 std::atomic<bool> s_previewDisconnectPending{false};
 std::atomic<bool> s_previewConnectionResetPending{false};
 std::atomic<bool> s_animationDisconnectPending{false};
@@ -138,13 +156,8 @@ void publishAnimationStatus(uint32_t nowMs, bool forceNotify = false) {
   s_animationStateChar->setValue(reinterpret_cast<const uint8_t*>(&status), sizeof(status));
   const bool notify = forceNotify || stateChanged ||
                       static_cast<uint32_t>(nowMs - s_lastAnimationStatusMs) >= 1000u;
-  if (notify &&
-      s_connected.load(std::memory_order_acquire) &&
-      s_animationStateSub.load(std::memory_order_acquire)) {
-    const uint16_t conn = s_connHandle.load(std::memory_order_acquire);
-    if (conn != BLE_HS_CONN_HANDLE_NONE) {
-      s_animationStateChar->notify(reinterpret_cast<const uint8_t*>(&status), sizeof(status), conn);
-    }
+  if (notify) {
+    notifySubscribed(s_animationStateChar, s_animationStateSub, &status, sizeof(status));
   }
   if (notify) s_lastAnimationStatusMs = nowMs;
   lastStatus = comparable;
@@ -175,10 +188,8 @@ void publishPreviewState(uint32_t nowMs, bool notify) {
   const TwinSignalPreviewStatePacket state = twinsignalPreviewStatePacket(
       s_previewSession, nowMs, s_previewBrakeInputEnabled);
   s_previewStateChar->setValue(reinterpret_cast<const uint8_t*>(&state), sizeof(state));
-  const uint16_t conn = s_connHandle.load(std::memory_order_acquire);
-  if (notify && s_connected.load(std::memory_order_acquire) &&
-      s_previewSub.load(std::memory_order_acquire) && conn != BLE_HS_CONN_HANDLE_NONE) {
-    s_previewStateChar->notify(reinterpret_cast<const uint8_t*>(&state), sizeof(state), conn);
+  if (notify) {
+    notifySubscribed(s_previewStateChar, s_previewSub, &state, sizeof(state));
   }
 }
 
@@ -202,12 +213,7 @@ void sendResult(
   }
   if (s_resChar) {
     s_resChar->setValue(reinterpret_cast<const uint8_t*>(&res), sizeof(res));
-    const uint16_t conn = s_connHandle.load(std::memory_order_acquire);
-    if (s_connected.load(std::memory_order_acquire) &&
-        s_resSub.load(std::memory_order_acquire) &&
-        conn != BLE_HS_CONN_HANDLE_NONE) {
-      s_resChar->notify(reinterpret_cast<const uint8_t*>(&res), sizeof(res), conn);
-    }
+    notifySubscribed(s_resChar, s_resSub, &res, sizeof(res));
   }
 }
 
@@ -474,333 +480,356 @@ bool isCustomAnimationCommand(uint8_t opcode) {
   return opcode >= TS_OP_CUSTOM_ANIM_BEGIN && opcode <= TS_OP_CUSTOM_ANIM_LIB_RENAME;
 }
 
+// Per-opcode handlers for the custom animation library commands. Each keeps
+// its original validation order, status codes, and payload layout; the
+// dispatcher below only clears the reply buffer and routes.
+uint8_t libCmdCapacity(const uint8_t* payload, uint16_t plen, CommandContext& ctx) {
+  (void)payload;
+  (void)ctx;
+  using namespace TwinSignalCustomAnimation;
+  if (plen != 0u) return TS_STATUS_INVALID_PARAM;
+  const uint8_t pbFlags =
+      (s_customAnimEngine.state() == PlaybackState::Running ? LIB_PLAYBACK_FLAG_PLAYING : 0u) |
+      (s_customAnimEngine.loop() ? LIB_PLAYBACK_FLAG_LOOP : 0u) |
+      (s_customAnimStore.autoPlayOnBoot() ? LIB_PLAYBACK_FLAG_BOOT_RESTORE : 0u) |
+      (s_customAnimEngine.state() == PlaybackState::Completed ? LIB_PLAYBACK_FLAG_COMPLETED : 0u);
+  s_customAnimLibPayload[0] = 1u;
+  s_customAnimLibPayload[1] = s_customAnimStore.isReady() ? 1u : 0u;
+  s_customAnimLibPayload[2] = s_customAnimStore.totalSlots();
+  s_customAnimLibPayload[3] = s_customAnimStore.usedSlots();
+  s_customAnimLibPayload[4] = s_customAnimStore.selectedSlot();
+  s_customAnimLibPayload[5] = pbFlags;
+  s_customAnimLibPayload[6] = static_cast<uint8_t>(MAX_PACKAGE_BYTES / 16u);
+  s_customAnimLibPayload[7] = s_customAnimStore.corruptSlots();
+  s_hasCustomAnimLibPayload = true;
+  return TS_STATUS_OK;
+}
+
+uint8_t libCmdList(const uint8_t* payload, uint16_t plen, CommandContext& ctx) {
+  (void)ctx;
+  using namespace TwinSignalCustomAnimation;
+  if (plen != sizeof(TwinSignalCustomAnimLibListPayload)) return TS_STATUS_INVALID_PARAM;
+  if (!s_customAnimStore.isReady()) return TS_STATUS_STORAGE_ERROR;
+  if (payload[0] != 0u) return TS_STATUS_INVALID_PARAM;
+  s_customAnimLibPayload[0] = s_customAnimStore.totalSlots();
+  s_customAnimLibPayload[1] = s_customAnimStore.usedSlots();
+  s_customAnimLibPayload[2] = s_customAnimStore.selectedSlot();
+  s_customAnimLibPayload[3] = s_customAnimStore.corruptSlots();
+  TwinSignalAnimation::writeU16(s_customAnimLibPayload + 4u, s_customAnimStore.occupiedMask());
+  TwinSignalAnimation::writeU16(s_customAnimLibPayload + 6u, s_customAnimStore.corruptMask());
+  s_hasCustomAnimLibPayload = true;
+  return TS_STATUS_OK;
+}
+
+uint8_t libCmdMeta(const uint8_t* payload, uint16_t plen, CommandContext& ctx) {
+  (void)ctx;
+  using namespace TwinSignalCustomAnimation;
+  if (plen != sizeof(TwinSignalCustomAnimLibMetaPayload)) return TS_STATUS_INVALID_PARAM;
+  if (!s_customAnimStore.isReady()) return TS_STATUS_STORAGE_ERROR;
+  const uint8_t slotIdx = payload[0];
+  const uint8_t chunkIdx = payload[1];
+  const SlotMetadata* meta = s_customAnimStore.slot(slotIdx);
+  if (meta == nullptr || chunkIdx > 6u) return TS_STATUS_INVALID_PARAM;
+  if (chunkIdx == 0u) {
+    const uint8_t flags =
+        (meta->occupied ? 0x01u : 0x00u) |
+        (meta->loop ? 0x02u : 0x00u) |
+        (s_customAnimStore.selectedSlot() == slotIdx ? 0x04u : 0x00u) |
+        (meta->corrupt ? 0x08u : 0x00u) |
+        static_cast<uint8_t>((meta->schemaVersion & 0x0Fu) << 4u);
+    s_customAnimLibPayload[0] = slotIdx;
+    s_customAnimLibPayload[1] = flags;
+    TwinSignalAnimation::writeU16(s_customAnimLibPayload + 2u, meta->pkgLength);
+    TwinSignalAnimation::writeU32(s_customAnimLibPayload + 4u, meta->pkgCrc32);
+  } else if (chunkIdx == 1u) {
+    memcpy(s_customAnimLibPayload, meta->animId, 8u);
+  } else if (chunkIdx == 2u) {
+    memcpy(s_customAnimLibPayload, meta->animId + 8u, 8u);
+  } else if (chunkIdx == 3u) {
+    memcpy(s_customAnimLibPayload, meta->name, 8u);
+  } else if (chunkIdx == 4u) {
+    memcpy(s_customAnimLibPayload, meta->name + 8u, 8u);
+  } else if (chunkIdx == 5u) {
+    memcpy(s_customAnimLibPayload, meta->name + 16u, 8u);
+  } else {
+    s_customAnimLibPayload[0] = meta->nameLen;
+    s_customAnimLibPayload[1] = meta->presetCode;
+    TwinSignalAnimation::writeU16(s_customAnimLibPayload + 2u, meta->totalDurationMs);
+    TwinSignalAnimation::writeU32(s_customAnimLibPayload + 4u, meta->updatedEpochSec);
+  }
+  s_hasCustomAnimLibPayload = true;
+  return TS_STATUS_OK;
+}
+
+uint8_t libCmdSave(const uint8_t* payload, uint16_t plen, CommandContext& ctx) {
+  using namespace TwinSignalCustomAnimation;
+  if (plen != sizeof(TwinSignalCustomAnimLibSavePayload)) return TS_STATUS_INVALID_PARAM;
+  if (!s_customAnimStore.isReady()) return TS_STATUS_STORAGE_ERROR;
+  TwinSignalCustomAnimLibSavePayload req{};
+  memcpy(&req, payload, sizeof(req));
+  if (req.nameLen == 0u || req.nameLen > LIB_NAME_MAX_BYTES) {
+    return TS_STATUS_INVALID_PARAM;
+  }
+
+  const uint8_t* srcBytes = nullptr;
+  uint16_t srcLen = 0u;
+  if (req.transferId != 0u) {
+    if (!s_customAnimTransfer.active()) return TS_STATUS_INVALID_STATE;
+    if (req.transferId != s_customAnimTransfer.transferId()) return TS_STATUS_INVALID_PARAM;
+    if (!s_customAnimTransfer.isCompleteFor(req.transferId)) return TS_STATUS_INCOMPLETE;
+    srcBytes = s_customAnimTransfer.stagedBytes();
+    srcLen = s_customAnimTransfer.stagedLength();
+  } else {
+    srcBytes = s_customAnimEngine.activeRawBytes();
+    srcLen = static_cast<uint16_t>(s_customAnimEngine.activeRawLength());
+    if (srcBytes == nullptr || srcLen < MIN_PACKAGE_BYTES) {
+      return TS_STATUS_INVALID_STATE;
+    }
+  }
+
+  Package checkPkg{};
+  const Result parseRes = parsePackage(srcBytes, srcLen, checkPkg);
+  if (parseRes != Result::Ok) {
+    if (req.transferId != 0u) s_customAnimTransfer.finish();
+    return animationResultStatus(parseRes);
+  }
+  if (req.expectedCrc32 != 0u && checkPkg.crc32 != req.expectedCrc32) {
+    if (req.transferId != 0u) s_customAnimTransfer.finish();
+    return TS_STATUS_CHECKSUM;
+  }
+
+  const bool activateAfterSave = (req.flags & 0x01u) != 0u;
+  const bool loop = (req.flags & 0x02u) != 0u;
+  const bool autoPlayOnBoot = (req.flags & 0x04u) != 0u;
+
+  SaveOutcome outcome{};
+  const StoreResult saveRes = s_customAnimStore.saveAnimation(
+      req.animId,
+      req.name,
+      req.nameLen,
+      srcBytes,
+      srcLen,
+      req.slotHint,
+      loop,
+      req.updatedEpochSec,
+      outcome);
+  if (saveRes != StoreResult::Ok) {
+    if (saveRes == StoreResult::ChecksumMismatch || saveRes == StoreResult::InvalidPackage) {
+      if (req.transferId != 0u) s_customAnimTransfer.finish();
+    }
+    return storeResultStatus(saveRes);
+  }
+
+  bool activated = false;
+  if (activateAfterSave) {
+    const bool suppress = !TwinSignalAnimation::canRenderDecorative(
+        ctx.brakeActive,
+        ctx.leftActive,
+        ctx.rightActive,
+        false,
+        s_previewSession.state != TS_PREVIEW_INACTIVE);
+    if (s_customAnimEngine.commitAndActivate(srcBytes, srcLen, ctx.nowMs, suppress, loop) ==
+        Result::Ok) {
+      s_animationEngine.stop(ctx.nowMs);
+      activated = true;
+    }
+  }
+  // The control block must always describe the animation that is actually
+  // playing: track every activation (with or without boot persistence),
+  // otherwise LIB_CAPACITY reports a stale selectedSlot, the phone library
+  // disagrees with the controller, and a later reboot restores an older
+  // animation instead of the one the user last activated.
+  if (activated || autoPlayOnBoot) {
+    const uint8_t pbFlags = static_cast<uint8_t>(
+        (loop ? LIB_PLAYBACK_FLAG_LOOP : 0u) |
+        (autoPlayOnBoot ? LIB_PLAYBACK_FLAG_BOOT_RESTORE : 0u));
+    if (s_customAnimStore.setSelected(outcome.slotIndex, pbFlags) != StoreResult::Ok) {
+      if (req.transferId != 0u) s_customAnimTransfer.finish();
+      return TS_STATUS_STORAGE_ERROR;
+    }
+  }
+  if (req.transferId != 0u) {
+    s_customAnimTransfer.finish();
+  }
+
+  Serial.printf(
+      "TSLIB save slot=%u len=%u crc=0x%08X verified=%u identical=%u activated=%u sel=%u\r\n",
+      static_cast<unsigned>(outcome.slotIndex),
+      static_cast<unsigned>(outcome.pkgLength),
+      static_cast<unsigned>(outcome.pkgCrc32),
+      outcome.readbackVerified ? 1u : 0u,
+      outcome.skippedIdentical ? 1u : 0u,
+      activated ? 1u : 0u,
+      static_cast<unsigned>(s_customAnimStore.selectedSlot()));
+
+  s_customAnimLibPayload[0] = outcome.slotIndex;
+  s_customAnimLibPayload[1] = static_cast<uint8_t>(
+      0x01u |
+      (outcome.readbackVerified ? 0x02u : 0x00u) |
+      (activated ? 0x04u : 0x00u) |
+      (outcome.skippedIdentical ? 0x08u : 0x00u));
+  TwinSignalAnimation::writeU16(s_customAnimLibPayload + 2u, outcome.pkgLength);
+  TwinSignalAnimation::writeU32(s_customAnimLibPayload + 4u, outcome.pkgCrc32);
+  s_hasCustomAnimLibPayload = true;
+  return TS_STATUS_OK;
+}
+
+uint8_t libCmdVerify(const uint8_t* payload, uint16_t plen, CommandContext& ctx) {
+  (void)ctx;
+  using namespace TwinSignalCustomAnimation;
+  if (plen != sizeof(TwinSignalCustomAnimLibSlotPayload)) return TS_STATUS_INVALID_PARAM;
+  if (!s_customAnimStore.isReady()) return TS_STATUS_STORAGE_ERROR;
+  const uint8_t slotIdx = payload[0];
+  if (slotIdx >= s_customAnimStore.totalSlots()) return TS_STATUS_INVALID_PARAM;
+  VerifyOutcome v{};
+  const StoreResult res = s_customAnimStore.verifySlot(slotIdx, v);
+  const bool matchesRam = v.tsanParseOk && s_customAnimEngine.loaded() &&
+                          s_customAnimEngine.crc32() == v.pkgCrc32;
+  s_customAnimLibPayload[0] = slotIdx;
+  s_customAnimLibPayload[1] = static_cast<uint8_t>(
+      (v.occupied ? 0x01u : 0x00u) |
+      (v.recordCrcOk ? 0x02u : 0x00u) |
+      (v.tsanParseOk ? 0x04u : 0x00u) |
+      (matchesRam ? 0x08u : 0x00u));
+  TwinSignalAnimation::writeU16(s_customAnimLibPayload + 2u, v.pkgLength);
+  TwinSignalAnimation::writeU32(s_customAnimLibPayload + 4u, v.pkgCrc32);
+  s_hasCustomAnimLibPayload = true;
+  return storeResultStatus(res);
+}
+
+uint8_t libCmdSelect(const uint8_t* payload, uint16_t plen, CommandContext& ctx) {
+  using namespace TwinSignalCustomAnimation;
+  if (plen != sizeof(TwinSignalCustomAnimLibSelectPayload)) return TS_STATUS_INVALID_PARAM;
+  if (!s_customAnimStore.isReady()) return TS_STATUS_STORAGE_ERROR;
+  TwinSignalCustomAnimLibSelectPayload req{};
+  memcpy(&req, payload, sizeof(req));
+  const bool persist = (req.playbackFlags & LIB_PLAYBACK_FLAG_BOOT_RESTORE) != 0u;
+  if (req.action == TS_CUSTOM_ANIM_ACTION_STOP) {
+    s_customAnimEngine.stop(ctx.nowMs);
+    if (req.slotIndex == 0xFFu || persist) {
+      s_customAnimStore.setSelected(0xFFu, 0u);
+    }
+  } else if (req.action == TS_CUSTOM_ANIM_ACTION_PLAY_ONCE ||
+             req.action == TS_CUSTOM_ANIM_ACTION_PLAY_LOOP) {
+    uint16_t pkgLen = 0u;
+    const StoreResult readRes = s_customAnimStore.readPackage(
+        req.slotIndex, s_customAnimLibScratch, sizeof(s_customAnimLibScratch), pkgLen);
+    if (readRes != StoreResult::Ok) return storeResultStatus(readRes);
+    const bool loop = (req.action == TS_CUSTOM_ANIM_ACTION_PLAY_LOOP);
+    const bool suppress = !TwinSignalAnimation::canRenderDecorative(
+        ctx.brakeActive,
+        ctx.leftActive,
+        ctx.rightActive,
+        false,
+        s_previewSession.state != TS_PREVIEW_INACTIVE);
+    const Result actRes = s_customAnimEngine.commitAndActivate(
+        s_customAnimLibScratch, pkgLen, ctx.nowMs, suppress, loop);
+    if (actRes != Result::Ok) return animationResultStatus(actRes);
+    s_animationEngine.stop(ctx.nowMs);
+    // Track the activated animation as the store selection even when the
+    // caller did not request boot persistence (see the SAVE handler note).
+    {
+      const uint8_t pb = static_cast<uint8_t>(
+          (loop ? LIB_PLAYBACK_FLAG_LOOP : 0u) |
+          (persist ? LIB_PLAYBACK_FLAG_BOOT_RESTORE : 0u));
+      if (s_customAnimStore.setSelected(req.slotIndex, pb) != StoreResult::Ok) {
+        return TS_STATUS_STORAGE_ERROR;
+      }
+    }
+    Serial.printf(
+        "TSLIB select slot=%u action=%u loop=%u boot=%u state=%u crc=0x%08X\r\n",
+        static_cast<unsigned>(req.slotIndex),
+        static_cast<unsigned>(req.action),
+        loop ? 1u : 0u,
+        persist ? 1u : 0u,
+        static_cast<unsigned>(s_customAnimEngine.state()),
+        static_cast<unsigned>(s_customAnimEngine.crc32()));
+  } else if (req.action == TS_CUSTOM_ANIM_ACTION_SELECT_PERSIST_ONLY) {
+    if (req.slotIndex != 0xFFu) {
+      VerifyOutcome v{};
+      const StoreResult vr = s_customAnimStore.verifySlot(req.slotIndex, v);
+      if (vr != StoreResult::Ok || !v.occupied || !v.tsanParseOk) {
+        return (vr == StoreResult::Ok) ? TS_STATUS_INVALID_STATE : storeResultStatus(vr);
+      }
+    }
+    const StoreResult selRes = s_customAnimStore.setSelected(req.slotIndex, req.playbackFlags);
+    if (selRes != StoreResult::Ok) return storeResultStatus(selRes);
+  } else {
+    return TS_STATUS_INVALID_PARAM;
+  }
+
+  s_customAnimLibPayload[0] = static_cast<uint8_t>(s_customAnimEngine.state());
+  s_customAnimLibPayload[1] = s_customAnimEngine.presetCode();
+  s_customAnimLibPayload[2] = s_customAnimStore.selectedSlot();
+  s_customAnimLibPayload[3] = static_cast<uint8_t>(
+      (s_customAnimEngine.loop() ? LIB_PLAYBACK_FLAG_LOOP : 0u) |
+      (s_customAnimStore.autoPlayOnBoot() ? LIB_PLAYBACK_FLAG_BOOT_RESTORE : 0u) |
+      (s_customAnimTransfer.active() ? 0x04u : 0x00u));
+  TwinSignalAnimation::writeU32(s_customAnimLibPayload + 4u, s_customAnimEngine.crc32());
+  s_hasCustomAnimLibPayload = true;
+  return TS_STATUS_OK;
+}
+
+uint8_t libCmdDelete(const uint8_t* payload, uint16_t plen, CommandContext& ctx) {
+  using namespace TwinSignalCustomAnimation;
+  if (plen != sizeof(TwinSignalCustomAnimLibSlotPayload)) return TS_STATUS_INVALID_PARAM;
+  if (!s_customAnimStore.isReady()) return TS_STATUS_STORAGE_ERROR;
+  const uint8_t slotIdx = payload[0];
+  bool deleted = false;
+  uint32_t prevCrc = 0u;
+  const StoreResult delRes = s_customAnimStore.deleteSlot(slotIdx, deleted, prevCrc);
+  if (delRes != StoreResult::Ok) return storeResultStatus(delRes);
+  if (deleted && prevCrc != 0u && s_customAnimEngine.loaded() &&
+      s_customAnimEngine.crc32() == prevCrc) {
+    s_customAnimEngine.stop(ctx.nowMs);
+  }
+  s_customAnimLibPayload[0] = slotIdx;
+  s_customAnimLibPayload[1] = deleted ? 1u : 0u;
+  s_customAnimLibPayload[2] = s_customAnimStore.usedSlots();
+  s_customAnimLibPayload[3] = s_customAnimStore.selectedSlot();
+  TwinSignalAnimation::writeU32(s_customAnimLibPayload + 4u, prevCrc);
+  s_hasCustomAnimLibPayload = true;
+  return TS_STATUS_OK;
+}
+
+uint8_t libCmdRename(const uint8_t* payload, uint16_t plen, CommandContext& ctx) {
+  (void)ctx;
+  using namespace TwinSignalCustomAnimation;
+  if (plen != sizeof(TwinSignalCustomAnimLibRenamePayload)) return TS_STATUS_INVALID_PARAM;
+  if (!s_customAnimStore.isReady()) return TS_STATUS_STORAGE_ERROR;
+  TwinSignalCustomAnimLibRenamePayload req{};
+  memcpy(&req, payload, sizeof(req));
+  const StoreResult renRes = s_customAnimStore.renameSlot(
+      req.slotIndex, req.name, req.nameLen, req.updatedEpochSec);
+  if (renRes != StoreResult::Ok) return storeResultStatus(renRes);
+  const SlotMetadata* meta = s_customAnimStore.slot(req.slotIndex);
+  s_customAnimLibPayload[0] = req.slotIndex;
+  s_customAnimLibPayload[1] = meta ? meta->nameLen : 0u;
+  TwinSignalAnimation::writeU16(s_customAnimLibPayload + 2u, meta ? meta->pkgLength : 0u);
+  TwinSignalAnimation::writeU32(s_customAnimLibPayload + 4u, meta ? meta->pkgCrc32 : 0u);
+  s_hasCustomAnimLibPayload = true;
+  return TS_STATUS_OK;
+}
+
 uint8_t handleCustomAnimationLibCommand(
     uint8_t opcode,
     const uint8_t* payload,
     uint16_t plen,
     CommandContext& ctx
 ) {
-  using namespace TwinSignalCustomAnimation;
   memset(s_customAnimLibPayload, 0, sizeof(s_customAnimLibPayload));
   s_hasCustomAnimLibPayload = false;
 
   switch (opcode) {
-    case TS_OP_CUSTOM_ANIM_LIB_CAPACITY: {
-      if (plen != 0u) return TS_STATUS_INVALID_PARAM;
-      const uint8_t pbFlags =
-          (s_customAnimEngine.state() == PlaybackState::Running ? LIB_PLAYBACK_FLAG_PLAYING : 0u) |
-          (s_customAnimEngine.loop() ? LIB_PLAYBACK_FLAG_LOOP : 0u) |
-          (s_customAnimStore.autoPlayOnBoot() ? LIB_PLAYBACK_FLAG_BOOT_RESTORE : 0u) |
-          (s_customAnimEngine.state() == PlaybackState::Completed ? LIB_PLAYBACK_FLAG_COMPLETED : 0u);
-      s_customAnimLibPayload[0] = 1u;
-      s_customAnimLibPayload[1] = s_customAnimStore.isReady() ? 1u : 0u;
-      s_customAnimLibPayload[2] = s_customAnimStore.totalSlots();
-      s_customAnimLibPayload[3] = s_customAnimStore.usedSlots();
-      s_customAnimLibPayload[4] = s_customAnimStore.selectedSlot();
-      s_customAnimLibPayload[5] = pbFlags;
-      s_customAnimLibPayload[6] = static_cast<uint8_t>(MAX_PACKAGE_BYTES / 16u);
-      s_customAnimLibPayload[7] = s_customAnimStore.corruptSlots();
-      s_hasCustomAnimLibPayload = true;
-      return TS_STATUS_OK;
-    }
-
-    case TS_OP_CUSTOM_ANIM_LIB_LIST: {
-      if (plen != sizeof(TwinSignalCustomAnimLibListPayload)) return TS_STATUS_INVALID_PARAM;
-      if (!s_customAnimStore.isReady()) return TS_STATUS_STORAGE_ERROR;
-      if (payload[0] != 0u) return TS_STATUS_INVALID_PARAM;
-      s_customAnimLibPayload[0] = s_customAnimStore.totalSlots();
-      s_customAnimLibPayload[1] = s_customAnimStore.usedSlots();
-      s_customAnimLibPayload[2] = s_customAnimStore.selectedSlot();
-      s_customAnimLibPayload[3] = s_customAnimStore.corruptSlots();
-      TwinSignalAnimation::writeU16(s_customAnimLibPayload + 4u, s_customAnimStore.occupiedMask());
-      TwinSignalAnimation::writeU16(s_customAnimLibPayload + 6u, s_customAnimStore.corruptMask());
-      s_hasCustomAnimLibPayload = true;
-      return TS_STATUS_OK;
-    }
-
-    case TS_OP_CUSTOM_ANIM_LIB_META: {
-      if (plen != sizeof(TwinSignalCustomAnimLibMetaPayload)) return TS_STATUS_INVALID_PARAM;
-      if (!s_customAnimStore.isReady()) return TS_STATUS_STORAGE_ERROR;
-      const uint8_t slotIdx = payload[0];
-      const uint8_t chunkIdx = payload[1];
-      const SlotMetadata* meta = s_customAnimStore.slot(slotIdx);
-      if (meta == nullptr || chunkIdx > 6u) return TS_STATUS_INVALID_PARAM;
-      if (chunkIdx == 0u) {
-        const uint8_t flags =
-            (meta->occupied ? 0x01u : 0x00u) |
-            (meta->loop ? 0x02u : 0x00u) |
-            (s_customAnimStore.selectedSlot() == slotIdx ? 0x04u : 0x00u) |
-            (meta->corrupt ? 0x08u : 0x00u) |
-            static_cast<uint8_t>((meta->schemaVersion & 0x0Fu) << 4u);
-        s_customAnimLibPayload[0] = slotIdx;
-        s_customAnimLibPayload[1] = flags;
-        TwinSignalAnimation::writeU16(s_customAnimLibPayload + 2u, meta->pkgLength);
-        TwinSignalAnimation::writeU32(s_customAnimLibPayload + 4u, meta->pkgCrc32);
-      } else if (chunkIdx == 1u) {
-        memcpy(s_customAnimLibPayload, meta->animId, 8u);
-      } else if (chunkIdx == 2u) {
-        memcpy(s_customAnimLibPayload, meta->animId + 8u, 8u);
-      } else if (chunkIdx == 3u) {
-        memcpy(s_customAnimLibPayload, meta->name, 8u);
-      } else if (chunkIdx == 4u) {
-        memcpy(s_customAnimLibPayload, meta->name + 8u, 8u);
-      } else if (chunkIdx == 5u) {
-        memcpy(s_customAnimLibPayload, meta->name + 16u, 8u);
-      } else {
-        s_customAnimLibPayload[0] = meta->nameLen;
-        s_customAnimLibPayload[1] = meta->presetCode;
-        TwinSignalAnimation::writeU16(s_customAnimLibPayload + 2u, meta->totalDurationMs);
-        TwinSignalAnimation::writeU32(s_customAnimLibPayload + 4u, meta->updatedEpochSec);
-      }
-      s_hasCustomAnimLibPayload = true;
-      return TS_STATUS_OK;
-    }
-
-    case TS_OP_CUSTOM_ANIM_LIB_SAVE: {
-      if (plen != sizeof(TwinSignalCustomAnimLibSavePayload)) return TS_STATUS_INVALID_PARAM;
-      if (!s_customAnimStore.isReady()) return TS_STATUS_STORAGE_ERROR;
-      TwinSignalCustomAnimLibSavePayload req{};
-      memcpy(&req, payload, sizeof(req));
-      if (req.nameLen == 0u || req.nameLen > LIB_NAME_MAX_BYTES) {
-        return TS_STATUS_INVALID_PARAM;
-      }
-
-      const uint8_t* srcBytes = nullptr;
-      uint16_t srcLen = 0u;
-      if (req.transferId != 0u) {
-        if (!s_customAnimTransfer.active()) return TS_STATUS_INVALID_STATE;
-        if (req.transferId != s_customAnimTransfer.transferId()) return TS_STATUS_INVALID_PARAM;
-        if (!s_customAnimTransfer.isCompleteFor(req.transferId)) return TS_STATUS_INCOMPLETE;
-        srcBytes = s_customAnimTransfer.stagedBytes();
-        srcLen = s_customAnimTransfer.stagedLength();
-      } else {
-        srcBytes = s_customAnimEngine.activeRawBytes();
-        srcLen = static_cast<uint16_t>(s_customAnimEngine.activeRawLength());
-        if (srcBytes == nullptr || srcLen < MIN_PACKAGE_BYTES) {
-          return TS_STATUS_INVALID_STATE;
-        }
-      }
-
-      Package checkPkg{};
-      const Result parseRes = parsePackage(srcBytes, srcLen, checkPkg);
-      if (parseRes != Result::Ok) {
-        if (req.transferId != 0u) s_customAnimTransfer.finish();
-        return animationResultStatus(parseRes);
-      }
-      if (req.expectedCrc32 != 0u && checkPkg.crc32 != req.expectedCrc32) {
-        if (req.transferId != 0u) s_customAnimTransfer.finish();
-        return TS_STATUS_CHECKSUM;
-      }
-
-      const bool activateAfterSave = (req.flags & 0x01u) != 0u;
-      const bool loop = (req.flags & 0x02u) != 0u;
-      const bool autoPlayOnBoot = (req.flags & 0x04u) != 0u;
-
-      SaveOutcome outcome{};
-      const StoreResult saveRes = s_customAnimStore.saveAnimation(
-          req.animId,
-          req.name,
-          req.nameLen,
-          srcBytes,
-          srcLen,
-          req.slotHint,
-          loop,
-          req.updatedEpochSec,
-          outcome);
-      if (saveRes != StoreResult::Ok) {
-        if (saveRes == StoreResult::ChecksumMismatch || saveRes == StoreResult::InvalidPackage) {
-          if (req.transferId != 0u) s_customAnimTransfer.finish();
-        }
-        return storeResultStatus(saveRes);
-      }
-
-      bool activated = false;
-      if (activateAfterSave) {
-        const bool suppress = !TwinSignalAnimation::canRenderDecorative(
-            ctx.brakeActive,
-            ctx.leftActive,
-            ctx.rightActive,
-            false,
-            s_previewSession.state != TS_PREVIEW_INACTIVE);
-        if (s_customAnimEngine.commitAndActivate(srcBytes, srcLen, ctx.nowMs, suppress, loop) ==
-            Result::Ok) {
-          s_animationEngine.stop(ctx.nowMs);
-          activated = true;
-        }
-      }
-      // The control block must always describe the animation that is actually
-      // playing: track every activation (with or without boot persistence),
-      // otherwise LIB_CAPACITY reports a stale selectedSlot, the phone library
-      // disagrees with the controller, and a later reboot restores an older
-      // animation instead of the one the user last activated.
-      if (activated || autoPlayOnBoot) {
-        const uint8_t pbFlags = static_cast<uint8_t>(
-            (loop ? LIB_PLAYBACK_FLAG_LOOP : 0u) |
-            (autoPlayOnBoot ? LIB_PLAYBACK_FLAG_BOOT_RESTORE : 0u));
-        if (s_customAnimStore.setSelected(outcome.slotIndex, pbFlags) != StoreResult::Ok) {
-          if (req.transferId != 0u) s_customAnimTransfer.finish();
-          return TS_STATUS_STORAGE_ERROR;
-        }
-      }
-      if (req.transferId != 0u) {
-        s_customAnimTransfer.finish();
-      }
-
-      Serial.printf(
-          "TSLIB save slot=%u len=%u crc=0x%08X verified=%u identical=%u activated=%u sel=%u\r\n",
-          static_cast<unsigned>(outcome.slotIndex),
-          static_cast<unsigned>(outcome.pkgLength),
-          static_cast<unsigned>(outcome.pkgCrc32),
-          outcome.readbackVerified ? 1u : 0u,
-          outcome.skippedIdentical ? 1u : 0u,
-          activated ? 1u : 0u,
-          static_cast<unsigned>(s_customAnimStore.selectedSlot()));
-
-      s_customAnimLibPayload[0] = outcome.slotIndex;
-      s_customAnimLibPayload[1] = static_cast<uint8_t>(
-          0x01u |
-          (outcome.readbackVerified ? 0x02u : 0x00u) |
-          (activated ? 0x04u : 0x00u) |
-          (outcome.skippedIdentical ? 0x08u : 0x00u));
-      TwinSignalAnimation::writeU16(s_customAnimLibPayload + 2u, outcome.pkgLength);
-      TwinSignalAnimation::writeU32(s_customAnimLibPayload + 4u, outcome.pkgCrc32);
-      s_hasCustomAnimLibPayload = true;
-      return TS_STATUS_OK;
-    }
-
-    case TS_OP_CUSTOM_ANIM_LIB_VERIFY: {
-      if (plen != sizeof(TwinSignalCustomAnimLibSlotPayload)) return TS_STATUS_INVALID_PARAM;
-      if (!s_customAnimStore.isReady()) return TS_STATUS_STORAGE_ERROR;
-      const uint8_t slotIdx = payload[0];
-      if (slotIdx >= s_customAnimStore.totalSlots()) return TS_STATUS_INVALID_PARAM;
-      VerifyOutcome v{};
-      const StoreResult res = s_customAnimStore.verifySlot(slotIdx, v);
-      const bool matchesRam = v.tsanParseOk && s_customAnimEngine.loaded() &&
-                              s_customAnimEngine.crc32() == v.pkgCrc32;
-      s_customAnimLibPayload[0] = slotIdx;
-      s_customAnimLibPayload[1] = static_cast<uint8_t>(
-          (v.occupied ? 0x01u : 0x00u) |
-          (v.recordCrcOk ? 0x02u : 0x00u) |
-          (v.tsanParseOk ? 0x04u : 0x00u) |
-          (matchesRam ? 0x08u : 0x00u));
-      TwinSignalAnimation::writeU16(s_customAnimLibPayload + 2u, v.pkgLength);
-      TwinSignalAnimation::writeU32(s_customAnimLibPayload + 4u, v.pkgCrc32);
-      s_hasCustomAnimLibPayload = true;
-      return storeResultStatus(res);
-    }
-
-    case TS_OP_CUSTOM_ANIM_LIB_SELECT: {
-      if (plen != sizeof(TwinSignalCustomAnimLibSelectPayload)) return TS_STATUS_INVALID_PARAM;
-      if (!s_customAnimStore.isReady()) return TS_STATUS_STORAGE_ERROR;
-      TwinSignalCustomAnimLibSelectPayload req{};
-      memcpy(&req, payload, sizeof(req));
-      const bool persist = (req.playbackFlags & LIB_PLAYBACK_FLAG_BOOT_RESTORE) != 0u;
-      if (req.action == TS_CUSTOM_ANIM_ACTION_STOP) {
-        s_customAnimEngine.stop(ctx.nowMs);
-        if (req.slotIndex == 0xFFu || persist) {
-          s_customAnimStore.setSelected(0xFFu, 0u);
-        }
-      } else if (req.action == TS_CUSTOM_ANIM_ACTION_PLAY_ONCE ||
-                 req.action == TS_CUSTOM_ANIM_ACTION_PLAY_LOOP) {
-        uint16_t pkgLen = 0u;
-        const StoreResult readRes = s_customAnimStore.readPackage(
-            req.slotIndex, s_customAnimLibScratch, sizeof(s_customAnimLibScratch), pkgLen);
-        if (readRes != StoreResult::Ok) return storeResultStatus(readRes);
-        const bool loop = (req.action == TS_CUSTOM_ANIM_ACTION_PLAY_LOOP);
-        const bool suppress = !TwinSignalAnimation::canRenderDecorative(
-            ctx.brakeActive,
-            ctx.leftActive,
-            ctx.rightActive,
-            false,
-            s_previewSession.state != TS_PREVIEW_INACTIVE);
-        const Result actRes = s_customAnimEngine.commitAndActivate(
-            s_customAnimLibScratch, pkgLen, ctx.nowMs, suppress, loop);
-        if (actRes != Result::Ok) return animationResultStatus(actRes);
-        s_animationEngine.stop(ctx.nowMs);
-        // Track the activated animation as the store selection even when the
-        // caller did not request boot persistence (see the SAVE handler note).
-        {
-          const uint8_t pb = static_cast<uint8_t>(
-              (loop ? LIB_PLAYBACK_FLAG_LOOP : 0u) |
-              (persist ? LIB_PLAYBACK_FLAG_BOOT_RESTORE : 0u));
-          if (s_customAnimStore.setSelected(req.slotIndex, pb) != StoreResult::Ok) {
-            return TS_STATUS_STORAGE_ERROR;
-          }
-        }
-        Serial.printf(
-            "TSLIB select slot=%u action=%u loop=%u boot=%u state=%u crc=0x%08X\r\n",
-            static_cast<unsigned>(req.slotIndex),
-            static_cast<unsigned>(req.action),
-            loop ? 1u : 0u,
-            persist ? 1u : 0u,
-            static_cast<unsigned>(s_customAnimEngine.state()),
-            static_cast<unsigned>(s_customAnimEngine.crc32()));
-      } else if (req.action == TS_CUSTOM_ANIM_ACTION_SELECT_PERSIST_ONLY) {
-        if (req.slotIndex != 0xFFu) {
-          VerifyOutcome v{};
-          const StoreResult vr = s_customAnimStore.verifySlot(req.slotIndex, v);
-          if (vr != StoreResult::Ok || !v.occupied || !v.tsanParseOk) {
-            return (vr == StoreResult::Ok) ? TS_STATUS_INVALID_STATE : storeResultStatus(vr);
-          }
-        }
-        const StoreResult selRes = s_customAnimStore.setSelected(req.slotIndex, req.playbackFlags);
-        if (selRes != StoreResult::Ok) return storeResultStatus(selRes);
-      } else {
-        return TS_STATUS_INVALID_PARAM;
-      }
-
-      s_customAnimLibPayload[0] = static_cast<uint8_t>(s_customAnimEngine.state());
-      s_customAnimLibPayload[1] = s_customAnimEngine.presetCode();
-      s_customAnimLibPayload[2] = s_customAnimStore.selectedSlot();
-      s_customAnimLibPayload[3] = static_cast<uint8_t>(
-          (s_customAnimEngine.loop() ? LIB_PLAYBACK_FLAG_LOOP : 0u) |
-          (s_customAnimStore.autoPlayOnBoot() ? LIB_PLAYBACK_FLAG_BOOT_RESTORE : 0u) |
-          (s_customAnimTransfer.active() ? 0x04u : 0x00u));
-      TwinSignalAnimation::writeU32(s_customAnimLibPayload + 4u, s_customAnimEngine.crc32());
-      s_hasCustomAnimLibPayload = true;
-      return TS_STATUS_OK;
-    }
-
-    case TS_OP_CUSTOM_ANIM_LIB_DELETE: {
-      if (plen != sizeof(TwinSignalCustomAnimLibSlotPayload)) return TS_STATUS_INVALID_PARAM;
-      if (!s_customAnimStore.isReady()) return TS_STATUS_STORAGE_ERROR;
-      const uint8_t slotIdx = payload[0];
-      bool deleted = false;
-      uint32_t prevCrc = 0u;
-      const StoreResult delRes = s_customAnimStore.deleteSlot(slotIdx, deleted, prevCrc);
-      if (delRes != StoreResult::Ok) return storeResultStatus(delRes);
-      if (deleted && prevCrc != 0u && s_customAnimEngine.loaded() &&
-          s_customAnimEngine.crc32() == prevCrc) {
-        s_customAnimEngine.stop(ctx.nowMs);
-      }
-      s_customAnimLibPayload[0] = slotIdx;
-      s_customAnimLibPayload[1] = deleted ? 1u : 0u;
-      s_customAnimLibPayload[2] = s_customAnimStore.usedSlots();
-      s_customAnimLibPayload[3] = s_customAnimStore.selectedSlot();
-      TwinSignalAnimation::writeU32(s_customAnimLibPayload + 4u, prevCrc);
-      s_hasCustomAnimLibPayload = true;
-      return TS_STATUS_OK;
-    }
-
-    case TS_OP_CUSTOM_ANIM_LIB_RENAME: {
-      if (plen != sizeof(TwinSignalCustomAnimLibRenamePayload)) return TS_STATUS_INVALID_PARAM;
-      if (!s_customAnimStore.isReady()) return TS_STATUS_STORAGE_ERROR;
-      TwinSignalCustomAnimLibRenamePayload req{};
-      memcpy(&req, payload, sizeof(req));
-      const StoreResult renRes = s_customAnimStore.renameSlot(
-          req.slotIndex, req.name, req.nameLen, req.updatedEpochSec);
-      if (renRes != StoreResult::Ok) return storeResultStatus(renRes);
-      const SlotMetadata* meta = s_customAnimStore.slot(req.slotIndex);
-      s_customAnimLibPayload[0] = req.slotIndex;
-      s_customAnimLibPayload[1] = meta ? meta->nameLen : 0u;
-      TwinSignalAnimation::writeU16(s_customAnimLibPayload + 2u, meta ? meta->pkgLength : 0u);
-      TwinSignalAnimation::writeU32(s_customAnimLibPayload + 4u, meta ? meta->pkgCrc32 : 0u);
-      s_hasCustomAnimLibPayload = true;
-      return TS_STATUS_OK;
-    }
-
-    default:
-      return TS_STATUS_UNSUPPORTED;
+    case TS_OP_CUSTOM_ANIM_LIB_CAPACITY: return libCmdCapacity(payload, plen, ctx);
+    case TS_OP_CUSTOM_ANIM_LIB_LIST: return libCmdList(payload, plen, ctx);
+    case TS_OP_CUSTOM_ANIM_LIB_META: return libCmdMeta(payload, plen, ctx);
+    case TS_OP_CUSTOM_ANIM_LIB_SAVE: return libCmdSave(payload, plen, ctx);
+    case TS_OP_CUSTOM_ANIM_LIB_VERIFY: return libCmdVerify(payload, plen, ctx);
+    case TS_OP_CUSTOM_ANIM_LIB_SELECT: return libCmdSelect(payload, plen, ctx);
+    case TS_OP_CUSTOM_ANIM_LIB_DELETE: return libCmdDelete(payload, plen, ctx);
+    case TS_OP_CUSTOM_ANIM_LIB_RENAME: return libCmdRename(payload, plen, ctx);
+    default: return TS_STATUS_UNSUPPORTED;
   }
 }
 
@@ -871,30 +900,11 @@ uint8_t handleCmdSaveConfig(const uint8_t*, uint16_t, CommandContext& ctx) {
 }
 
 uint8_t handleCmdRestoreDefaults(const uint8_t*, uint16_t, CommandContext& ctx) {
-  ctx.cfg.brightness = DEFAULT_BRIGHTNESS;
-  ctx.cfg.leftPixelCount = TWINSIGNAL_DEFAULT_PIXELS;
-  ctx.cfg.rightPixelCount = TWINSIGNAL_DEFAULT_PIXELS;
-  ctx.cfg.leftReverseSweep = false;
-  ctx.cfg.rightReverseSweep = false;
-  ctx.cfg.indicatorPeriodMs = 1000;
-  ctx.cfg.indicatorOnMs = 500;
-  ctx.cfg.sweepDurationMs = 260;
-  ctx.cfg.indicatorFadeMs = 80;
-  ctx.cfg.brakeStrobeMs = 360;
-  ctx.cfg.brakeStrobeStepMs = 60;
-  ctx.cfg.runStartupAnimation = true;
-  ctx.cfg.skipStartupOnBrake = true;
-  ctx.cfg.animationSpeedPct = TWINSIGNAL_DEFAULT_ANIMATION_SPEED_PCT;
-  ctx.cfg.indicatorEffect = TS_IND_EFFECT_SWEEP;
-  ctx.cfg.brakeEffect = TS_BRAKE_EFFECT_STROBE_SOLID;
-  ctx.cfg.startupEffect = TS_STARTUP_EFFECT_COMET_FILL;
-  ctx.cfg.passEffect = TS_PASS_EFFECT_DOUBLE_FLASH;
-  ctx.cfg.tailColor = TWINSIGNAL_DEFAULT_TAIL_RGB;
-  ctx.cfg.brakeColor = TWINSIGNAL_DEFAULT_BRAKE_RGB;
-  ctx.cfg.leftIndicatorColor = TWINSIGNAL_DEFAULT_INDICATOR_RGB;
-  ctx.cfg.rightIndicatorColor = TWINSIGNAL_DEFAULT_INDICATOR_RGB;
-  ctx.cfg.passColor = TWINSIGNAL_DEFAULT_PASS_RGB;
-  ctx.cfg.startupColor = TWINSIGNAL_DEFAULT_STARTUP_RGB;
+  // Preserve the monotonic revision: the command loop increments it after
+  // changed=true, so a restore must not reset it via the fresh config.
+  const uint32_t keepRevision = ctx.cfg.configRevision;
+  ctx.cfg = makeRestoreDefaultsConfig();
+  ctx.cfg.configRevision = keepRevision;
   ctx.changed = true;
   if (!saveConfigToNvs(ctx.cfg)) return TS_STATUS_STORAGE_ERROR;
   s_nvsLoaded.store(true, std::memory_order_release);
@@ -1215,10 +1225,17 @@ void publishSnapshotAndCaps(const TwinSignalRuntimeConfig& cfg) {
   }
 }
 
-} // namespace detail
+// ---------------------------------------------------------------------------
+// BLE bring-up phases, called in order by begin().
+// ---------------------------------------------------------------------------
 
-void begin(TwinSignalRuntimeConfig& cfg, ConfigApplyFn onConfigApplied, bool brakeInputEnabled) {
-  using namespace detail;
+// Phase 1: reset per-session preview state and restore the persisted
+// configuration and auth session from NVS.
+void beginRestorePersistedState(
+    TwinSignalRuntimeConfig& cfg,
+    ConfigApplyFn onConfigApplied,
+    bool brakeInputEnabled
+) {
   s_previewSession = TwinSignalPreviewSession{};
   s_previewBrakeInputEnabled = brakeInputEnabled;
   s_previewDisconnectPending.store(false, std::memory_order_release);
@@ -1231,42 +1248,49 @@ void begin(TwinSignalRuntimeConfig& cfg, ConfigApplyFn onConfigApplied, bool bra
   }
 
   initAuthState(millis());
+}
 
-  if (s_customAnimFlash.init() && s_customAnimStore.init(&s_customAnimFlash)) {
-    Serial.printf(
-        "TSLIB store ready slots=%u used=%u corrupt=%u sel=%u boot=%u\r\n",
-        static_cast<unsigned>(s_customAnimStore.totalSlots()),
-        static_cast<unsigned>(s_customAnimStore.usedSlots()),
-        static_cast<unsigned>(s_customAnimStore.corruptSlots()),
-        static_cast<unsigned>(s_customAnimStore.selectedSlot()),
-        s_customAnimStore.autoPlayOnBoot() ? 1u : 0u);
-    const uint8_t sel = s_customAnimStore.selectedSlot();
-    if (sel < s_customAnimStore.totalSlots() && s_customAnimStore.autoPlayOnBoot()) {
-      uint16_t pkgLen = 0u;
-      if (s_customAnimStore.readPackage(
-              sel, s_customAnimLibScratch, sizeof(s_customAnimLibScratch), pkgLen) ==
-          TwinSignalCustomAnimation::StoreResult::Ok) {
-        s_customAnimEngine.commitAndActivate(
-            s_customAnimLibScratch,
-            pkgLen,
-            millis(),
-            true,
-            s_customAnimStore.selectedLoop());
-        Serial.printf(
-            "TSLIB boot-restore slot=%u len=%u state=%u crc=0x%08X\r\n",
-            static_cast<unsigned>(sel),
-            static_cast<unsigned>(pkgLen),
-            static_cast<unsigned>(s_customAnimEngine.state()),
-            static_cast<unsigned>(s_customAnimEngine.crc32()));
-      } else {
-        Serial.println("TSLIB boot-restore read failed; selected slot unreadable");
-      }
-    }
-  } else {
+// Phase 2: mount the custom animation library and boot-restore the selected
+// animation when its boot-playback flag is set.
+void beginAnimationLibrary() {
+  if (!(s_customAnimFlash.init() && s_customAnimStore.init(&s_customAnimFlash))) {
     Serial.println("TSLIB store unavailable (SPIFFS partition missing or too small)");
+    return;
   }
+  Serial.printf(
+      "TSLIB store ready slots=%u used=%u corrupt=%u sel=%u boot=%u\r\n",
+      static_cast<unsigned>(s_customAnimStore.totalSlots()),
+      static_cast<unsigned>(s_customAnimStore.usedSlots()),
+      static_cast<unsigned>(s_customAnimStore.corruptSlots()),
+      static_cast<unsigned>(s_customAnimStore.selectedSlot()),
+      s_customAnimStore.autoPlayOnBoot() ? 1u : 0u);
+  const uint8_t sel = s_customAnimStore.selectedSlot();
+  if (sel >= s_customAnimStore.totalSlots() || !s_customAnimStore.autoPlayOnBoot()) return;
+  uint16_t pkgLen = 0u;
+  if (s_customAnimStore.readPackage(
+          sel, s_customAnimLibScratch, sizeof(s_customAnimLibScratch), pkgLen) ==
+      TwinSignalCustomAnimation::StoreResult::Ok) {
+    s_customAnimEngine.commitAndActivate(
+        s_customAnimLibScratch,
+        pkgLen,
+        millis(),
+        true,
+        s_customAnimStore.selectedLoop());
+    Serial.printf(
+        "TSLIB boot-restore slot=%u len=%u state=%u crc=0x%08X\r\n",
+        static_cast<unsigned>(sel),
+        static_cast<unsigned>(pkgLen),
+        static_cast<unsigned>(s_customAnimEngine.state()),
+        static_cast<unsigned>(s_customAnimEngine.crc32()));
+  } else {
+    Serial.println("TSLIB boot-restore read failed; selected slot unreadable");
+  }
+}
 
-  if (!NimBLEDevice::init(TWINSIGNAL_BLE_DEVICE_NAME)) return;
+// Phase 3: initialize the NimBLE stack and create the GATT server, service,
+// and characteristics. Returns nullptr when the stack or service setup fails.
+NimBLEService* beginGattService() {
+  if (!NimBLEDevice::init(TWINSIGNAL_BLE_DEVICE_NAME)) return nullptr;
   NimBLEDevice::setMTU(512);
   NimBLEDevice::setPower(ESP_PWR_LVL_P9);
   NimBLEDevice::setSecurityAuth(false, false, true);
@@ -1277,7 +1301,7 @@ void begin(TwinSignalRuntimeConfig& cfg, ConfigApplyFn onConfigApplied, bool bra
   s_server->advertiseOnDisconnect(false);
 
   NimBLEService* svc = s_server->createService(TWINSIGNAL_BLE_SERVICE_UUID);
-  if (!svc) return;
+  if (!svc) return nullptr;
 
   s_liveChar = svc->createCharacteristic(TWINSIGNAL_CHAR_LIVE_STATE_UUID, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
   if (s_liveChar) s_liveChar->setCallbacks(&s_liveCb);
@@ -1326,6 +1350,16 @@ void begin(TwinSignalRuntimeConfig& cfg, ConfigApplyFn onConfigApplied, bool bra
     s_identChar->setValue(reinterpret_cast<const uint8_t*>(&id), sizeof(id));
   }
 
+  return svc;
+}
+
+// Phase 4: publish the initial characteristic values, start the service, and
+// begin advertising.
+void beginPublishAndAdvertise(
+    NimBLEService* svc,
+    TwinSignalRuntimeConfig& cfg,
+    bool brakeInputEnabled
+) {
   publishSnapshotAndCaps(cfg);
   publishAnimationCapabilities();
   publishAnimationStatus(millis());
@@ -1369,6 +1403,17 @@ void begin(TwinSignalRuntimeConfig& cfg, ConfigApplyFn onConfigApplied, bool bra
   adv->setName(TWINSIGNAL_BLE_DEVICE_NAME);
   adv->start();
   s_lastAdvCheckMs = millis();
+}
+
+} // namespace detail
+
+void begin(TwinSignalRuntimeConfig& cfg, ConfigApplyFn onConfigApplied, bool brakeInputEnabled) {
+  using namespace detail;
+  beginRestorePersistedState(cfg, onConfigApplied, brakeInputEnabled);
+  beginAnimationLibrary();
+  NimBLEService* svc = beginGattService();
+  if (svc == nullptr) return;
+  beginPublishAndAdvertise(svc, cfg, brakeInputEnabled);
   Serial.println("TSAUTH READY");
 }
 
@@ -1619,9 +1664,7 @@ void poll(
     );
     if (s_liveChar) {
       s_liveChar->setValue(reinterpret_cast<const uint8_t*>(&pkt), sizeof(pkt));
-      if (s_liveSub.load(std::memory_order_acquire)) {
-        s_liveChar->notify(reinterpret_cast<const uint8_t*>(&pkt), sizeof(pkt), conn);
-      }
+      notifySubscribed(s_liveChar, s_liveSub, &pkt, sizeof(pkt));
     }
   }
 
@@ -1642,9 +1685,7 @@ void poll(
     );
     if (s_diagChar) {
       s_diagChar->setValue(reinterpret_cast<const uint8_t*>(&diag), sizeof(diag));
-      if (s_diagSub.load(std::memory_order_acquire)) {
-        s_diagChar->notify(reinterpret_cast<const uint8_t*>(&diag), sizeof(diag), conn);
-      }
+      notifySubscribed(s_diagChar, s_diagSub, &diag, sizeof(diag));
     }
   }
 }
