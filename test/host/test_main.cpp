@@ -1165,14 +1165,14 @@ static void sc_twin_signal_v3_2_unified_auth() {
   CHECK(TWINSIGNAL_BLE_PROTOCOL_MINOR == 7);
   CHECK(TWINSIGNAL_FW_VERSION_MAJOR == 1);
   CHECK(TWINSIGNAL_FW_VERSION_MINOR == 6);
-  CHECK(TWINSIGNAL_FW_VERSION_PATCH == 1);
+  CHECK(TWINSIGNAL_FW_VERSION_PATCH == 2);
   CHECK(TS_FEATURE_CUSTOM_ANIMATION == 0x00010000u);
   CHECK(TS_FEATURE_CUSTOM_ANIM_LIBRARY == 0x00020000u);
   CHECK((TS_FEATURE_MASK_V3_5 & TS_FEATURE_CUSTOM_ANIMATION) == 0u);
   CHECK((TS_FEATURE_MASK_V3_6 & TS_FEATURE_CUSTOM_ANIM_LIBRARY) == 0u);
   CHECK(TS_FEATURE_MASK_V3_7 == 0x0003FFFFu);
 
-  // 2. Identity & Capabilities packets (the negotiation anchors) report 3.7 / FW 1.6.1.
+  // 2. Identity & Capabilities packets (the negotiation anchors) report 3.7 / FW 1.6.2.
   //    Fields filled exactly as TwinSignalBle::begin() / publishSnapshotAndCaps() fill them.
   {
     TwinSignalDeviceIdentityPacket id{};
@@ -1191,7 +1191,7 @@ static void sc_twin_signal_v3_2_unified_auth() {
     CHECK(id.protocolMinor == 7);
     CHECK(id.firmwareMajor == 1);
     CHECK(id.firmwareMinor == 6);
-    CHECK(id.firmwarePatch == 1);
+    CHECK(id.firmwarePatch == 2);
     CHECK(sizeof(TwinSignalDeviceIdentityPacket) == 16);
     CHECK(sizeof(TwinSignalCapabilitiesPacket) == 20); // v3.4+ keeps 20B layout
     CHECK(sizeof(TwinSignalLightingExtPacket) == 32);
@@ -1205,7 +1205,7 @@ static void sc_twin_signal_v3_2_unified_auth() {
     CHECK(caps.version == 3);
     CHECK(caps.firmwareMajor == 1);
     CHECK(caps.firmwareMinor == 6);
-    CHECK(caps.firmwarePatch == 1);
+    CHECK(caps.firmwarePatch == 2);
   }
 
   // 3. Security flags: every v3.2 bit unchanged, OPTIONAL_AUTH = 0x80 added.

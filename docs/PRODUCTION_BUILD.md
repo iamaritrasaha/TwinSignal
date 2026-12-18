@@ -59,10 +59,10 @@ Three independent checks prevent a release binary from shipping with brake input
 
 ## Production Release Checklist
 
-For firmware `1.6.1` / BLE protocol `3.7` release preparation:
+For firmware `1.6.2` / BLE protocol `3.7` release preparation:
 
 - [ ] Confirm repository branch and HEAD have been reviewed.
-- [ ] Confirm firmware constants report `1.6.1` and protocol `3.7`.
+- [ ] Confirm firmware constants report `1.6.2` and protocol `3.7`.
 - [ ] Confirm the active partition table has 1,280 KiB OTA slots and the reserved SPIFFS partition.
 - [ ] Confirm no signing key or secret is staged in Git.
 - [ ] Run `test\run-host-tests.ps1`.
