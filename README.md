@@ -302,3 +302,26 @@ TwinSignal is open source under a per-content license structure — see [LICENSE
 - Documentation (including this file and the wiring diagram): CC BY 4.0
 
 Copyright (c) 2026 Aritra Saha. The Adafruit NeoPixel library remains under its own LGPL-3.0 license.
+
+
+## Panigale V4-inspired custom animation
+
+A ready-to-upload Panigale V4-inspired animation sequence is provided at
+[`examples/panigale_v4/twinsignal_panigale_package.h`](examples/panigale_v4/twinsignal_panigale_package.h).
+It uses TwinSignal's existing TSAN animation format and custom-animation library:
+deep-red base, amber sweep, pulsing amber phase, white impact, reverse fill, and
+a red settle. It is a looping decorative sequence (about 4.16 seconds per cycle).
+
+This is intentionally an **additional custom animation**, not a replacement for
+the existing startup, brake, indicator, hazard, or pass renderers. Import/upload
+the package bytes using the app's existing owner-authenticated Custom Animation
+transfer flow, then save it to a library slot and select that slot for playback.
+The package sequence ID is `0x504E4734`; it targets both strips and requests a
+default animation brightness of 190/255. The existing firmware safety gate
+continues to pause decorative animation output whenever brake, left indicator,
+right indicator, startup, or hardware preview has priority.
+
+The header is a source-form package for firmware/app integration; it does not
+add a new BLE opcode or weaken authentication. Custom-animation writes and
+library selection remain owner-session gated. The animation package has not
+been physically validated on motorcycle hardware.
