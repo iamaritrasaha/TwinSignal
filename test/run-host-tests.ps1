@@ -90,6 +90,23 @@ if ((Build-Run 'production_cfg' @('TWIN_PRODUCTION_BUILD=1', 'TWIN_ENABLE_BRAKE_
   Write-Host 'RESULT: production config variant FAILED'; $ok = $false
 }
 
+# --- Panigale V4-inspired TSAN package validation ------------------------------
+Write-Host '==> build + run: Panigale TSAN package decoder test'
+$panigaleExe = Join-Path $hostDir 'twinsignal_panigale_package_tests.exe'
+$panigaleSrc = Join-Path $repo 'test\test_panigale_package.cpp'
+if ($vcvars) {
+  $r = Invoke-BuildCmd "cl /nologo /EHsc /std:c++17 /W3 /I `"$hostDir`" /Fe:`"$panigaleExe`" /Fo:`"$hostDir\panigale.obj`" `"$panigaleSrc`""
+} else {
+  $r = Invoke-BuildCmd "g++ -std=c++17 -Wall -I `"$hostDir`" -o `"$panigaleExe`" `"$panigaleSrc`""
+}
+if ($r.code -ne 0 -or -not (Test-Path $panigaleExe)) {
+  Write-Host 'RESULT: Panigale TSAN package test FAILED (build)'; $ok = $false
+} else {
+  $run = & $panigaleExe
+  $run | ForEach-Object { Write-Host "    $_" }
+  if ($LASTEXITCODE -ne 0) { Write-Host 'RESULT: Panigale TSAN package test FAILED'; $ok = $false }
+}
+
 # --- 4b. OTA trailer signature-mode policy suite --------------------------------
 # Compiles the exact twinsignal_ota_policy.h the firmware uses for TSOT
 # packages and asserts both production signed-only (default) and opt-in unsigned builds.
