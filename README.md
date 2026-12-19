@@ -321,6 +321,13 @@ default animation brightness of 190/255. The existing firmware safety gate
 continues to pause decorative animation output whenever brake, left indicator,
 right indicator, startup, or hardware preview has priority.
 
+The package is covered by a small host-side decoder test at
+`test/test_panigale_package.cpp`. Run it from the repository root with:
+
+```bash
+g++ -std=c++17 -Wall -Wextra -Isrc -I. test/test_panigale_package.cpp -o /tmp/test_panigale && /tmp/test_panigale
+```
+
 The header is a source-form package for firmware/app integration; it does not
 add a new BLE opcode or weaken authentication. Custom-animation writes and
 library selection remain owner-session gated. The animation package has not
