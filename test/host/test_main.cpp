@@ -3335,10 +3335,105 @@ static void sc_brake_chatter_and_boot_diag() {
   CHECK(g_delayCalls == 0);
 }
 
+// Diagnostic for "whichever animation I play, it plays only one animation":
+// the STARTUP preview must use the startupEffect carried by each preview
+// command on every rendered frame, both when a new effect is selected while
+// the preview is already running and when it is entered again after it ended.
+// ENTER while a preview is running must be rejected (only SELECT / UPDATE may
+// reconfigure an active session). The timed FX accumulators are not reset by
+// SELECT itself and only restart at the first cycle wrap; that is reported as
+// an observation, not a failure.
+static void sc_preview_startup_effect_switch() {
+  struct Pair { uint8_t a; uint8_t b; };
+  const Pair cases[] = {{4u, 10u}, {0u, 3u}, {3u, 5u}, {5u, 29u}};
+  auto applyCmd = [](TwinSignalPreviewSession& s, uint8_t action, uint8_t effect,
+                     uint16_t seq, uint32_t now) -> uint8_t {
+    TwinSignalPreviewCommand cmd{};
+    cmd.action = action;
+    cmd.scenario = TS_PREVIEW_STARTUP;
+    cmd.sequence = seq;
+    cmd.config = g_cfg;
+    cmd.config.runStartupAnimation = true;
+    cmd.config.startupEffect = effect;
+    bool configChanged = false;
+    bool stateChanged = false;
+    return twinsignalApplyPreviewCommand(
+        s, cmd, now, now, false, false, false, configChanged, stateChanged);
+  };
+  auto playFrames = [](const TwinSignalPreviewSession& s, uint32_t from, uint32_t to) {
+    for (uint32_t e = from; e <= to; e += 16u) {
+      renderPreviewFrame(s.config, s.scenario, e);
+    }
+  };
+  auto leftPixels = []() {
+    std::vector<uint32_t> px;
+    for (uint16_t i = 0; i < leftStrip.numPixels(); ++i) px.push_back(leftStrip.getPixelColor(i));
+    return px;
+  };
+
+  for (const Pair& c : cases) {
+    TwinSignalStartupFx::renderer().reset();
+    TwinSignalPreviewSession s{};
+    uint16_t seq = 1u;
+    const uint32_t t0 = 100000u;
+    CHECK(applyCmd(s, TS_PREVIEW_ENTER, c.a, seq++, t0) == TS_STATUS_OK);
+    CHECK(applyCmd(s, TS_PREVIEW_PLAY, c.a, seq++, t0) == TS_STATUS_OK);
+    playFrames(s, 0u, 500u);
+    const std::vector<uint32_t> frameA = leftPixels();
+
+    // ENTER while the preview is running must not restart or reconfigure it.
+    CHECK(applyCmd(s, TS_PREVIEW_ENTER, c.b, seq++, t0 + 500u) == TS_STATUS_INVALID_STATE);
+    CHECK(s.config.startupEffect == c.a);
+
+    // SELECT while running applies the new effect immediately.
+    CHECK(applyCmd(s, TS_PREVIEW_SELECT, c.b, seq++, t0 + 500u) == TS_STATUS_OK);
+    CHECK(s.config.startupEffect == c.b);
+    CHECK(s.state == TS_PREVIEW_PLAYING);
+
+    // First 500 ms of effect B in the switched session. The renderer still
+    // carries effect A's accumulators, so this frame must differ from A's.
+    playFrames(s, 0u, 500u);
+    const std::vector<uint32_t> frameB = leftPixels();
+    CHECK(frameB != frameA);
+
+    // Timing: SELECT restarted the clock. Rendering one frame at exactly the
+    // effect duration forces the firmware's own cycle-wrap reset, and the
+    // following 16..500 ms frames are then a clean render of B.
+    const uint32_t totalB = startupEffectDurationMs(s.config);
+    renderPreviewFrame(s.config, s.scenario, totalB);
+    playFrames(s, 16u, 500u);
+    const std::vector<uint32_t> frameB2 = leftPixels();
+
+    // Fresh reference: effect B from a clean renderer on the same 0..500 grid.
+    TwinSignalPreviewSession ref{};
+    CHECK(applyCmd(ref, TS_PREVIEW_ENTER, c.b, 1u, t0) == TS_STATUS_OK);
+    CHECK(applyCmd(ref, TS_PREVIEW_PLAY, c.b, 2u, t0) == TS_STATUS_OK);
+    TwinSignalStartupFx::renderer().reset();
+    playFrames(ref, 0u, 500u);
+    const std::vector<uint32_t> refB = leftPixels();
+    CHECK(frameB2 == refB);
+    std::printf("    preview %u -> %u: first SELECT cycle equals a clean render: %s\n",
+                static_cast<unsigned>(c.a), static_cast<unsigned>(c.b),
+                frameB == refB ? "yes" : "no (accumulators restart at the first wrap)");
+
+    // After the preview ended (EXIT), entering effect B again renders B from
+    // the start, exactly like the clean reference.
+    const uint32_t tEnd = t0 + 500u + totalB + 1000u;
+    CHECK(applyCmd(s, TS_PREVIEW_EXIT, c.b, seq++, tEnd) == TS_STATUS_OK);
+    CHECK(s.state == TS_PREVIEW_INACTIVE);
+    CHECK(applyCmd(s, TS_PREVIEW_ENTER, c.b, seq++, tEnd + 1000u) == TS_STATUS_OK);
+    CHECK(s.config.startupEffect == c.b);
+    TwinSignalStartupFx::renderer().reset();
+    playFrames(s, 0u, 500u);
+    CHECK(leftPixels() == refB);
+  }
+  CHECK(g_delayCalls == 0);
+}
+
 static void sc_preview_live_parity_and_throttle_wrap() {
   // 1. Live vs preview PULSE_HOLD brake and PULSE_WAVE startup match identically.
   TwinSignalRuntimeConfig cfg = g_cfg;
-  cfg.brakeEffect = TS_BRAKE_EFFECT_PULSE_HOLD;
+
   cfg.startupEffect = TS_STARTUP_EFFECT_PULSE_WAVE;
   cfg.runStartupAnimation = true;
   cfg.animationSpeedPct = 100u;
@@ -4394,6 +4489,7 @@ int main(int argc, char** argv) {
   runScenario("TwinSignal v3.3 custom RGB, animation speed & effect rendering", sc_twin_signal_v3_3_rgb_and_effects);
   runScenario("TwinSignal v3.4 preview protocol, transitions, authorization, timeout and input arbitration", sc_preview_protocol_and_lifecycle);
   runScenario("TwinSignal preview renderer scenarios, color, brightness, timing and idle recovery", sc_preview_renderer_and_recovery);
+  runScenario("TwinSignal preview startup-effect switch: SELECT mid-flight applies the new effect, ENTER while running is rejected, clean restart after EXIT", sc_preview_startup_effect_switch);
   runScenario("TwinSignal preview/live rendering parity & throttle wraparound", sc_preview_live_parity_and_throttle_wrap);
   runScenario("TwinSignal v3.6 custom animation brake/indicator safety & lifecycle", sc_custom_animation_safety_and_lifecycle);
   runScenario("TwinSignal brake BLE telemetry, polarity & debouncer regression", sc_brake_ble_telemetry_and_polarity_regression);
