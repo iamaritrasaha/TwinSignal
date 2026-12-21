@@ -1200,27 +1200,24 @@ void publishSnapshotAndCaps(const TwinSignalRuntimeConfig& cfg) {
         millis(), claimed, authMode, enrollOpen, lockedOut, recSet, pairedCount
     );
 
-    TwinSignalCapabilitiesPacket caps{};
-    caps.version = TWINSIGNAL_BLE_PROTOCOL_MAJOR;
-    caps.hardwareFamily = TWINSIGNAL_HARDWARE_FAMILY;
-    caps.featureMask = TS_FEATURE_MASK_V3_7;
-    caps.configRevision = cfg.configRevision;
-    caps.firmwareMajor = TWINSIGNAL_FW_VERSION_MAJOR;
-    caps.firmwareMinor = TWINSIGNAL_FW_VERSION_MINOR;
-    caps.firmwarePatch = TWINSIGNAL_FW_VERSION_PATCH;
-    caps.otaActiveSlot = activeOtaSlot();
-    caps.otaFlags = computeOtaFlags();
-    caps.maxPixelsPerStrip = TWINSIGNAL_MAX_PIXELS;
-    caps.securityFlags = ((authMode == TS_AUTH_MODE_PROTECTED) ? TS_SECURITY_AUTH_REQUIRED : 0) |
-                         TS_SECURITY_OTA_OWNER_ONLY |
-                         TS_SECURITY_OPTIONAL_AUTH |
-                         (claimed ? TS_SECURITY_OWNER_CLAIMED : 0) |
-                         (enrollOpen ? TS_SECURITY_ENROLLMENT_OPEN : 0) |
-                         (lockedOut ? TS_SECURITY_LOCKED_OUT : 0) |
-                         (pairedCount > 0 ? TS_SECURITY_HAS_PAIRED_DEVICES : 0) |
-                         (recSet ? TS_SECURITY_RECOVERY_SET : 0);
-    caps.pairedDeviceCount = pairedCount;
-    caps.maxPairedDevices = TWINSIGNAL_MAX_AUTHORIZED_DEVICES;
+    TwinSignalCapabilitiesInputs capsInputs{};
+    capsInputs.configRevision = cfg.configRevision;
+    capsInputs.otaActiveSlot = activeOtaSlot();
+    capsInputs.otaFlags = computeOtaFlags();
+    capsInputs.securityFlags = ((authMode == TS_AUTH_MODE_PROTECTED) ? TS_SECURITY_AUTH_REQUIRED : 0) |
+                               TS_SECURITY_OTA_OWNER_ONLY |
+                               TS_SECURITY_OPTIONAL_AUTH |
+                               (claimed ? TS_SECURITY_OWNER_CLAIMED : 0) |
+                               (enrollOpen ? TS_SECURITY_ENROLLMENT_OPEN : 0) |
+                               (lockedOut ? TS_SECURITY_LOCKED_OUT : 0) |
+                               (pairedCount > 0 ? TS_SECURITY_HAS_PAIRED_DEVICES : 0) |
+                               (recSet ? TS_SECURITY_RECOVERY_SET : 0);
+    capsInputs.pairedDeviceCount = pairedCount;
+    // Shared pure encoder: identical bytes to the pre-1.7.1 field-by-field
+    // construction except featureMask, which now publishes
+    // TWINSIGNAL_PUBLISHED_FEATURE_MASK (0x0007FFFF) instead of the stale
+    // v3.7 mask (0x0003FFFF). Host golden tests pin these exact bytes.
+    const TwinSignalCapabilitiesPacket caps = twinsignalEncodeCapabilitiesPacket(capsInputs);
     s_capsChar->setValue(reinterpret_cast<const uint8_t*>(&caps), sizeof(caps));
   }
 }
@@ -1338,15 +1335,10 @@ NimBLEService* beginGattService() {
   if (s_animationStateChar) s_animationStateChar->setCallbacks(&s_animationStateCb);
 
   if (s_identChar) {
-    TwinSignalDeviceIdentityPacket id{};
-    id.identitySchemaVersion = 1;
-    id.productId = TWINSIGNAL_PRODUCT_ID;
-    id.hardwareFamily = TWINSIGNAL_HARDWARE_FAMILY;
-    id.protocolMajor = TWINSIGNAL_BLE_PROTOCOL_MAJOR;
-    id.protocolMinor = TWINSIGNAL_BLE_PROTOCOL_MINOR;
-    id.firmwareMajor = TWINSIGNAL_FW_VERSION_MAJOR;
-    id.firmwareMinor = TWINSIGNAL_FW_VERSION_MINOR;
-    id.firmwarePatch = TWINSIGNAL_FW_VERSION_PATCH;
+    // Shared pure encoder (see twinsignal_ble_protocol.h): the host golden
+    // tests pin these exact identity bytes next to the capability bytes, so
+    // protocolMinor and the capability mask can never disagree again.
+    const TwinSignalDeviceIdentityPacket id = twinsignalEncodeDeviceIdentityPacket();
     s_identChar->setValue(reinterpret_cast<const uint8_t*>(&id), sizeof(id));
   }
 

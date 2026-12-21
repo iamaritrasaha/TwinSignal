@@ -7,7 +7,12 @@
 
 #define TWINSIGNAL_FW_VERSION_MAJOR 1
 #define TWINSIGNAL_FW_VERSION_MINOR 7
-#define TWINSIGNAL_FW_VERSION_PATCH 0
+// 1.7.1: fixes the CAPABILITIES featureMask, which 1.7.0 still published as the
+// v3.7 mask (0x0003FFFF) although the firmware already spoke protocol 3.8, so
+// TS_FEATURE_STARTUP_EFFECTS_30 (0x00040000) was never advertised and the
+// companion app kept startup effects 10..29 disabled. Protocol minor stays 8:
+// no opcode, packet, UUID, auth, OTA or NVS change.
+#define TWINSIGNAL_FW_VERSION_PATCH 1
 
 #define TWINSIGNAL_BLE_PROTOCOL_MAJOR 3
 // v3.8 (minor 8): additive startup-effect catalogue 0..29 plus per-effect
@@ -129,6 +134,29 @@ enum TwinSignalFeatureMask : uint32_t {
   TS_FEATURE_STARTUP_EFFECTS_30 = 0x00040000u,
   TS_FEATURE_MASK_V3_8        = TS_FEATURE_MASK_V3_7 | TS_FEATURE_STARTUP_EFFECTS_30
 };
+
+// ---------------------------------------------------------------------------
+// Published capability surface: the single source of truth.
+//
+// TWINSIGNAL_PUBLISHED_FEATURE_MASK is the exact featureMask value the firmware
+// publishes in the CAPABILITIES characteristic. The protocol header, the ESP32
+// runtime (twinsignalEncodeCapabilitiesPacket, used by publishSnapshotAndCaps)
+// and the host golden tests all read this one constant, so the negotiated
+// feature surface can no longer lag behind the protocol version the way it did
+// in 1.7.0 (protocol minor 8 reported, v3.7 mask advertised). The companion
+// app's contract test pins the same bytes via test/fixtures/capabilities_v3_8.hex.
+// ---------------------------------------------------------------------------
+inline constexpr uint32_t TWINSIGNAL_PUBLISHED_FEATURE_MASK = TS_FEATURE_MASK_V3_8;
+
+// The published mask and the protocol minor can never disagree again: any
+// protocol minor that promises the extended startup-effect catalogue must
+// advertise its capability bit, and the mask may never contain bits outside
+// the newest named mask.
+static_assert((TWINSIGNAL_BLE_PROTOCOL_MINOR < 8u) ||
+                  ((TWINSIGNAL_PUBLISHED_FEATURE_MASK & TS_FEATURE_STARTUP_EFFECTS_30) != 0u),
+              "protocol minor 8+ must advertise TS_FEATURE_STARTUP_EFFECTS_30");
+static_assert((TWINSIGNAL_PUBLISHED_FEATURE_MASK & ~TS_FEATURE_MASK_V3_8) == 0u,
+              "published feature mask must not contain bits unknown to the protocol header");
 
 enum TwinSignalCommandHeaderFlag : uint8_t {
   TS_CMD_FLAG_NONE        = 0x00,
@@ -1071,4 +1099,54 @@ inline TwinSignalDiagnosticsPacket twinsignalEncodeDiagnosticsPacket(
                   TS_DIAG_BRAKE_INPUT_KNOWN |
                   (brakeInputEnabled ? TS_DIAG_BRAKE_INPUT_ENABLED : 0x00);
   return diag;
+}
+
+// ---------------------------------------------------------------------------
+// Pure packet encoders shared by the ESP32 runtime and the host golden tests.
+//
+// Both functions are byte-for-byte equivalent to the field-by-field struct
+// filling the runtime used before 1.7.1; the ONLY behavioural change is that
+// the capabilities featureMask now comes from TWINSIGNAL_PUBLISHED_FEATURE_MASK
+// (0x0007FFFF) instead of the stale TS_FEATURE_MASK_V3_7 (0x0003FFFF). Keeping
+// the construction in this header lets the host suite encode the exact wire
+// bytes a BLE client reads and pin them as golden fixtures.
+// ---------------------------------------------------------------------------
+
+struct TwinSignalCapabilitiesInputs {
+  uint32_t configRevision;     // active runtime configuration revision
+  uint8_t  otaActiveSlot;      // 0 = app0, 1 = app1, 0xFF = unknown
+  uint8_t  otaFlags;           // bit0 supported, bit1 dual slot, bit2 rollback possible
+  uint8_t  securityFlags;      // TwinSignalSecurityFlag composition
+  uint8_t  pairedDeviceCount;  // occupied authorized-device slots
+};
+
+inline TwinSignalCapabilitiesPacket twinsignalEncodeCapabilitiesPacket(const TwinSignalCapabilitiesInputs& in) {
+  TwinSignalCapabilitiesPacket caps{};
+  caps.version = TWINSIGNAL_BLE_PROTOCOL_MAJOR;
+  caps.hardwareFamily = TWINSIGNAL_HARDWARE_FAMILY;
+  caps.featureMask = TWINSIGNAL_PUBLISHED_FEATURE_MASK;
+  caps.configRevision = in.configRevision;
+  caps.firmwareMajor = TWINSIGNAL_FW_VERSION_MAJOR;
+  caps.firmwareMinor = TWINSIGNAL_FW_VERSION_MINOR;
+  caps.firmwarePatch = TWINSIGNAL_FW_VERSION_PATCH;
+  caps.otaActiveSlot = in.otaActiveSlot;
+  caps.otaFlags = in.otaFlags;
+  caps.maxPixelsPerStrip = TWINSIGNAL_MAX_PIXELS;
+  caps.securityFlags = in.securityFlags;
+  caps.pairedDeviceCount = in.pairedDeviceCount;
+  caps.maxPairedDevices = TWINSIGNAL_MAX_AUTHORIZED_DEVICES;
+  return caps;
+}
+
+inline TwinSignalDeviceIdentityPacket twinsignalEncodeDeviceIdentityPacket() {
+  TwinSignalDeviceIdentityPacket id{};
+  id.identitySchemaVersion = 1;
+  id.productId = TWINSIGNAL_PRODUCT_ID;
+  id.hardwareFamily = TWINSIGNAL_HARDWARE_FAMILY;
+  id.protocolMajor = TWINSIGNAL_BLE_PROTOCOL_MAJOR;
+  id.protocolMinor = TWINSIGNAL_BLE_PROTOCOL_MINOR;
+  id.firmwareMajor = TWINSIGNAL_FW_VERSION_MAJOR;
+  id.firmwareMinor = TWINSIGNAL_FW_VERSION_MINOR;
+  id.firmwarePatch = TWINSIGNAL_FW_VERSION_PATCH;
+  return id;
 }

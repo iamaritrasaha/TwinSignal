@@ -35,6 +35,8 @@
 #include <array>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -1375,7 +1377,7 @@ static void sc_twin_signal_v3_2_unified_auth() {
   CHECK(TWINSIGNAL_BLE_PROTOCOL_MINOR == 8);
   CHECK(TWINSIGNAL_FW_VERSION_MAJOR == 1);
   CHECK(TWINSIGNAL_FW_VERSION_MINOR == 7);
-  CHECK(TWINSIGNAL_FW_VERSION_PATCH == 0);
+  CHECK(TWINSIGNAL_FW_VERSION_PATCH == 1);
   CHECK(TS_FEATURE_CUSTOM_ANIMATION == 0x00010000u);
   CHECK(TS_FEATURE_CUSTOM_ANIM_LIBRARY == 0x00020000u);
   CHECK((TS_FEATURE_MASK_V3_5 & TS_FEATURE_CUSTOM_ANIMATION) == 0u);
@@ -1384,7 +1386,7 @@ static void sc_twin_signal_v3_2_unified_auth() {
   CHECK(TS_FEATURE_STARTUP_EFFECTS_30 == 0x00040000u);
   CHECK(TS_FEATURE_MASK_V3_8 == 0x0007FFFFu);
 
-  // 2. Identity & Capabilities packets (the negotiation anchors) report 3.8 / FW 1.7.0.
+  // 2. Identity & Capabilities packets (the negotiation anchors) report 3.8 / FW 1.7.1.
   //    Fields filled exactly as TwinSignalBle::begin() / publishSnapshotAndCaps() fill them.
   {
     TwinSignalDeviceIdentityPacket id{};
@@ -1403,7 +1405,7 @@ static void sc_twin_signal_v3_2_unified_auth() {
     CHECK(id.protocolMinor == 8);
     CHECK(id.firmwareMajor == 1);
     CHECK(id.firmwareMinor == 7);
-    CHECK(id.firmwarePatch == 0);
+    CHECK(id.firmwarePatch == 1);
     CHECK(sizeof(TwinSignalDeviceIdentityPacket) == 16);
     CHECK(sizeof(TwinSignalCapabilitiesPacket) == 20); // v3.4+ keeps 20B layout
     CHECK(sizeof(TwinSignalLightingExtPacket) == 32);
@@ -1417,7 +1419,7 @@ static void sc_twin_signal_v3_2_unified_auth() {
     CHECK(caps.version == 3);
     CHECK(caps.firmwareMajor == 1);
     CHECK(caps.firmwareMinor == 7);
-    CHECK(caps.firmwarePatch == 0);
+    CHECK(caps.firmwarePatch == 1);
   }
 
   // 3. Security flags: every v3.2 bit unchanged, OPTIONAL_AUTH = 0x80 added.
@@ -1911,6 +1913,156 @@ static bool establishModelSession(
   return session.authenticateToken(conn, deviceId, clientId, role, clientNonce,
                                    firstCounter, proof, deviceKey, nowMs + 1u,
                                    hostHmacSha256, failStatus) && failStatus == TS_AUTH_OK;
+}
+
+// v1.7.1 golden capability/identity packet test. The bytes are produced by the
+// same pure encoders the ESP32 runtime publishes (twinsignalEncodeCapabilitiesPacket
+// / twinsignalEncodeDeviceIdentityPacket), so the negotiated feature surface can
+// never silently lag the protocol header again: 1.7.0 reported protocol minor 8
+// while advertising the v3.7 mask (0x0003FFFF), which locked startup effects
+// 10..29 out of the companion app. The test also writes the golden fixtures the
+// app's contract tests pin (test/fixtures/capabilities_v3_8.hex and
+// identity_v3_8.hex, one line of lowercase hex per packet).
+static const char* g_exePath = nullptr;
+
+static void sc_capability_packet_golden() {
+  auto le16 = [](const uint8_t* p) -> uint16_t {
+    return static_cast<uint16_t>(static_cast<uint16_t>(p[0]) |
+                                 static_cast<uint16_t>(static_cast<uint16_t>(p[1]) << 8));
+  };
+  auto le32 = [](const uint8_t* p) -> uint32_t {
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+  };
+  auto dump = [](const char* label, const uint8_t* data, size_t len) {
+    std::printf("    %s: ", label);
+    for (size_t i = 0; i < len; ++i) std::printf("%02x", data[i]);
+    std::printf("\n");
+  };
+
+  // Deterministic representative inputs: a claimed Protected controller with
+  // recovery configured, two paired devices, running from OTA slot 0 on the
+  // dual-slot layout, at configuration revision 0x01020304.
+  TwinSignalCapabilitiesInputs in{};
+  in.configRevision = 0x01020304u;
+  in.otaActiveSlot = 0u;
+  in.otaFlags = 0x03u;  // otaSupported | dualSlot (two 0x140000 app slots)
+  in.securityFlags = static_cast<uint8_t>(
+      TS_SECURITY_AUTH_REQUIRED | TS_SECURITY_OWNER_CLAIMED |
+      TS_SECURITY_HAS_PAIRED_DEVICES | TS_SECURITY_RECOVERY_SET |
+      TS_SECURITY_OTA_OWNER_ONLY | TS_SECURITY_OPTIONAL_AUTH);
+  in.pairedDeviceCount = 2u;
+
+  const TwinSignalCapabilitiesPacket caps = twinsignalEncodeCapabilitiesPacket(in);
+  uint8_t wire[sizeof(TwinSignalCapabilitiesPacket)]{};
+  static_assert(sizeof(wire) == 20u, "capabilities wire image must stay 20 bytes");
+  memcpy(wire, &caps, sizeof(wire));
+
+  // Field-by-field: struct values and the little-endian wire image agree.
+  CHECK(caps.version == TWINSIGNAL_BLE_PROTOCOL_MAJOR);
+  CHECK(wire[0] == 3u);
+  CHECK(caps.hardwareFamily == TWINSIGNAL_HARDWARE_FAMILY);
+  CHECK(wire[1] == 0x02u);
+  CHECK(caps.featureMask == TWINSIGNAL_PUBLISHED_FEATURE_MASK);
+  CHECK(TWINSIGNAL_PUBLISHED_FEATURE_MASK == TS_FEATURE_MASK_V3_8);
+  CHECK(caps.featureMask == 0x0007FFFFu);
+  CHECK((caps.featureMask & ~TS_FEATURE_MASK_V3_8) == 0u);  // no unknown bits
+  CHECK((caps.featureMask & TS_FEATURE_CUSTOM_RGB) != 0u);
+  CHECK((caps.featureMask & TS_FEATURE_ANIMATION_CONFIG) != 0u);
+  CHECK((caps.featureMask & TS_FEATURE_OPTIONAL_AUTH) != 0u);
+  CHECK((caps.featureMask & TS_FEATURE_LED_COUNT_12_24) != 0u);
+  CHECK((caps.featureMask & TS_FEATURE_HARDWARE_PREVIEW) != 0u);
+  CHECK((caps.featureMask & TS_FEATURE_AUTONOMOUS_ANIMATION) != 0u);
+  CHECK((caps.featureMask & TS_FEATURE_CUSTOM_ANIMATION) != 0u);
+  CHECK((caps.featureMask & TS_FEATURE_CUSTOM_ANIM_LIBRARY) != 0u);
+  CHECK((caps.featureMask & TS_FEATURE_STARTUP_EFFECTS_30) != 0u);
+  CHECK(le32(wire + 2) == 0x0007FFFFu);
+  CHECK(caps.configRevision == 0x01020304u);
+  CHECK(le32(wire + 6) == 0x01020304u);
+  CHECK(caps.firmwareMajor == 1u && caps.firmwareMinor == 7u && caps.firmwarePatch == 1u);
+  CHECK(wire[10] == 1u && wire[11] == 7u && wire[12] == 1u);
+  CHECK(caps.otaActiveSlot == 0u && wire[13] == 0u);
+  CHECK(caps.otaFlags == 0x03u && wire[14] == 0x03u);
+  CHECK(caps.maxPixelsPerStrip == TWINSIGNAL_MAX_PIXELS);
+  CHECK(le16(wire + 15) == 24u);
+  CHECK(caps.securityFlags == in.securityFlags && wire[17] == in.securityFlags);
+  CHECK(caps.pairedDeviceCount == 2u && wire[18] == 2u);
+  CHECK(caps.maxPairedDevices == TWINSIGNAL_MAX_AUTHORIZED_DEVICES);
+  CHECK(wire[19] == 8u);
+
+  // Golden parity with the released 1.7.0 image: the 1.7.1 packet is
+  // byte-for-byte identical except the feature mask, where exactly one wire
+  // byte changes (index 4: 0x03 -> 0x07, i.e. 0x0003FFFF -> 0x0007FFFF).
+  TwinSignalCapabilitiesPacket legacy = caps;
+  legacy.featureMask = TS_FEATURE_MASK_V3_7;
+  uint8_t legacyWire[sizeof(wire)]{};
+  memcpy(legacyWire, &legacy, sizeof(legacyWire));
+  int diffBytes = 0;
+  int diffIndex = -1;
+  for (size_t i = 0; i < sizeof(wire); ++i) {
+    if (wire[i] != legacyWire[i]) {
+      ++diffBytes;
+      diffIndex = static_cast<int>(i);
+    }
+  }
+  CHECK(diffBytes == 1);
+  CHECK(diffIndex == 4);
+  CHECK(legacyWire[4] == 0x03u && wire[4] == 0x07u);
+  dump("capabilities v1.7.0 (legacy mask)", legacyWire, sizeof(legacyWire));
+  dump("capabilities v1.7.1 (published)  ", wire, sizeof(wire));
+
+  // Identity packet through the same pure-encoder pattern.
+  const TwinSignalDeviceIdentityPacket id = twinsignalEncodeDeviceIdentityPacket();
+  uint8_t idWire[sizeof(TwinSignalDeviceIdentityPacket)]{};
+  static_assert(sizeof(idWire) == 16u, "identity wire image must stay 16 bytes");
+  memcpy(idWire, &id, sizeof(idWire));
+  CHECK(id.identitySchemaVersion == 1u && idWire[0] == 1u);
+  CHECK(id.productId == TWINSIGNAL_PRODUCT_ID && le16(idWire + 1) == 0x0002u);
+  CHECK(id.hardwareFamily == TWINSIGNAL_HARDWARE_FAMILY && idWire[3] == 0x02u);
+  CHECK(id.protocolMajor == TWINSIGNAL_BLE_PROTOCOL_MAJOR && idWire[4] == 3u);
+  CHECK(id.protocolMinor == TWINSIGNAL_BLE_PROTOCOL_MINOR && idWire[5] == 8u);
+  CHECK(id.firmwareMajor == 1u && idWire[6] == 1u);
+  CHECK(id.firmwareMinor == 7u && idWire[7] == 7u);
+  CHECK(id.firmwarePatch == 1u && idWire[8] == 1u);
+  for (size_t i = 9u; i < sizeof(idWire); ++i) CHECK(idWire[i] == 0u);
+  dump("identity v1.7.1                ", idWire, sizeof(idWire));
+
+  // The cross-packet invariant that 1.7.0 violated: a protocol minor that
+  // promises the extended startup-effect catalogue must advertise its bit.
+  CHECK((id.protocolMinor < 8u) || ((caps.featureMask & TS_FEATURE_STARTUP_EFFECTS_30) != 0u));
+  CHECK((TWINSIGNAL_BLE_PROTOCOL_MINOR < 8u) ||
+        ((TWINSIGNAL_PUBLISHED_FEATURE_MASK & TS_FEATURE_STARTUP_EFFECTS_30) != 0u));
+
+  // Golden fixtures for the companion app's contract tests. The app parses
+  // these exact bytes the way a BLE client does; its copy must match this
+  // file byte for byte (the app test also pins the SHA-256 noted there).
+  if (g_exePath != nullptr && g_exePath[0] != '\0') {
+    std::filesystem::path fixtures =
+        std::filesystem::path(g_exePath).parent_path() / ".." / "fixtures";
+    std::error_code ec;
+    std::filesystem::create_directories(fixtures, ec);
+    auto writeHexFixture = [&](const char* name, const uint8_t* data, size_t len) {
+      const std::filesystem::path path = fixtures / name;
+      std::ofstream out(path, std::ios::binary | std::ios::trunc);
+      if (!out) {
+        CHECK(false);
+        return;
+      }
+      for (size_t i = 0; i < len; ++i) {
+        char pair[3] = {0, 0, 0};
+        std::snprintf(pair, sizeof(pair), "%02x", data[i]);
+        out << pair[0] << pair[1];
+      }
+      out << '\n';
+      out.flush();
+      CHECK(out.good());
+      std::printf("    fixture written: %s (%zu bytes)\n", path.string().c_str(), len);
+    };
+    writeHexFixture("capabilities_v3_8.hex", wire, sizeof(wire));
+    writeHexFixture("identity_v3_8.hex", idWire, sizeof(idWire));
+  } else {
+    std::printf("    fixture write skipped (no argv[0])\n");
+  }
 }
 
 // Security-review suite for the v3.2 unified-auth alignment: malformed and
@@ -4222,7 +4374,10 @@ static void sc_phase1_smoothing() {
   CHECK(envelopeToU8(0.5f) == 128u);
 }
 
-int main() {
+int main(int argc, char** argv) {
+  if (argc > 0 && argv != nullptr && argv[0] != nullptr) {
+    g_exePath = argv[0];
+  }
   std::printf("TwinSignal host tests (pixels: left=%d right=%d, startup=%d, brk_en=%d)\n",
               static_cast<int>(LEFT_STRIP_CONFIG.pixelCount),
               static_cast<int>(RIGHT_STRIP_CONFIG.pixelCount),
@@ -4232,6 +4387,7 @@ int main() {
   runScenario("setup: polarity-derived pin modes + boot banner", sc_setup_config);
   runScenario("TwinSignal v3 PBKDF2/throttle/device-table/HMAC auth checks", sc_twin_signal_auth_v3);
   runScenario("TwinSignal v3.2 unified-auth alignment (owner-gated OTA, security flags, version handling)", sc_twin_signal_v3_2_unified_auth);
+  runScenario("TwinSignal v1.7.1 golden capability/identity packets (published v3.8 mask) + app fixtures", sc_capability_packet_golden);
   runScenario("TwinSignal v3.2 security review (malformed/boundary frames, layout lock, replay, challenge TTL, cross-version OTA parity, gate sweep)", sc_twin_signal_v3_2_security_review);
   runScenario("TwinSignal configuration range and zero-sweep validation", sc_twin_signal_config_validation);
   runScenario("TwinSignal v3.3 NVS migration & optional auth permission matrix", sc_twin_signal_v3_3_migration_and_optional_auth);
