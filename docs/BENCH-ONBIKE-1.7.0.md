@@ -1,0 +1,171 @@
+# On-bike test script: firmware 1.7.0 (startup animations)
+
+Parked bike, engine off, battery charged, phone charged. No USB is used at any
+point in this script: everything goes over BLE, and every recovery step is
+over-the-air.
+
+Two signed packages must be on the phone before you start:
+
+- `TwinSignal-1.7.0.signed.bin` (the build under test)
+- `TwinSignal-1.6.4.signed.bin` (the downgrade package)
+
+Keep both files, do not rename them mid-test, and do not delete the 1.6.4 file
+until you are satisfied with 1.7.0.
+
+Wiring rule for the whole session: the brake and indicator inputs are 3.3 V
+logic. Never connect 12 V to GPIO3, GPIO0 or GPIO1, and never test on a bike
+whose signal converter is unplugged or suspect. If a pin is driven directly,
+only from the controller's own 3V3 rail through the existing converter harness.
+
+---
+
+## a. App first, against the firmware you already have
+
+1. Install the new PulseShift build on the phone. Do not power-cycle the bike.
+2. Turn the ignition on, connect over BLE.
+3. Open Lighting. The controller is still on 1.6.4, protocol minor 7.
+
+Expected:
+- The startup effect you had selected before is still selected.
+- Effects 0 to 9 are selectable.
+- Effects 10 to 29 are visible, disabled, and state why (the controller does not
+  advertise the new capability bit / needs protocol 3.8).
+- Saving is refused for a disabled effect, and the controller's stored effect
+  does not change.
+
+Failure: a disabled effect can be selected or saved, the app crashes, the app
+writes any value above 9 to a 1.6.4 controller, or the existing selection is
+altered.
+
+Film: the Lighting screen with the disabled rows and their reason text.
+
+---
+
+## b. Install the signed 1.7.0 from the phone
+
+1. Settings, firmware card, "Install from file", pick `TwinSignal-1.7.0.signed.bin`.
+2. The app shows the package version read from the file. It must read 1.7.0
+   before you allow the transfer. If it cannot read a version, it must refuse.
+3. Start the update and let it finish. The controller reboots by itself.
+4. Wait for the app to reconnect, then open the firmware card and read the OTA
+   state.
+
+Expected:
+- The card reports "Update installed, not yet confirmed. Turning the controller
+  off now restores the previous version." with a Confirm button.
+- `otaFlags` bit 2 is set (image is pending verify). This is the proof that
+  bootloader rollback is live on your board.
+
+**Do not press Confirm yet.**
+
+Failure: the state does not say pending, bit 2 is clear, the app claims the
+update is confirmed or finished, or the app shows a stale "updated" message
+before you confirmed. Treat a missing pending state as a NO-GO and go to step d.
+
+Film: the card in the pending state, with the version and the Confirm button.
+
+---
+
+## c. Pending-state tests (still not confirmed)
+
+Anything wrong here is recoverable: ignition off and on reverts to 1.6.4.
+
+1. Stored effect: with the effect you had before the update, watch one full boot.
+   It must look like it did on 1.6.4.
+2. Brake during a long effect: pick effect 4 (Gatling Stretch, 6 s), ignition on,
+   and press the brake at about 1 s, then again at about 4 s, then at 5.8 s.
+   Every press must light full brake in the same frame, and the greeting must not
+   come back afterwards.
+3. Each indicator during a long effect: left at 2 s, right at 2 s, then hazard at
+   2 s. Same rule: the indicator owns the strip immediately, the greeting never
+   resumes, including between flashes.
+4. Effects 10 to 29, one at a time: select the effect, save, ignition off and on,
+   film one full boot each. Confirm the look matches the name and the duration in
+   the contract table (docs/STARTUP-EFFECTS.md).
+5. BLE endurance: stay connected for 10 minutes with the app in the foreground
+   while a long effect plays at least once. The link must stay up and the
+   telemetry must keep updating.
+
+Failure criteria, any one of these is a stop:
+- brake or indicator is late by even one frame, dimmer than usual, or the
+  greeting reappears between flashes;
+- an effect freezes, repeats a short excerpt, or ends early;
+- the strip goes dark and stays dark until reset;
+- the BLE link drops repeatedly, or telemetry stops;
+- the controller reboots on its own during a greeting.
+
+Film: one continuous clip per long effect, the brake presses at 1 s / 4 s / 5.8 s,
+each indicator during an effect, and the 10 minute session start and end.
+
+---
+
+## d. Abort path (if anything in c failed)
+
+1. Ignition off, wait 3 s, ignition on.
+2. Reconnect and read the firmware version. It must report 1.6.4 again, and the
+   OTA card must no longer claim an update.
+3. Stop. Do not confirm, do not install 1.7.0 again, and report what you saw.
+
+Expected: rollback restores 1.6.4 because the new image was never confirmed. The
+app must show the honest running version on reconnect, with no leftover "updated"
+text.
+
+Failure: the version still reads 1.7.0 after the power cycle, or the controller
+does not come back at all (in that case the rollback net did not fire and the
+board needs USB).
+
+---
+
+## e. Confirm, then the durability checks
+
+Only if everything in c passed.
+
+1. Press Confirm deliberately. The app sends CONFIRM, then re-reads the OTA state.
+2. Expected: state reports valid, confirm button gone, no pending warning.
+3. Ignition off and on three times. After each: reconnect and check that the
+   version still reads 1.7.0 and the selected effect is unchanged.
+4. Brake and indicator check again after the third cycle: full brake, correct
+   indicators, no startup interference.
+5. Optional but worth it: leave the bike off for an hour, then repeat step 3 once.
+
+Failure criteria:
+- Confirm fails or the state never reaches valid;
+- any power cycle reverts to 1.6.4 after a successful confirm;
+- the stored effect changes by itself;
+- brake or indicator behaves differently after the confirm.
+
+Film: the Confirm press and the state change, then the three power cycles with the
+version shown after each.
+
+---
+
+## f. Downgrade after Confirm (if you ever need it)
+
+Rollback is gone once you confirm, so downgrade is a normal OTA with the older
+signed package.
+
+1. Settings, firmware card, "Install from file", pick `TwinSignal-1.6.4.signed.bin`.
+2. Check the version the app reads from the file: it must read 1.6.4.
+3. Start the update, wait for the reboot, reconnect.
+4. The new image is pending again. Confirm it, because 1.6.4 is the version you
+   want to keep.
+5. Verify: version reads 1.6.4, protocol minor 7, the new effects are shown as
+   unsupported again, brake and indicators are normal.
+
+If the app refuses the file: the signature does not match the pinned key, the
+file is truncated, or it is not a TSOT package. Do not bypass it; rebuild and
+re-sign the package instead.
+
+If the downgrade itself misbehaves, do not confirm it: ignition off and on returns
+to 1.7.0, exactly like step d.
+
+---
+
+## What counts as unverified after this script
+
+- Frame time on the target: no serial, so the probe cannot be read. The 8 ms
+  guard is compiled in as the only bound.
+- The 3.3 V data line into a 5 V strip remains unqualified: first-LED glitches or
+  flicker that tracks voltage are electrical, not firmware.
+- Anything below the app partitions (bootloader, partition table) is still
+  USB-only territory.
