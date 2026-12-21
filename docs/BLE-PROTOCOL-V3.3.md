@@ -17,8 +17,8 @@ Service UUID: `fe13d210-3d4f-4b9d-a21c-92782ecb4000` (characteristic UUIDs share
 | `CONFIG_CMD` | `fe13d215-...` | WRITE | var (<=244 B) | v3 authenticated HMAC frames (and Normal-mode open frames `flags=0x01` for allowlisted basic ops); also carries OTA (`0x60`–`0x64`). |
 | `CONFIG_RESULT` | `fe13d216-...` | READ \| NOTIFY | 20 B | Command ack/status (`TwinSignalConfigResultPacketV2`). |
 | `CONFIG_SNAPSHOT` | `fe13d217-...` | READ | 28 B | Effective runtime configuration (`TwinSignalConfigSnapshotPacket`). |
-| `CAPABILITIES` | `fe13d218-...` | READ | 20 B | Hardware family, `featureMask`, revision, firmware `1.6.2`, OTA flags, `securityFlags`, device counts (`TwinSignalCapabilitiesPacket`). |
-| `DEVICE_IDENTITY` | `fe13d219-...` | READ | 16 B | Reports `productId=0x0002`, `hardwareFamily=0x02`, `protocolMajor=3`, `protocolMinor=8`, `firmware=1.7.0`. |
+| `CAPABILITIES` | `fe13d218-...` | READ | 20 B | Hardware family, `featureMask` (published value `TS_FEATURE_MASK_V3_8 = 0x0007FFFF` since firmware 1.7.1), revision, firmware `1.7.1`, OTA flags, `securityFlags`, device counts (`TwinSignalCapabilitiesPacket`). |
+| `DEVICE_IDENTITY` | `fe13d219-...` | READ | 16 B | Reports `productId=0x0002`, `hardwareFamily=0x02`, `protocolMajor=3`, `protocolMinor=8`, `firmware=1.7.1`. |
 | `AUTH_CHALLENGE` | `fe13d21a-...` | READ | 127 B | Per-read single-use server nonce + ephemeral P-256 `serverPub[65]` + salts (`TwinSignalAuthChallengePacket`). |
 | `AUTH_PROOF` | `fe13d21b-...` | WRITE | var | `TOKEN_AUTH` (69 B), `CLAIM_OWNER` (181 B), `PIN_PAIR` (159 B), `CHANGE_PIN` (126 B), `RECOVER_OWNER` (213 B). |
 | `AUTH_STATUS` | `fe13d21c-...` | READ \| NOTIFY | 76 B | Handshake status, `sessionRole`, throttle counters, wrapped `deviceKey` (`TwinSignalAuthStatusPacket`). |
