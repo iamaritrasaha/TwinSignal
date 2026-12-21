@@ -67,7 +67,11 @@ constexpr StripConfig RIGHT_STRIP_CONFIG = { Pins::RIGHT_STRIP, TWIN_RIGHT_PIXEL
 #define TWIN_SWEEP_DURATION_MS 260  // amber sweep travel time
 #endif
 #ifndef TWIN_INDICATOR_FADE_MS
-#define TWIN_INDICATOR_FADE_MS 80  // amber fade-out at the end of ON
+// Amber fade-out at the end of ON. Phase 1 raised this from 80 ms so the fade
+// spans ~9 render frames instead of ~5, which is what lets the per-frame easing
+// in twinsignal_math.h spread the 8-bit steps out. The ON window and the
+// flasher period are unchanged; only the fade length inside ON grows.
+#define TWIN_INDICATOR_FADE_MS 150
 #endif
 #ifndef TWIN_BRAKE_STROBE_MS
 #define TWIN_BRAKE_STROBE_MS 360  // 3 crisp pulses, then solid red
@@ -102,6 +106,13 @@ constexpr uint32_t STARTUP_FILL_MS = TWIN_STARTUP_FILL_MS;
 constexpr uint32_t STARTUP_SETTLE_MS = TWIN_STARTUP_SETTLE_MS;
 constexpr uint32_t FRAME_INTERVAL_MS = TWIN_FRAME_INTERVAL_MS;
 constexpr uint32_t DEBOUNCE_MS = TWIN_DEBOUNCE_MS;
+
+// Phase 1: a strobe half-period shorter than two render frames cannot be
+// reproduced by a 16 ms renderer - it aliases into an irregular blink. The
+// animation speed setting is allowed to shorten the strobe step, so the clamp
+// is applied at the render site (twinsignal_lighting.h currentBrakeColor).
+// Default speed (100 %) leaves the 60 ms step untouched.
+constexpr uint32_t MIN_STROBE_STEP_MS = 2u * FRAME_INTERVAL_MS;
 
 // Behaviour switches.
 // Disable GPIO3 brake sampling by default until a conditioned brake signal is
@@ -185,6 +196,8 @@ static_assert(INDICATOR_FADE_MS < INDICATOR_ON_MS,
 static_assert(SWEEP_DURATION_MS + INDICATOR_FADE_MS <= INDICATOR_ON_MS,
               "sweep + fade must fit inside the indicator ON window "
               "(the sweep would otherwise be cut short mid-travel)");
+static_assert(MIN_STROBE_STEP_MS >= FRAME_INTERVAL_MS,
+              "MIN_STROBE_STEP_MS must cover at least one render frame");
 static_assert(COMET_TAIL_FRACTION > 0.0f, "COMET_TAIL_FRACTION must be positive (divide by zero)");
 static_assert(isValidTwinSignalLedCount(LEFT_STRIP_CONFIG.pixelCount) &&
               isValidTwinSignalLedCount(RIGHT_STRIP_CONFIG.pixelCount),

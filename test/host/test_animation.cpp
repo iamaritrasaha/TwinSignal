@@ -242,7 +242,7 @@ void testInstructionTimingDriftAndLoopCatchup() {
   engine.tick(211u, false);
   Frame frame{};
   CHECK(engine.frame(frame, 211u));
-  CHECK(frame.left.progressPermille == 100u);
+  CHECK(frame.left.progress16 == 6553u);   // 1 ms of 10 ms in the 16-bit progress domain
 }
 
 void testSafetyPauseAcrossRollover() {
@@ -304,7 +304,7 @@ void testInstructionSetAndFrameProgress() {
   CHECK(engine.frame(frame, 5u));
   CHECK(frame.left.brightness == 128u && frame.left.enabled);
   CHECK(frame.left.renderMode == static_cast<uint8_t>(RenderMode::Sweep));
-  CHECK(frame.left.reverse && frame.left.progressPermille == 500u);
+  CHECK(frame.left.reverse && frame.left.progress16 == 32767u);  // 50 % of 65535
 
   engine.tick(10u, false);
   CHECK(engine.frame(frame, 10u));
@@ -321,7 +321,7 @@ void testInstructionSetAndFrameProgress() {
   engine.tick(50u, false);
   CHECK(engine.frame(frame, 60u));
   CHECK(frame.right.renderMode == static_cast<uint8_t>(RenderMode::Fade));
-  CHECK(frame.right.progressPermille == 500u);
+  CHECK(frame.right.progress16 == 32767u);  // 50 % of 65535
   engine.tick(70u, false);
   engine.tick(75u, false);
   engine.tick(80u, false);
@@ -419,6 +419,47 @@ void testLimitsAndAuthorization() {
 
 } // namespace
 
+// Phase 1 change 5: the interpreter reports progress in a 16-bit domain instead
+// of 0..1000 permille, so a long instruction keeps moving every render frame.
+// The wire package format is unchanged (durations are still milliseconds).
+void testSixteenBitProgressResolution() {
+  SequenceEngine engine;
+  const std::vector<uint8_t> slowFill = package(38u, MODE_ONCE, CHANNEL_LEFT, {
+      instruction(OP_FILL, CHANNEL_LEFT, 255u, 0u, 0u, 0u, 60000u),
+      instruction(OP_END)
+  });
+  CHECK(engine.replace(slowFill.data(), slowFill.size()) == Result::Ok);
+  CHECK(engine.start(38u, 0u) == Result::Ok);
+  engine.tick(0u, false);
+
+  engine.tick(16u, false);
+  Frame f16{};
+  CHECK(engine.frame(f16, 16u));
+  CHECK(f16.left.progress16 == 17u);   // 16 * 65535 / 60000
+
+  engine.tick(32u, false);
+  Frame f32{};
+  CHECK(engine.frame(f32, 32u));
+  CHECK(f32.left.progress16 == 34u);
+  // Under the old permille domain both frames reported progress 0, i.e. a
+  // 60 s fade held one value for 60 ms. The 16-bit domain advances every frame.
+  CHECK(f32.left.progress16 != f16.left.progress16);
+  CHECK(f32.left.progress16 - f16.left.progress16 == 17u);
+
+  engine.tick(1000u, false);
+  Frame f1000{};
+  CHECK(engine.frame(f1000, 1000u));
+  CHECK(f1000.left.progress16 == 1092u);  // 1000 * 65535 / 60000
+  CHECK(f1000.left.progress16 <= PROGRESS_FULL);
+
+  engine.tick(59999u, false);
+  Frame fEnd{};
+  CHECK(engine.frame(fEnd, 59999u));
+  CHECK(fEnd.left.progress16 == 65533u);          // 59999 * 65535 / 60000, one ms short
+  engine.tick(60000u, false);
+  CHECK(engine.state() == PlaybackState::Completed);  // deadline completes the sequence
+}
+
 int main() {
   testPackageValidationAndAtomicReplace();
   testOnceLoopStopReplaceAndRollover();
@@ -427,6 +468,7 @@ int main() {
   testSafetyPauseAcrossRollover();
   testPulseOutputPersistsThroughFollowingInstructions();
   testInstructionSetAndFrameProgress();
+  testSixteenBitProgressResolution();
   testChunkTransferAndDisconnect();
   testLimitsAndAuthorization();
   if (failures != 0) {

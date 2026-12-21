@@ -3618,6 +3618,223 @@ static void sc_custom_startup_presets_range_render_lifecycle() {
   CHECK(startupPhase == StartupPhase::Done);
 }
 
+// ---------------------------------------------------------------------------
+// Phase 1 (LED smoothing) regression + property suite.
+//
+// Maps to the Phase 1 change list:
+//   1. gamma 2.2 on animated ramps/fades only        -> sections 4, 11
+//   2. per-frame easing for fades                    -> sections 5, 6
+//   3. indicator fade-out lengthened to 150 ms       -> section 6
+//   4. TSAN sweep trail                              -> section 7
+//   5. 16-bit animation progress                     -> section 8
+//   6. startup timeline speed-scaled offsets         -> section 9
+//   7. strobe step clamped to 2 frames               -> section 10
+//   plus: steady tail / steady brake byte-identical  -> sections 1, 2, 3
+// ---------------------------------------------------------------------------
+static void sc_phase1_smoothing() {
+  applyRuntimeConfig(g_cfg);
+  const TwinSignalRuntimeConfig cfg = g_cfg;
+  const uint16_t n = leftStrip.numPixels();
+
+  // 1. Steady tail is byte-identical to the pre-Phase-1 renderer.
+  //    tailNeoColor: (128 * 36) / 255 = 18, floored at TAIL_MIN_RED_LEVEL (12)
+  //    -> 0x120000 on every pixel; NeoPixel wire scaling ((18 * 221) >> 8) = 15.
+  const uint32_t tailColor = tailNeoColor(cfg);
+  CHECK(tailColor == 0x00120000u);
+  clearTx();
+  fillStrip(leftStrip, tailColor);
+  fillStrip(rightStrip, tailColor);
+  presentStrips();
+  CHECK(allPixelsAre(leftStrip, 0x00120000u));
+  CHECK(allPixelsAre(rightStrip, 0x00120000u));
+  CHECK(effectiveRed(leftStrip, 0) == 15u);
+  CHECK(effectiveRed(rightStrip, 0) == 15u);
+  CHECK(g_txLog.size() == 2u);  // one transmission per strip, contents below
+  if (g_txLog.size() == 2u) {
+    CHECK(g_txLog[0].pixels.size() == static_cast<size_t>(n));
+    CHECK(g_txLog[1].pixels.size() == static_cast<size_t>(rightStrip.numPixels()));
+    for (uint32_t px : g_txLog[0].pixels) CHECK(px == 0x00120000u);
+    for (uint32_t px : g_txLog[1].pixels) CHECK(px == 0x00120000u);
+  }
+
+  // 2. Steady full-brightness brake is byte-identical for every brake effect
+  //    once the strobe window has elapsed, on the wire too.
+  for (uint8_t effect : {static_cast<uint8_t>(TS_BRAKE_EFFECT_STROBE_SOLID),
+                         static_cast<uint8_t>(TS_BRAKE_EFFECT_SOLID),
+                         static_cast<uint8_t>(TS_BRAKE_EFFECT_PULSE_HOLD)}) {
+    TwinSignalRuntimeConfig brakeCfg = cfg;
+    brakeCfg.brakeEffect = effect;
+    const uint32_t steady = currentBrakeColor(brakeCfg, BRAKE_STROBE_MS + 1u);
+    CHECK(steady == 0x00FF0000u);                       // exactly brakeColor
+    CHECK(currentBrakeColor(brakeCfg, 60000u) == steady);  // holds forever
+  }
+  clearTx();
+  fillStrip(leftStrip, currentBrakeColor(cfg, BRAKE_STROBE_MS + 1u));
+  fillStrip(rightStrip, currentBrakeColor(cfg, BRAKE_STROBE_MS + 1u));
+  presentStrips();
+  CHECK(allPixelsAre(leftStrip, 0x00FF0000u));
+  CHECK(effectiveRed(leftStrip, 0) == 220u);  // (255 * 221) >> 8
+  if (!g_txLog.empty()) {
+    for (uint32_t px : g_txLog[0].pixels) CHECK(px == 0x00FF0000u);
+  }
+
+  // 3. Fade state can never leak into steady output: render mid-fade, then the
+  //    steady tail, and require the exact steady bytes again.
+  fadeEaseReset(leftStrip);
+  renderSideStrip(leftStrip, cfg, cfg.leftReverseSweep, true, false, 0u, true, true, 400u);
+  CHECK(leftStrip.getPixelColor(0) != tailColor);       // fade actually applied
+  renderSideStrip(leftStrip, cfg, cfg.leftReverseSweep, true, false, 0u, false, false, 0u);
+  CHECK(allPixelsAre(leftStrip, 0x00120000u));          // steady tail restored exactly
+
+  // 4. Gamma 2.2 properties: pinned endpoints, monotonic, in gamut.
+  CHECK(gamma22U8(0u) == 0u);
+  CHECK(gamma22U8(255u) == 255u);
+  CHECK(gamma22F(0.0f) == 0.0f);
+  CHECK(gamma22F(1.0f) == 1.0f);
+  CHECK(gamma22F(-3.0f) == 0.0f);
+  CHECK(gamma22F(4.0f) == 1.0f);
+  uint8_t previousGamma = 0u;
+  bool monotonic = true;
+  for (int i = 0; i < 256; ++i) {
+    const uint8_t g = gamma22U8(static_cast<uint8_t>(i));
+    if (g < previousGamma) monotonic = false;
+    previousGamma = g;
+  }
+  CHECK(monotonic);
+
+  // 5. Easing: bounded by the endpoints, never overshoots, endpoints exact.
+  bool easingBounded = true;
+  bool easingExactEnds = true;
+  for (int current = 0; current <= 255; current += 3) {
+    for (int target : {0, 1, 40, 128, 200, 254, 255}) {
+      const uint8_t next = easeTowardU8(static_cast<uint8_t>(current), static_cast<uint8_t>(target));
+      if (target >= current) { if (next < current || next > target) easingBounded = false; }
+      else { if (next > current || next < target) easingBounded = false; }
+      if ((target == 0 || target == 255) && next != static_cast<uint8_t>(target)) easingExactEnds = false;
+    }
+  }
+  CHECK(easingBounded);
+  CHECK(easingExactEnds);
+  // Full-on is reached in a single frame, full-off too (no lingering dim pixel).
+  CHECK(easeTowardU8(0u, 255u) == 255u);
+  CHECK(easeTowardU8(255u, 0u) == 0u);
+  // A mid-range target monotonically converges and terminates (never stalls).
+  uint8_t eased = 0u;
+  int frames = 0;
+  while (eased != 200u && frames < 64) { eased = easeTowardU8(eased, 200u); ++frames; }
+  CHECK(eased == 200u);
+  CHECK(frames < 32);
+
+  // 6. Indicator fade: 150 ms window, cadence untouched, more steps than before.
+  CHECK(INDICATOR_FADE_MS == 150u);
+  CHECK(INDICATOR_ON_MS == 500u);
+  CHECK(INDICATOR_PERIOD_MS == 1000u);
+  CHECK(SWEEP_DURATION_MS + INDICATOR_FADE_MS <= INDICATOR_ON_MS);
+  const uint32_t fadeStart = INDICATOR_ON_MS - INDICATOR_FADE_MS;  // 350 ms
+  fadeEaseReset(leftStrip);
+  renderSideStrip(leftStrip, cfg, cfg.leftReverseSweep, true, false, 0u, true, true, fadeStart - 1u);
+  CHECK(allPixelsAre(leftStrip, COLOR_AMBER));   // plateau unchanged right up to the fade
+  fadeEaseReset(leftStrip);
+  renderSideStrip(leftStrip, cfg, cfg.leftReverseSweep, true, false, 0u, true, true, fadeStart);
+  CHECK(allPixelsAre(leftStrip, COLOR_AMBER));   // fade starts exactly at 350 ms, not earlier
+  renderSideStrip(leftStrip, cfg, cfg.leftReverseSweep, true, false, 0u, true, true,
+                  fadeStart + 3u * FRAME_INTERVAL_MS);
+  CHECK(leftStrip.getPixelColor(0) != COLOR_AMBER);          // dimming by frame 3
+  renderSideStrip(leftStrip, cfg, cfg.leftReverseSweep, true, false, 0u, true, true,
+                  INDICATOR_ON_MS - 1u);
+  CHECK(allPixelsAre(leftStrip, COLOR_BLACK));   // fade reaches exact black before OFF
+  // Walk the fade: red must fall monotonically to a dark value, and an eased
+  // 150 ms fade produces more distinct steps than the old 80 ms fade could.
+  fadeEaseReset(leftStrip);
+  uint32_t previousRed = 256u;
+  uint32_t previousColor = 0xFFFFFFFFu;
+  int distinctSteps = 0;
+  for (uint32_t t = fadeStart; t < INDICATOR_ON_MS; t += FRAME_INTERVAL_MS) {
+    renderSideStrip(leftStrip, cfg, cfg.leftReverseSweep, true, false, 0u, true, true, t);
+    const uint32_t c = leftStrip.getPixelColor(0);
+    if (c != previousColor) { ++distinctSteps; previousColor = c; }
+    CHECK(pixelRed(c) <= previousRed);   // never brightens inside the fade
+    previousRed = pixelRed(c);
+  }
+  std::printf("    [phase1] indicator fade distinct steps = %d (was ~5 at 80 ms)\n", distinctSteps);
+  CHECK(distinctSteps >= 6);
+  CHECK(previousRed < 255u);
+
+  // 7. TSAN sweep renders a squared trail, not a single hopping pixel.
+  TwinSignalAnimation::Frame frame{};
+  frame.channelMask = TwinSignalAnimation::CHANNEL_LEFT;
+  frame.left.enabled = true;
+  frame.left.configured = true;
+  frame.left.renderMode = static_cast<uint8_t>(TwinSignalAnimation::RenderMode::Sweep);
+  frame.left.color = Adafruit_NeoPixel::Color(255, 0, 0);
+  frame.left.brightness = 255u;
+  frame.left.pulseLevel = 255u;
+  frame.left.progress16 = 32767u;  // half way
+  renderAnimationFrame(frame);
+  int litPixels = 0;
+  for (uint16_t i = 0; i < n; ++i) if (leftStrip.getPixelColor(i) != COLOR_BLACK) ++litPixels;
+  std::printf("    [phase1] sweep lit pixels at 50%% = %d (single pixel before Phase 1)\n", litPixels);
+  CHECK(litPixels >= 2);            // the regression this change fixes
+  const uint16_t headA = static_cast<uint16_t>((n - 1u) / 2u);
+  const uint16_t headB = static_cast<uint16_t>(headA + 1u);
+  const uint32_t headRed = pixelRed(leftStrip.getPixelColor(headA));
+  CHECK(headRed > 0u);
+  CHECK(pixelRed(leftStrip.getPixelColor(headB)) == headRed);  // straddles the sub-pixel head
+  if (headA >= 1u) CHECK(pixelRed(leftStrip.getPixelColor(headA - 1u)) < headRed);
+  if (headB + 1u < n) CHECK(pixelRed(leftStrip.getPixelColor(headB + 1u)) < headRed);
+  if (headA >= 2u) CHECK(pixelRed(leftStrip.getPixelColor(headA - 2u)) <= pixelRed(leftStrip.getPixelColor(headA - 1u)));
+
+  // 8. 16-bit animation progress domain (see test_animation.cpp for the engine).
+  CHECK(TwinSignalAnimation::PROGRESS_FULL == 0xFFFFu);
+
+  // 9. Startup timeline: offsets scale with speed, so no phase freezes, and the
+  //    100 % mapping is unchanged.
+  CHECK(customStartupCycleMs(cfg, StartupPhase::CometOut, 1.0f) == 340u);
+  CHECK(customStartupCycleMs(cfg, StartupPhase::CometIn, 0.0f) == 340u);
+  CHECK(customStartupCycleMs(cfg, StartupPhase::Fill, 1.0f) == 1100u);
+  CHECK(customStartupCycleMs(cfg, StartupPhase::Settle, 1.0f) == 1550u);
+  for (uint8_t speed : {static_cast<uint8_t>(50u), static_cast<uint8_t>(100u),
+                        static_cast<uint8_t>(150u), static_cast<uint8_t>(200u)}) {
+    TwinSignalRuntimeConfig speedCfg = cfg;
+    speedCfg.animationSpeedPct = speed;
+    const uint32_t cometEnd = customStartupCycleMs(speedCfg, StartupPhase::CometOut, 1.0f);
+    const uint32_t cometInEnd = customStartupCycleMs(speedCfg, StartupPhase::CometIn, 1.0f);
+    const uint32_t fillStart = customStartupCycleMs(speedCfg, StartupPhase::Fill, 0.0f);
+    const uint32_t fillEnd = customStartupCycleMs(speedCfg, StartupPhase::Fill, 1.0f);
+    const uint32_t settleStart = customStartupCycleMs(speedCfg, StartupPhase::Settle, 0.0f);
+    const uint32_t settleEnd = customStartupCycleMs(speedCfg, StartupPhase::Settle, 1.0f);
+    CHECK(customStartupCycleMs(speedCfg, StartupPhase::CometIn, 0.0f) == cometEnd);  // continuous
+    CHECK(cometInEnd == fillStart);
+    CHECK(fillEnd == settleStart);
+    CHECK(fillEnd > fillStart);        // 200 % used to clamp Fill to one frozen frame
+    CHECK(settleEnd > settleStart);    // ...and Settle too
+    CHECK(customStartupCycleMs(speedCfg, StartupPhase::Done, 1.0f) == settleEnd);
+  }
+
+  // 10. Strobe step clamped to two render frames; 100 % timing untouched.
+  TwinSignalRuntimeConfig fastCfg = cfg;
+  fastCfg.animationSpeedPct = 200u;
+  CHECK(scaleDurationBySpeed(fastCfg, fastCfg.brakeStrobeStepMs) == 30u);  // 60 -> 30
+  CHECK(MIN_STROBE_STEP_MS == 2u * FRAME_INTERVAL_MS);
+  CHECK(currentBrakeColor(fastCfg, 0u) == currentBrakeColor(fastCfg, 31u));   // still first step
+  CHECK(currentBrakeColor(fastCfg, 32u) != currentBrakeColor(fastCfg, 0u));   // clamped boundary
+  CHECK(currentBrakeColor(cfg, 0u) == currentBrakeColor(cfg, 59u));           // default speed unchanged
+  CHECK(currentBrakeColor(cfg, 60u) != currentBrakeColor(cfg, 0u));
+  CHECK(currentBrakeColor(cfg, BRAKE_STROBE_MS + 1u) == 0x00FF0000u);         // window unchanged
+
+  // 11. Gamma and easing can neither leave the gamut nor overshoot an endpoint.
+  bool gamutOk = true;
+  for (int i = 0; i <= 100; ++i) {
+    const float t = static_cast<float>(i) / 100.0f;
+    const uint32_t c = lerpColor(COLOR_BLACK, COLOR_AMBER, gamma22F(t));
+    if (pixelRed(c) > 255u || pixelGreen(c) > 105u || pixelBlue(c) != 0u) gamutOk = false;
+  }
+  CHECK(gamutOk);
+  CHECK(envelopeToU8(-1.0f) == 0u);
+  CHECK(envelopeToU8(2.0f) == 255u);
+  CHECK(envelopeToU8(0.5f) == 128u);
+}
+
 int main() {
   std::printf("TwinSignal host tests (pixels: left=%d right=%d, startup=%d, brk_en=%d)\n",
               static_cast<int>(LEFT_STRIP_CONFIG.pixelCount),
@@ -3680,6 +3897,8 @@ int main() {
   } else {
     runScenario("10. boot straight to tail light", sc_boot_straight_to_tail);
   }
+
+  runScenario("Phase 1 LED smoothing: gamma/easing bounds, fade length, sweep trail, 16-bit progress, startup timeline, strobe clamp, steady-output regression", sc_phase1_smoothing);
 
   std::printf("%d checks passed, %d failed\n", g_checksPassed, g_scenarioFails);
   return g_scenarioFails == 0 ? 0 : 1;
