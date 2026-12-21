@@ -647,25 +647,24 @@ static void sc_startup_lifecycle_runs_exactly_once() {
 }
 
 // Indicators and hazard must take rendering priority away from the startup
-// greeting immediately, while the startup clock still completes exactly once
-// in the background and never restarts afterwards.
+// greeting immediately, and the cancellation LATCHES: the greeting is over for
+// good the moment the first signal appears. It must never resume later, most
+// importantly not in the OFF phase of a blinking indicator.
 static void sc_indicator_during_startup_preserves_priority() {
   pumpTo(100); // comet mid-flight
   CHECK(g_lastLeftRenderer == FrameRenderer::Startup);
+  CHECK(!g_startupCancelled);
 
   // Left indicator during startup: left strip must leave the startup renderer.
   setInput(Pins::LEFT_SWITCH, SWITCH_ACTIVE);
   pump(60); // debounce (~30 ms) settles
   CHECK(leftTracker.stable);
-  CHECK(startupPhase != StartupPhase::Done); // lifecycle still running
+  CHECK(g_startupCancelled);                  // latched on the first signal
+  CHECK(startupPhase == StartupPhase::Done);  // never resumes
   CHECK(g_lastLeftRenderer != FrameRenderer::Startup);
   CHECK(g_lastRightRenderer != FrameRenderer::Startup); // right shows tail, not comet
 
-  // Held through the natural end: startup completes in the background once.
-  pumpTo(1700);
-  CHECK(startupPhase == StartupPhase::Done);
-
-  // Release: idle tail takes over; the completed startup must not restart.
+  // Release: idle tail takes over; the cancelled greeting must not restart.
   setInput(Pins::LEFT_SWITCH, SWITCH_IDLE);
   pump(100);
   CHECK(startupPhase == StartupPhase::Done);
@@ -679,22 +678,21 @@ static void sc_indicator_during_startup_preserves_priority() {
 }
 
 // Hazard (both indicators) during startup keeps priority on both strips and
-// still records startup completion exactly once.
+// latches the cancellation for both sides.
 static void sc_hazard_during_startup_preserves_priority() {
   pumpTo(100);
   CHECK(g_lastLeftRenderer == FrameRenderer::Startup);
+  CHECK(!g_startupCancelled);
 
   setInput(Pins::LEFT_SWITCH, SWITCH_ACTIVE);
   setInput(Pins::RIGHT_SWITCH, SWITCH_ACTIVE);
   pump(60);
   CHECK(leftTracker.stable);
   CHECK(rightTracker.stable);
-  CHECK(startupPhase != StartupPhase::Done);
+  CHECK(g_startupCancelled);
+  CHECK(startupPhase == StartupPhase::Done);
   CHECK(g_lastLeftRenderer != FrameRenderer::Startup);
   CHECK(g_lastRightRenderer != FrameRenderer::Startup);
-
-  pumpTo(1700);
-  CHECK(startupPhase == StartupPhase::Done);
 
   setInput(Pins::LEFT_SWITCH, SWITCH_IDLE);
   setInput(Pins::RIGHT_SWITCH, SWITCH_IDLE);
@@ -704,10 +702,109 @@ static void sc_hazard_during_startup_preserves_priority() {
   CHECK(allPixelsAre(rightStrip, COLOR_TAIL));
 }
 
+// A blinking indicator (on, off, on) must keep startup cancelled through its
+// OFF phase: the greeting never resumes between flashes.
+static void sc_blinking_indicator_latches_startup_cancel() {
+  pumpTo(100);
+  CHECK(g_lastLeftRenderer == FrameRenderer::Startup);
+  CHECK(!g_startupCancelled);
+
+  // First flash: cancel.
+  setInput(Pins::LEFT_SWITCH, SWITCH_ACTIVE);
+  pump(60);
+  CHECK(g_startupCancelled);
+  CHECK(startupPhase == StartupPhase::Done);
+  CHECK(g_lastLeftRenderer != FrameRenderer::Startup);
+
+  // OFF phase of the blinker: still cancelled, no startup frame returns.
+  setInput(Pins::LEFT_SWITCH, SWITCH_IDLE);
+  pump(200);
+  CHECK(startupPhase == StartupPhase::Done);
+  CHECK(g_startupCancelled);
+  CHECK(g_lastLeftRenderer != FrameRenderer::Startup);
+  CHECK(g_lastRightRenderer != FrameRenderer::Startup);
+  CHECK(allPixelsAre(leftStrip, COLOR_TAIL));
+  CHECK(allPixelsAre(rightStrip, COLOR_TAIL));
+
+  // Second flash: still cancelled, no restart, no second completion.
+  setInput(Pins::LEFT_SWITCH, SWITCH_ACTIVE);
+  pump(60);
+  CHECK(startupPhase == StartupPhase::Done);
+  CHECK(g_startupCancelled);
+  CHECK(g_lastLeftRenderer != FrameRenderer::Startup);
+
+  setInput(Pins::LEFT_SWITCH, SWITCH_IDLE);
+  pump(120);
+  CHECK(startupPhase == StartupPhase::Done);
+  CHECK(allPixelsAre(leftStrip, COLOR_TAIL));
+  CHECK(allPixelsAre(rightStrip, COLOR_TAIL));
+}
+
+#if TWINSIGNAL_DEBUG_STARTUP_CYCLE
+// Bench cycler safety: it must refuse to arm while a real brake or indicator
+// signal is present, and it must cancel a running greeting the instant one
+// appears. Both tools are debug only (see twinsignal_startup_probe.h).
+static void sc_debug_startup_cycle_refuses_and_cancels() {
+  const TwinSignalRuntimeConfig savedCfg = g_cfg;
+
+  // No signal: the cycler arms the next effect.
+  g_cfg = savedCfg;
+  g_cfg.runStartupAnimation = true;
+  startupPhase = StartupPhase::Done;
+  g_startupCancelled = true;
+  TwinSignalStartupCycle::setEnabled(true);
+  uint32_t now = millis() + TwinSignalStartupCycle::GAP_MS + 1u;
+  g_millis = now;
+  TwinSignalStartupCycle::poll(now, false, false, false);
+  CHECK(startupPhase != StartupPhase::Done);
+  CHECK(!g_startupCancelled);
+
+  // Indicator appears: instant cancel, latched.
+  TwinSignalStartupCycle::poll(now + 16u, false, true, false);
+  CHECK(startupPhase == StartupPhase::Done);
+  CHECK(g_startupCancelled);
+
+  // Brake present while idle: it must not arm at all.
+  g_millis += TwinSignalStartupCycle::GAP_MS + 100u;
+  TwinSignalStartupCycle::poll(g_millis, true, false, false);
+  CHECK(startupPhase == StartupPhase::Done);
+
+  TwinSignalStartupCycle::setEnabled(false);
+  g_cfg = savedCfg;
+  resetFixture();
+}
+#endif  // TWINSIGNAL_DEBUG_STARTUP_CYCLE
+
+#if TWINSIGNAL_DEBUG_STARTUP_PROBE
+// Probe accounting: per-effect worst case, the 6 ms budget verdict, and the
+// reset after a flush. The probe never ships (production build refuses to
+// compile with it enabled).
+static void sc_debug_startup_probe_budget_and_flush() {
+  TwinSignalStartupProbe::setEnabled(true);
+  TwinSignalStartupProbe::reset();
+  Serial.buf.clear();
+  TwinSignalStartupProbe::record(4u, 1200u);
+  TwinSignalStartupProbe::record(4u, 2600u);
+  TwinSignalStartupProbe::flush();
+  CHECK(Serial.buf.find("id=4") != std::string::npos);
+  CHECK(Serial.buf.find("max_us=2600") != std::string::npos);
+  CHECK(Serial.buf.find("avg_us=1900") != std::string::npos);
+  CHECK(Serial.buf.find("verdict=PASS") != std::string::npos);
+  CHECK(TwinSignalStartupProbe::stats()[4].frames == 0u);  // reset after flush
+
+  Serial.buf.clear();
+  TwinSignalStartupProbe::record(TS_STARTUP_EFFECT_CORNER_DRAW, 6800u);
+  TwinSignalStartupProbe::flush();
+  CHECK(Serial.buf.find("verdict=OVER_BUDGET") != std::string::npos);
+  CHECK(Serial.buf.find("budget_us=6000") != std::string::npos);
+  TwinSignalStartupProbe::reset();
+  TwinSignalStartupProbe::setEnabled(false);
+}
+#endif  // TWINSIGNAL_DEBUG_STARTUP_PROBE
+
 static void sc_brake_raw_vs_debounced_diag() {
   bootToIdle();
   Serial.buf.clear();
-
   // Inject a sub-debounce 10 ms raw brake pulse (< DEBOUNCE_MS = 30 ms).
   setInput(Pins::BRAKE, BRAKE_ACTIVE);
   pump(10);
@@ -1265,19 +1362,21 @@ static size_t buildV3CommandFrame(
 static void sc_twin_signal_v3_2_unified_auth() {
   using namespace TwinSignalSecurity;
 
-  // 1. Protocol constants: major 3 unchanged, minor 7 adds v3.7 persistent custom animation library.
+  // 1. Protocol constants: major 3 unchanged, minor 8 adds the v3.8 startup style range.
   CHECK(TWINSIGNAL_BLE_PROTOCOL_MAJOR == 3);
-  CHECK(TWINSIGNAL_BLE_PROTOCOL_MINOR == 7);
+  CHECK(TWINSIGNAL_BLE_PROTOCOL_MINOR == 8);
   CHECK(TWINSIGNAL_FW_VERSION_MAJOR == 1);
-  CHECK(TWINSIGNAL_FW_VERSION_MINOR == 6);
-  CHECK(TWINSIGNAL_FW_VERSION_PATCH == 4);
+  CHECK(TWINSIGNAL_FW_VERSION_MINOR == 7);
+  CHECK(TWINSIGNAL_FW_VERSION_PATCH == 0);
   CHECK(TS_FEATURE_CUSTOM_ANIMATION == 0x00010000u);
   CHECK(TS_FEATURE_CUSTOM_ANIM_LIBRARY == 0x00020000u);
   CHECK((TS_FEATURE_MASK_V3_5 & TS_FEATURE_CUSTOM_ANIMATION) == 0u);
   CHECK((TS_FEATURE_MASK_V3_6 & TS_FEATURE_CUSTOM_ANIM_LIBRARY) == 0u);
   CHECK(TS_FEATURE_MASK_V3_7 == 0x0003FFFFu);
+  CHECK(TS_FEATURE_STARTUP_EFFECTS_30 == 0x00040000u);
+  CHECK(TS_FEATURE_MASK_V3_8 == 0x0007FFFFu);
 
-  // 2. Identity & Capabilities packets (the negotiation anchors) report 3.7 / FW 1.6.4.
+  // 2. Identity & Capabilities packets (the negotiation anchors) report 3.8 / FW 1.7.0.
   //    Fields filled exactly as TwinSignalBle::begin() / publishSnapshotAndCaps() fill them.
   {
     TwinSignalDeviceIdentityPacket id{};
@@ -1293,10 +1392,10 @@ static void sc_twin_signal_v3_2_unified_auth() {
     CHECK(id.productId == 0x0002);
     CHECK(id.hardwareFamily == 0x02);
     CHECK(id.protocolMajor == 3);
-    CHECK(id.protocolMinor == 7);
+    CHECK(id.protocolMinor == 8);
     CHECK(id.firmwareMajor == 1);
-    CHECK(id.firmwareMinor == 6);
-    CHECK(id.firmwarePatch == 4);
+    CHECK(id.firmwareMinor == 7);
+    CHECK(id.firmwarePatch == 0);
     CHECK(sizeof(TwinSignalDeviceIdentityPacket) == 16);
     CHECK(sizeof(TwinSignalCapabilitiesPacket) == 20); // v3.4+ keeps 20B layout
     CHECK(sizeof(TwinSignalLightingExtPacket) == 32);
@@ -1309,8 +1408,8 @@ static void sc_twin_signal_v3_2_unified_auth() {
     caps.firmwarePatch = TWINSIGNAL_FW_VERSION_PATCH;
     CHECK(caps.version == 3);
     CHECK(caps.firmwareMajor == 1);
-    CHECK(caps.firmwareMinor == 6);
-    CHECK(caps.firmwarePatch == 4);
+    CHECK(caps.firmwareMinor == 7);
+    CHECK(caps.firmwarePatch == 0);
   }
 
   // 3. Security flags: every v3.2 bit unchanged, OPTIONAL_AUTH = 0x80 added.
@@ -2166,7 +2265,7 @@ static void sc_twin_signal_v3_2_security_review() {
     const uint8_t capsFlags = TS_SECURITY_AUTH_REQUIRED | TS_SECURITY_OTA_OWNER_ONLY |
                               TS_SECURITY_OWNER_CLAIMED;
     CHECK((capsFlags & TS_SECURITY_OTA_OWNER_ONLY) == 0x40u);
-    CHECK(TWINSIGNAL_BLE_PROTOCOL_MINOR == 7);
+    CHECK(TWINSIGNAL_BLE_PROTOCOL_MINOR == 8);
     CHECK(TS_STATUS_VERSION_MISMATCH == 0x07);
 
     struct ClientRun { uint16_t conn; uint8_t role; bool expectOtaAllowed; };
@@ -2337,7 +2436,7 @@ static void sc_twin_signal_config_validation() {
   badAnim.brakeEffect = 3;
   CHECK(!validateTwinSignalConfig(badAnim));
   badAnim.brakeEffect = 0;
-  badAnim.startupEffect = TS_STARTUP_EFFECT_THUNDER + 1;
+  badAnim.startupEffect = static_cast<TwinSignalStartupEffect>(TS_STARTUP_EFFECT_MAX + 1);
   CHECK(!validateTwinSignalConfig(badAnim));
   badAnim.startupEffect = 0;
   badAnim.passEffect = 3;
@@ -2747,7 +2846,7 @@ static uint8_t applyPreviewPacket(
 }
 
 static void sc_preview_protocol_and_lifecycle() {
-  CHECK(TWINSIGNAL_BLE_PROTOCOL_MINOR == 7);
+  CHECK(TWINSIGNAL_BLE_PROTOCOL_MINOR == 8);
   CHECK(TWINSIGNAL_PREVIEW_PROTOCOL_VERSION == 1u);
   CHECK(sizeof(TwinSignalPreviewStatePacket) == 12u);
   CHECK(twinsignalAuthorizeCommand(TS_AUTH_MODE_NORMAL, false, false, TS_OP_HARDWARE_PREVIEW));
@@ -3091,7 +3190,7 @@ static void sc_preview_live_parity_and_throttle_wrap() {
     CHECK(allPixelsAre(rightStrip, liveBrake));
   }
 
-  renderStartupFrame(leftStrip, rightStrip, cfg, StartupPhase::CometOut, 0.5f);
+  renderPhasedStartupFrame(leftStrip, rightStrip, cfg, StartupPhase::CometOut, 0.5f);
   const uint32_t liveWave = leftStrip.getPixelColor(0);
   renderPreviewFrame(cfg, TS_PREVIEW_STARTUP, 170u); // 170 / 340 = 0.5f
   CHECK(leftStrip.getPixelColor(0) == liveWave);
@@ -3541,12 +3640,12 @@ static void sc_custom_startup_presets_range_render_lifecycle() {
   CHECK(validateTwinSignalConfig(cfg));
 
   for (uint8_t effect = TS_STARTUP_EFFECT_ENERGY_SPINUP;
-       effect <= TS_STARTUP_EFFECT_THUNDER; ++effect) {
+       effect <= TS_STARTUP_EFFECT_MAX; ++effect) {
     cfg.startupEffect = static_cast<TwinSignalStartupEffect>(effect);
     CHECK(validateTwinSignalAnimation(cfg));
     CHECK(validateTwinSignalConfig(cfg));
   }
-  cfg.startupEffect = static_cast<TwinSignalStartupEffect>(TS_STARTUP_EFFECT_THUNDER + 1);
+  cfg.startupEffect = static_cast<TwinSignalStartupEffect>(TS_STARTUP_EFFECT_MAX + 1);
   CHECK(!validateTwinSignalAnimation(cfg));
   CHECK(!validateTwinSignalConfig(cfg));
 
@@ -3556,38 +3655,38 @@ static void sc_custom_startup_presets_range_render_lifecycle() {
   CHECK(migrateLegacyTwinSignalConfig(legacy));
   CHECK(legacy.startupEffect == TS_STARTUP_EFFECT_COMET_FILL);
 
-  // Thunder renders full-strip electric frames inside the flat 1550 ms cycle:
-  // cycle 655 ms sits inside the 600..720 ms strike window on the 50 ms
-  // alternator (655/50 = 13 -> odd -> electric blue).
-  cfg.startupEffect = TS_STARTUP_EFFECT_THUNDER;
-  renderPreviewStartupCycle(leftStrip, rightStrip, cfg, 655u);
-  const uint32_t electric = Adafruit_NeoPixel::Color(120, 200, 255);
-  CHECK(allPixelsAre(leftStrip, electric));
-  CHECK(allPixelsAre(rightStrip, electric));
-
-  // Glitch storm is deterministic per seed: at cycle 0 (step 0) pixel 2 on the
-  // left strip (seed 1) glitches to white while pixel 0 keeps the tail color.
-  cfg.startupEffect = TS_STARTUP_EFFECT_GLITCH_STORM;
-  renderPreviewStartupCycle(leftStrip, rightStrip, cfg, 0u);
-  CHECK(leftStrip.getPixelColor(0) == tailNeoColor(cfg));
-  CHECK(leftStrip.getPixelColor(2) == Adafruit_NeoPixel::Color(255, 255, 255));
-
-  // Every custom preset renders the same frame for the same cycle
-  // (determinism) and produces at least one lit pixel. Thunder idles black
-  // before its first strike window (600 ms), so it is probed mid-strike.
-  for (uint8_t effect = TS_STARTUP_EFFECT_ENERGY_SPINUP;
-       effect <= TS_STARTUP_EFFECT_THUNDER; ++effect) {
+  // Every startup effect (legacy 0..2, Spin-Up and the verbatim Panigale port)
+  // lights at least one pixel somewhere inside its own duration, renders the
+  // same bytes for the same elapsed time (deterministic), and never leaves the
+  // strip stuck on black.
+  for (uint8_t effect = 0; effect <= TS_STARTUP_EFFECT_MAX; ++effect) {
     cfg.startupEffect = static_cast<TwinSignalStartupEffect>(effect);
-    const uint32_t probe = (effect == TS_STARTUP_EFFECT_THUNDER) ? 655u : 170u;
-    renderPreviewStartupCycle(leftStrip, rightStrip, cfg, probe);
-    uint32_t snapshot[24];
+    const uint32_t duration = startupEffectDurationMs(cfg);
+    CHECK(duration > 0u);
+
     bool anyLit = false;
-    for (uint16_t i = 0; i < leftStrip.numPixels() && i < 24; ++i) {
-      snapshot[i] = leftStrip.getPixelColor(i);
-      if (snapshot[i] != COLOR_BLACK) anyLit = true;
+    uint32_t litAt = 0u;
+    for (uint32_t t = 0; t + 16u <= duration && !anyLit; t += 100u) {
+      TwinSignalStartupFx::renderer().reset();
+      renderPreviewStartupCycle(leftStrip, rightStrip, cfg, t);
+      for (uint16_t i = 0; i < leftStrip.numPixels(); ++i) {
+        if (leftStrip.getPixelColor(i) != COLOR_BLACK) {
+          anyLit = true;
+          litAt = t;
+          break;
+        }
+      }
     }
     CHECK(anyLit);
-    renderPreviewStartupCycle(leftStrip, rightStrip, cfg, probe);
+
+    uint32_t snapshot[24];
+    TwinSignalStartupFx::renderer().reset();
+    renderPreviewStartupCycle(leftStrip, rightStrip, cfg, litAt);
+    for (uint16_t i = 0; i < leftStrip.numPixels() && i < 24; ++i) {
+      snapshot[i] = leftStrip.getPixelColor(i);
+    }
+    TwinSignalStartupFx::renderer().reset();
+    renderPreviewStartupCycle(leftStrip, rightStrip, cfg, litAt);
     for (uint16_t i = 0; i < leftStrip.numPixels() && i < 24; ++i) {
       CHECK(leftStrip.getPixelColor(i) == snapshot[i]);
     }
@@ -3601,10 +3700,11 @@ static void sc_custom_startup_presets_range_render_lifecycle() {
   startupPhaseStart = 0;
   uint32_t now = 0;
   int completions = 0;
+  g_startupCancelled = false;
   bool wasRunning = (startupPhase != StartupPhase::Done);
-  for (int i = 0; i < 400; ++i) {
+  for (int i = 0; i < 700; ++i) {
     now += 10;
-    const bool done = advanceStartupState(now, false);
+    const bool done = advanceStartupState(now, false, false, false);
     if (wasRunning && done) ++completions;
     wasRunning = (startupPhase != StartupPhase::Done);
   }
@@ -3614,8 +3714,149 @@ static void sc_custom_startup_presets_range_render_lifecycle() {
   // Brake during a custom preset keeps the safety policy: skip-to-done.
   startupPhase = StartupPhase::CometOut;
   startupPhaseStart = 0;
-  CHECK(advanceStartupState(now + 10u, true));
+  g_startupCancelled = false;
+  CHECK(advanceStartupState(now + 10u, true, false, false));
   CHECK(startupPhase == StartupPhase::Done);
+}
+
+// ---------------------------------------------------------------------------
+// Protocol v3.8 startup style suite.
+//
+// Covers the acceptance criteria for the Panigale port:
+//   A. every timed style is distinct from every other style
+//   B. output stays inside 0..255, gamma/easing reach exact 0 and 255
+//   C. each style ends by itself exactly at its own duration, at any speed
+//   D. brake bytes are identical whether or not a greeting is running, and the
+//      steady tail is the exact tail colour after every style
+// ---------------------------------------------------------------------------
+static uint64_t startupFrameSignature(uint8_t effect, uint32_t elapsedMs,
+                                      const TwinSignalRuntimeConfig& base) {
+  TwinSignalRuntimeConfig cfg = base;
+  cfg.startupEffect = static_cast<TwinSignalStartupEffect>(effect);
+  TwinSignalStartupFx::renderer().reset();
+  renderTimedStartupFrame(leftStrip, rightStrip, cfg, elapsedMs);
+  uint64_t hash = 1469598103934665603ull;
+  for (uint16_t i = 0; i < leftStrip.numPixels(); ++i) {
+    hash = (hash ^ leftStrip.getPixelColor(i)) * 1099511628211ull;
+  }
+  for (uint16_t i = 0; i < rightStrip.numPixels(); ++i) {
+    hash = (hash ^ rightStrip.getPixelColor(i)) * 1099511628211ull;
+  }
+  return hash;
+}
+
+static void sc_startup_effects_v38() {
+  const TwinSignalRuntimeConfig base = g_cfg;
+
+  // A. Distinctness: no two timed styles render identical frames at every
+  //    sampled time. Similar families (Predator Slam / Rage Burst, ...) stay as
+  //    in the sketch, so this only requires *some* frame to differ.
+  {
+    const uint32_t sampleStep = 128u;
+    for (uint8_t a = TS_STARTUP_EFFECT_ENERGY_SPINUP; a <= TS_STARTUP_EFFECT_MAX; ++a) {
+      for (uint8_t b = static_cast<uint8_t>(a + 1u); b <= TS_STARTUP_EFFECT_MAX; ++b) {
+        bool differs = false;
+        for (uint32_t t = 0; t < 6000u && !differs; t += sampleStep) {
+          if (startupFrameSignature(a, t, base) != startupFrameSignature(b, t, base)) differs = true;
+        }
+        CHECK(differs);
+      }
+    }
+  }
+
+  // B. Bounds: the output stage clamps, is monotonic, and reaches exact 0/255.
+  {
+    using R = TwinSignalStartupFx::Renderer;
+    CHECK(R::compose(0.0f, 0.0f, 0x12u) == 0u);
+    CHECK(R::compose(255.0f, 0.0f, 0x12u) == 255u);
+    CHECK(R::compose(-40.0f, 0.0f, 0x12u) == 0u);
+    CHECK(R::compose(999.0f, 0.0f, 0x12u) == 255u);
+    // The idle blend lands on the tail byte exactly, whatever the ramp is.
+    CHECK(R::compose(0.0f, 1.0f, 0x12u) == 0x12u);
+    CHECK(R::compose(200.0f, 1.0f, 0x12u) == 0x12u);
+    uint8_t previous = 0;
+    for (int v = 0; v <= 255; ++v) {
+      const uint8_t out = R::compose(static_cast<float>(v), 0.0f, 0u);
+      CHECK(out >= previous);
+      previous = out;
+    }
+  }
+
+  // C. Self-termination at the style's own duration, at 100 % and 200 %.
+  for (uint8_t effect = 0; effect <= TS_STARTUP_EFFECT_MAX; ++effect) {
+    for (uint8_t speed : {static_cast<uint8_t>(100u), static_cast<uint8_t>(200u),
+                          static_cast<uint8_t>(50u)}) {
+      g_cfg = base;
+      g_cfg.runStartupAnimation = true;
+      g_cfg.startupEffect = static_cast<TwinSignalStartupEffect>(effect);
+      g_cfg.animationSpeedPct = speed;
+      startupPhase = StartupPhase::CometOut;
+      startupPhaseStart = 0;
+      g_startupCancelled = false;
+      const uint32_t duration = startupEffectDurationMs(g_cfg);
+      CHECK(duration > 0u);
+      CHECK(!advanceStartupState(duration - 1u, false, false, false));
+      CHECK(advanceStartupState(duration, false, false, false));
+      CHECK(startupPhase == StartupPhase::Done);
+      CHECK(!g_startupCancelled);
+    }
+  }
+  g_cfg = base;
+
+  // D. Brake bytes while a greeting runs are identical to brake from idle, and
+  //    the steady tail after every style is the exact tail colour.
+  {
+    const uint32_t times[] = {1600u, 3000u, 5900u};
+    for (uint8_t effect = TS_STARTUP_EFFECT_ENERGY_SPINUP; effect <= TS_STARTUP_EFFECT_MAX;
+         ++effect) {
+      TwinSignalRuntimeConfig cfg = base;
+      cfg.startupEffect = static_cast<TwinSignalStartupEffect>(effect);
+      for (uint32_t t : times) {
+        // Reference: brake rendered from a clean strip.
+        fillStrip(leftStrip, COLOR_BLACK);
+        fillStrip(rightStrip, COLOR_BLACK);
+        renderStrip(leftStrip, g_leftStripCfg, true, true, t, false, false, 0u);
+        renderStrip(rightStrip, g_rightStripCfg, false, true, t, false, false, 0u);
+        uint32_t expectedLeft[24];
+        uint32_t expectedRight[24];
+        for (uint16_t i = 0; i < leftStrip.numPixels() && i < 24; ++i) {
+          expectedLeft[i] = leftStrip.getPixelColor(i);
+        }
+        for (uint16_t i = 0; i < rightStrip.numPixels() && i < 24; ++i) {
+          expectedRight[i] = rightStrip.getPixelColor(i);
+        }
+
+        // Same brake frame after a greeting has been painting the strips.
+        TwinSignalStartupFx::renderer().reset();
+        for (uint32_t frame = 0; frame <= t; frame += FRAME_INTERVAL_MS) {
+          renderTimedStartupFrame(leftStrip, rightStrip, cfg, frame);
+        }
+        renderStrip(leftStrip, g_leftStripCfg, true, true, t, false, false, 0u);
+        renderStrip(rightStrip, g_rightStripCfg, false, true, t, false, false, 0u);
+        for (uint16_t i = 0; i < leftStrip.numPixels() && i < 24; ++i) {
+          CHECK(leftStrip.getPixelColor(i) == expectedLeft[i]);
+        }
+        for (uint16_t i = 0; i < rightStrip.numPixels() && i < 24; ++i) {
+          CHECK(rightStrip.getPixelColor(i) == expectedRight[i]);
+        }
+      }
+
+      // Steady tail after the greeting ends.
+      fillStrip(leftStrip, COLOR_BLACK);
+      fillStrip(rightStrip, COLOR_BLACK);
+      renderStrip(leftStrip, g_leftStripCfg, true, false, 0u, false, false, 0u);
+      renderStrip(rightStrip, g_rightStripCfg, false, false, 0u, false, false, 0u);
+      CHECK(tailNeoColor(cfg) == 0x00120000u);
+      CHECK(allPixelsAre(leftStrip, 0x00120000u));
+      CHECK(allPixelsAre(rightStrip, 0x00120000u));
+    }
+  }
+
+  // Studio LEDs back to a known frame for later scenarios.
+  fillStrip(leftStrip, COLOR_BLACK);
+  fillStrip(rightStrip, COLOR_BLACK);
+  g_cfg = base;
+  resetFixture();
 }
 
 // ---------------------------------------------------------------------------
@@ -3787,28 +4028,49 @@ static void sc_phase1_smoothing() {
   // 8. 16-bit animation progress domain (see test_animation.cpp for the engine).
   CHECK(TwinSignalAnimation::PROGRESS_FULL == 0xFFFFu);
 
-  // 9. Startup timeline: offsets scale with speed, so no phase freezes, and the
-  //    100 % mapping is unchanged.
-  CHECK(customStartupCycleMs(cfg, StartupPhase::CometOut, 1.0f) == 340u);
-  CHECK(customStartupCycleMs(cfg, StartupPhase::CometIn, 0.0f) == 340u);
-  CHECK(customStartupCycleMs(cfg, StartupPhase::Fill, 1.0f) == 1100u);
-  CHECK(customStartupCycleMs(cfg, StartupPhase::Settle, 1.0f) == 1550u);
+  // 9. Startup timeline: phase offsets and the total both scale with speed, so
+  //    no phase freezes, and the 100 % mapping is unchanged. IDs 0..2 keep the
+  //    legacy 1550 ms window; IDs 3..29 run their full design duration, so the
+  //    six second epics are no longer squeezed into 1550 ms.
+  TwinSignalRuntimeConfig legacyCfg = cfg;
+  legacyCfg.startupEffect = TS_STARTUP_EFFECT_PULSE_WAVE;
+  legacyCfg.animationSpeedPct = 100u;
+  CHECK(startupEffectDurationMs(legacyCfg) == 1550u);
   for (uint8_t speed : {static_cast<uint8_t>(50u), static_cast<uint8_t>(100u),
                         static_cast<uint8_t>(150u), static_cast<uint8_t>(200u)}) {
-    TwinSignalRuntimeConfig speedCfg = cfg;
+    TwinSignalRuntimeConfig speedCfg = legacyCfg;
     speedCfg.animationSpeedPct = speed;
-    const uint32_t cometEnd = customStartupCycleMs(speedCfg, StartupPhase::CometOut, 1.0f);
-    const uint32_t cometInEnd = customStartupCycleMs(speedCfg, StartupPhase::CometIn, 1.0f);
-    const uint32_t fillStart = customStartupCycleMs(speedCfg, StartupPhase::Fill, 0.0f);
-    const uint32_t fillEnd = customStartupCycleMs(speedCfg, StartupPhase::Fill, 1.0f);
-    const uint32_t settleStart = customStartupCycleMs(speedCfg, StartupPhase::Settle, 0.0f);
-    const uint32_t settleEnd = customStartupCycleMs(speedCfg, StartupPhase::Settle, 1.0f);
-    CHECK(customStartupCycleMs(speedCfg, StartupPhase::CometIn, 0.0f) == cometEnd);  // continuous
-    CHECK(cometInEnd == fillStart);
-    CHECK(fillEnd == settleStart);
-    CHECK(fillEnd > fillStart);        // 200 % used to clamp Fill to one frozen frame
-    CHECK(settleEnd > settleStart);    // ...and Settle too
-    CHECK(customStartupCycleMs(speedCfg, StartupPhase::Done, 1.0f) == settleEnd);
+    const uint32_t cometMs = startupPhaseDurationMs(speedCfg, StartupPhase::CometOut);
+    const uint32_t cometInMs = startupPhaseDurationMs(speedCfg, StartupPhase::CometIn);
+    const uint32_t fillMs = startupPhaseDurationMs(speedCfg, StartupPhase::Fill);
+    const uint32_t settleMs = startupPhaseDurationMs(speedCfg, StartupPhase::Settle);
+    // No phase may collapse to a single frozen frame at any speed.
+    CHECK(cometMs > 0u);
+    CHECK(cometInMs > 0u);
+    CHECK(fillMs > 0u);
+    CHECK(settleMs > 0u);
+    CHECK(startupEffectDurationMs(speedCfg) == cometMs * 2u + fillMs + settleMs);
+  }
+  {
+    TwinSignalRuntimeConfig slowCfg = legacyCfg;
+    slowCfg.animationSpeedPct = 50u;
+    TwinSignalRuntimeConfig fastCfg = legacyCfg;
+    fastCfg.animationSpeedPct = 200u;
+    CHECK(startupEffectDurationMs(slowCfg) == 3100u);
+    CHECK(startupEffectDurationMs(fastCfg) == 775u);
+  }
+  {
+    TwinSignalRuntimeConfig spinCfg = legacyCfg;
+    spinCfg.startupEffect = TS_STARTUP_EFFECT_ENERGY_SPINUP;
+    CHECK(startupEffectDurationMs(spinCfg) == 6000u);
+    spinCfg.animationSpeedPct = 200u;
+    CHECK(startupEffectDurationMs(spinCfg) == 3000u);
+    TwinSignalRuntimeConfig gatsCfg = legacyCfg;
+    gatsCfg.startupEffect = TS_STARTUP_EFFECT_GATLING_STRETCH;
+    CHECK(startupEffectDurationMs(gatsCfg) == 6000u);
+    TwinSignalRuntimeConfig cornerCfg = legacyCfg;
+    cornerCfg.startupEffect = TS_STARTUP_EFFECT_CORNER_DRAW;
+    CHECK(startupEffectDurationMs(cornerCfg) == 4700u);
   }
 
   // 10. Strobe step clamped to two render frames; 100 % timing untouched.
@@ -3886,6 +4148,7 @@ int main() {
     runScenario("10. startup animation completes to tail light", sc_startup_completes);
     runScenario("10f. startup lifecycle runs exactly once and never restarts", sc_startup_lifecycle_runs_exactly_once);
     runScenario("10i. custom startup presets validate, render and complete once", sc_custom_startup_presets_range_render_lifecycle);
+    runScenario("10k. v3.8 startup styles: distinct, bounded, self-terminating, brake/tail unchanged", sc_startup_effects_v38);
     if (ENABLE_BRAKE_INPUT) {
       if (SKIP_STARTUP_ON_BRAKE) {
         runScenario("10. startup animation interrupted by brake", sc_startup_interrupt);
@@ -3893,12 +4156,20 @@ int main() {
       runScenario("10e. brake overrides startup even with skipStartupOnBrake=false", sc_brake_during_startup_noskip);
       runScenario("10g. left indicator during startup preserves safety priority", sc_indicator_during_startup_preserves_priority);
       runScenario("10h. hazard during startup preserves safety priority", sc_hazard_during_startup_preserves_priority);
+      runScenario("10j. blinking indicator latches the startup cancellation", sc_blinking_indicator_latches_startup_cancel);
     }
   } else {
     runScenario("10. boot straight to tail light", sc_boot_straight_to_tail);
   }
 
   runScenario("Phase 1 LED smoothing: gamma/easing bounds, fade length, sweep trail, 16-bit progress, startup timeline, strobe clamp, steady-output regression", sc_phase1_smoothing);
+
+#if TWINSIGNAL_DEBUG_STARTUP_CYCLE
+  runScenario("D1. debug startup cycler refuses to start and cancels on any signal", sc_debug_startup_cycle_refuses_and_cancels);
+#endif
+#if TWINSIGNAL_DEBUG_STARTUP_PROBE
+  runScenario("D2. debug startup probe reports worst case against the 6 ms budget", sc_debug_startup_probe_budget_and_flush);
+#endif
 
   std::printf("%d checks passed, %d failed\n", g_checksPassed, g_scenarioFails);
   return g_scenarioFails == 0 ? 0 : 1;

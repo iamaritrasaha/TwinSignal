@@ -20,6 +20,14 @@
 extern uint32_t g_millis;
 
 inline uint32_t millis() { return g_millis; }
+// Deterministic microsecond clock derived from the virtual millisecond clock.
+// Only the debug-only startup probe needs it; production code never calls it.
+inline uint32_t micros() { return g_millis * 1000u; }
+
+// Arduino's flash-string helper. The host shim keeps strings in normal memory.
+#ifndef F
+#define F(x) (x)
+#endif
 
 // --- blocking-call detector ------------------------------------------------
 // The firmware must never call delay()/delayMicroseconds() on its running
@@ -39,6 +47,11 @@ inline int digitalRead(uint8_t pin) { return pin < 32 ? g_pinLevel[pin] : LOW; }
 struct SerialShim {
   void begin(unsigned long) { open = true; }
   void print(const char* s) { buf += s; }
+  // String-literal overloads keep F("...") unambiguous under MSVC.
+  template <size_t N>
+  void print(const char (&s)[N]) { buf += s; }
+  template <size_t N>
+  void println(const char (&s)[N]) { buf += s; buf += '\n'; }
   void print(const std::string& s) { buf += s; }
   void print(unsigned long v) { buf += std::to_string(v); }
   void print(uint32_t v) { buf += std::to_string(v); }

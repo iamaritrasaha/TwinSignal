@@ -157,6 +157,29 @@ constexpr uint8_t BRIGHTNESS = TWIN_BRIGHTNESS;
 #define TWINSIGNAL_DEBUG_LIGHTING 0
 #endif
 
+// Debug-only startup instrumentation (frame-time probe and effect cycler).
+// Both are excluded from production images: a production build that enables
+// either fails to compile, so no probe or cycler code can reach a shipped bin.
+#ifndef TWINSIGNAL_DEBUG_STARTUP_PROBE
+#define TWINSIGNAL_DEBUG_STARTUP_PROBE 0
+#endif
+#ifndef TWINSIGNAL_DEBUG_STARTUP_CYCLE
+#define TWINSIGNAL_DEBUG_STARTUP_CYCLE 0
+#endif
+// Bench autostart: switches the probe and the effect cycler on at boot. Off by
+// default so a debug build behaves like a normal one until asked to cycle.
+#ifndef TWINSIGNAL_DEBUG_STARTUP_TOOLS_AUTOSTART
+#define TWINSIGNAL_DEBUG_STARTUP_TOOLS_AUTOSTART 0
+#endif
+#if defined(TWIN_PRODUCTION_BUILD) && TWIN_PRODUCTION_BUILD
+static_assert(TWINSIGNAL_DEBUG_STARTUP_PROBE == 0,
+              "TWINSIGNAL_DEBUG_STARTUP_PROBE is a debug tool and must be 0 in a production build");
+static_assert(TWINSIGNAL_DEBUG_STARTUP_CYCLE == 0,
+              "TWINSIGNAL_DEBUG_STARTUP_CYCLE is a debug tool and must be 0 in a production build");
+static_assert(TWINSIGNAL_DEBUG_STARTUP_TOOLS_AUTOSTART == 0,
+              "TWINSIGNAL_DEBUG_STARTUP_TOOLS_AUTOSTART must be 0 in a production build");
+#endif
+
 // Separate 8-bit brightness levels for running tail vs. active brake so idle
 // WS2812B output stays visibly dim while brake hits full intensity.
 #ifndef TWIN_TAIL_BRIGHTNESS_LEVEL

@@ -6,11 +6,14 @@
 #include <stddef.h>
 
 #define TWINSIGNAL_FW_VERSION_MAJOR 1
-#define TWINSIGNAL_FW_VERSION_MINOR 6
-#define TWINSIGNAL_FW_VERSION_PATCH 4
+#define TWINSIGNAL_FW_VERSION_MINOR 7
+#define TWINSIGNAL_FW_VERSION_PATCH 0
 
 #define TWINSIGNAL_BLE_PROTOCOL_MAJOR 3
-#define TWINSIGNAL_BLE_PROTOCOL_MINOR 7
+// v3.8 (minor 8): additive startup-effect catalogue 0..29 plus per-effect
+// startup durations and the TS_FEATURE_STARTUP_EFFECTS_30 capability bit.
+// No opcode, packet struct, UUID, auth, OTA or NVS change.
+#define TWINSIGNAL_BLE_PROTOCOL_MINOR 8
 
 #define TWINSIGNAL_PRODUCT_ID       0x0002
 #define TWINSIGNAL_HARDWARE_FAMILY  0x02 // ESP32-C3
@@ -120,7 +123,11 @@ enum TwinSignalFeatureMask : uint32_t {
   TS_FEATURE_CUSTOM_ANIMATION = 0x00010000u,
   TS_FEATURE_MASK_V3_6        = TS_FEATURE_MASK_V3_5 | TS_FEATURE_CUSTOM_ANIMATION,
   TS_FEATURE_CUSTOM_ANIM_LIBRARY = 0x00020000u,
-  TS_FEATURE_MASK_V3_7        = TS_FEATURE_MASK_V3_6 | TS_FEATURE_CUSTOM_ANIM_LIBRARY
+  TS_FEATURE_MASK_V3_7        = TS_FEATURE_MASK_V3_6 | TS_FEATURE_CUSTOM_ANIM_LIBRARY,
+  // v3.8: startup styles 10..29 with per-effect durations. 0x00020000 is taken
+  // by CUSTOM_ANIM_LIBRARY (v3.7), so the first free bit is 0x00040000.
+  TS_FEATURE_STARTUP_EFFECTS_30 = 0x00040000u,
+  TS_FEATURE_MASK_V3_8        = TS_FEATURE_MASK_V3_7 | TS_FEATURE_STARTUP_EFFECTS_30
 };
 
 enum TwinSignalCommandHeaderFlag : uint8_t {
@@ -144,17 +151,41 @@ enum TwinSignalStartupEffect : uint8_t {
   TS_STARTUP_EFFECT_COMET_FILL    = 0,
   TS_STARTUP_EFFECT_CENTER_EXPAND = 1,
   TS_STARTUP_EFFECT_PULSE_WAVE    = 2,
-  // Custom preset effects (3..9) are rendered by the firmware startup engine
-  // with the same procedural math as the PulseShift preview renderer
-  // (EnergySpinUpAnimation.kt), so phone preview and device output match.
+  // IDs 0..2 keep the original 4-phase 1550 ms startup geometry.
+  // IDs 3..9 keep their existing meaning but now run their full native 6000 ms
+  // timeline instead of being compressed into 1550 ms (v3.8).
   TS_STARTUP_EFFECT_ENERGY_SPINUP   = 3,
   TS_STARTUP_EFFECT_GATLING_STRETCH = 4,
   TS_STARTUP_EFFECT_WAR_MACHINE     = 5,
   TS_STARTUP_EFFECT_BLADE_STORM     = 6,
   TS_STARTUP_EFFECT_PREDATOR_HUNT   = 7,
   TS_STARTUP_EFFECT_GLITCH_STORM    = 8,
-  TS_STARTUP_EFFECT_THUNDER         = 9
+  TS_STARTUP_EFFECT_THUNDER         = 9,
+  // v3.8 additive catalogue (IDs 10..29). Ported verbatim from the Panigale
+  // sketch STARTS[] table with their original timelines and decay values.
+  TS_STARTUP_EFFECT_PREDATOR_SLAM   = 10,
+  TS_STARTUP_EFFECT_GLITCH          = 11,
+  TS_STARTUP_EFFECT_VOLLEY_FIRE     = 12,
+  TS_STARTUP_EFFECT_RAGE_BURST      = 13,
+  TS_STARTUP_EFFECT_HYPER_SCAN      = 14,
+  TS_STARTUP_EFFECT_IGNITION_CRANK  = 15,
+  TS_STARTUP_EFFECT_BLADE_CROSS     = 16,
+  TS_STARTUP_EFFECT_LIGHTNING       = 17,
+  TS_STARTUP_EFFECT_PISTON          = 18,
+  TS_STARTUP_EFFECT_SHUTTER_SLAM    = 19,
+  TS_STARTUP_EFFECT_CROSSFIRE       = 20,
+  TS_STARTUP_EFFECT_BURST_FIRE      = 21,
+  TS_STARTUP_EFFECT_TWIN_BARREL     = 22,
+  TS_STARTUP_EFFECT_RICOCHET        = 23,
+  TS_STARTUP_EFFECT_KATANA_STRIKE   = 24,
+  TS_STARTUP_EFFECT_LOCK_ON         = 25,
+  TS_STARTUP_EFFECT_SNIPER          = 26,
+  TS_STARTUP_EFFECT_CAUTION_STRIPES = 27,
+  TS_STARTUP_EFFECT_IMPACT          = 28,
+  TS_STARTUP_EFFECT_CORNER_DRAW     = 29
 };
+
+inline constexpr uint8_t TS_STARTUP_EFFECT_MAX = TS_STARTUP_EFFECT_CORNER_DRAW;
 
 enum TwinSignalPassEffect : uint8_t {
   TS_PASS_EFFECT_DOUBLE_FLASH = 0,
@@ -500,7 +531,7 @@ inline bool validateTwinSignalAnimation(const TwinSignalRuntimeConfig& cfg) {
   }
   if (cfg.indicatorEffect > TS_IND_EFFECT_PULSE) return false;
   if (cfg.brakeEffect > TS_BRAKE_EFFECT_PULSE_HOLD) return false;
-  if (cfg.startupEffect > TS_STARTUP_EFFECT_THUNDER) return false;
+  if (cfg.startupEffect > TS_STARTUP_EFFECT_MAX) return false;
   if (cfg.passEffect > TS_PASS_EFFECT_SOLID_FLASH) return false;
   return true;
 }
@@ -532,7 +563,7 @@ inline bool migrateLegacyTwinSignalConfig(TwinSignalRuntimeConfig& cfg) {
   }
   if (cfg.indicatorEffect > TS_IND_EFFECT_PULSE) cfg.indicatorEffect = TS_IND_EFFECT_SWEEP;
   if (cfg.brakeEffect > TS_BRAKE_EFFECT_PULSE_HOLD) cfg.brakeEffect = TS_BRAKE_EFFECT_STROBE_SOLID;
-  if (cfg.startupEffect > TS_STARTUP_EFFECT_THUNDER) cfg.startupEffect = TS_STARTUP_EFFECT_COMET_FILL;
+  if (cfg.startupEffect > TS_STARTUP_EFFECT_MAX) cfg.startupEffect = TS_STARTUP_EFFECT_COMET_FILL;
   if (cfg.passEffect > TS_PASS_EFFECT_SOLID_FLASH) cfg.passEffect = TS_PASS_EFFECT_DOUBLE_FLASH;
   if (!isValidTailRgb(cfg.tailColor)) cfg.tailColor = TWINSIGNAL_DEFAULT_TAIL_RGB;
   if (!isValidBrakeRgb(cfg.brakeColor)) cfg.brakeColor = TWINSIGNAL_DEFAULT_BRAKE_RGB;

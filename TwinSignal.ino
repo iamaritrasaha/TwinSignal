@@ -22,6 +22,7 @@
 #include "src/twinsignal_config.h"
 #include "src/twinsignal_inputs.h"
 #include "src/twinsignal_lighting.h"
+#include "src/twinsignal_startup_probe.h"
 
 // ---------------------------------------------------------------------------
 // Hardware & runtime state
@@ -53,6 +54,10 @@ uint32_t rightSignature = 0;
 
 StartupPhase startupPhase = StartupPhase::Done;
 uint32_t startupPhaseStart = 0;
+// Latches on the first brake / indicator / hazard signal for the lifetime of a
+// greeting, so startup never resumes inside the OFF phase of a blinking
+// indicator. Cleared only when a new greeting is armed in setup().
+bool g_startupCancelled = false;
 
 FrameRenderer g_lastLeftRenderer = FrameRenderer::None;
 FrameRenderer g_lastRightRenderer = FrameRenderer::None;
@@ -254,6 +259,8 @@ void setup() {
   rightSignature = stripSignature(rightStrip);
 
   const uint32_t now = millis();
+  g_startupCancelled = false;
+  TwinSignalStartupFx::renderer().reset();
   if (g_cfg.runStartupAnimation) {
     startupPhase = StartupPhase::CometOut;
     startupPhaseStart = now;
@@ -428,7 +435,19 @@ void loop() {
   lastFrame = now;
 
   const bool wasStartupRunning = (startupPhase != StartupPhase::Done);
-  const bool startupDone = advanceStartupState(now, brakeTracker.stable);
+  bool startupDone =
+      advanceStartupState(now, brakeTracker.stable, leftTracker.stable, rightTracker.stable);
+#if TWINSIGNAL_DEBUG_STARTUP_CYCLE
+  // Bench cycler: plays each effect in turn. Refuses to start while a real
+  // signal is present and cancels the moment one appears (see the header).
+  TwinSignalStartupCycle::poll(now, brakeTracker.stable, leftTracker.stable, rightTracker.stable);
+  startupDone = (startupPhase == StartupPhase::Done);
+#endif
+#if TWINSIGNAL_DEBUG_STARTUP_PROBE
+  static uint32_t lastProbeFlushMs = now;
+  if (wasStartupRunning && startupDone) TwinSignalStartupProbe::flush();
+  TwinSignalStartupProbe::flushIfDue(now, lastProbeFlushMs);
+#endif
   const Inputs in{ brakeTracker.stable, leftTracker.stable, rightTracker.stable };
 
   if (wasStartupRunning && startupDone && (in.left || in.right) && !(leftChanged || rightChanged)) {
@@ -454,10 +473,13 @@ void loop() {
     // either indicator, or a hazard hand the strips to the safety renderer
     // immediately; the startup clock keeps advancing in the background and
     // still completes exactly once (never restarts) via advanceStartupState.
-    const uint32_t duration = startupPhaseDurationMs(startupPhase);
-    const uint32_t elapsed = now - startupPhaseStart;
-    const float t = (duration == 0u) ? 1.0f : clamp01(static_cast<float>(elapsed) / static_cast<float>(duration));
-    renderStartupFrame(startupPhase, t);
+#if TWINSIGNAL_DEBUG_STARTUP_PROBE
+    const uint32_t probeStart = micros();
+    renderStartupFrame(now);
+    TwinSignalStartupProbe::record(g_cfg.startupEffect, micros() - probeStart);
+#else
+    renderStartupFrame(now);
+#endif
     presentStrips();
 #if TWINSIGNAL_DEBUG_LIGHTING
     emitLightingDebugDiag(now, in, rawBrakePin, rawBrakeActive);
