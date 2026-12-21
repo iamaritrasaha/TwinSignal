@@ -220,5 +220,11 @@ Get-ChildItem $hostDir -File -ErrorAction SilentlyContinue |
   Where-Object { $_.Name -match '\.(obj|o)$' -or $_.Name -like 'bad.*' -or ($_.Name -like 'twinsignal_tests_*.exe' -and $_.Name -ne 'twinsignal_tests_main.exe') -or $_.Name -eq 'twinsignal_ota_policy_tests.exe' -or $_.Name -eq 'twinsignal_ota_policy_unsigned_tests.exe' -or $_.Name -eq 'twinsignal_animation_tests.exe' -or $_.Name -eq 'twinsignal_custom_animation_tests.exe' } |
   Remove-Item -Force -ErrorAction SilentlyContinue
 
-if ($ok) { Write-Host 'RESULT: ALL HOST TESTS PASSED' }
-else     { Write-Host 'RESULT: HOST TESTS FAILED'; exit 1 }
+if ($ok) {
+  Write-Host 'RESULT: ALL HOST TESTS PASSED'
+  exit 0
+}
+else {
+  Write-Host 'RESULT: HOST TESTS FAILED'
+  exit 1
+}
