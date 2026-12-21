@@ -19,21 +19,20 @@ only from the controller's own 3V3 rail through the existing converter harness.
 
 ## What the current app build can and cannot do
 
-Read this before step a, because two steps below depend on app work that is not
-in this build yet.
+Read this before step a. The app build paired with this script contains the
+startup-effect catalog, the local firmware installer and the per-effect
+"Play on controller" button.
 
 | Capability | Status in this build |
 |---|---|
 | Show all 30 startup effects grouped (Original / Long 6 s / Short) with durations, descriptions and family notes | **Available** |
 | Disable effects 10..29 on an older controller with the reason, and refuse to write them | **Available** (gate, encoder guard, ViewModel and repository checks) |
 | Report an unknown controller effect code instead of silently showing Comet Fill | **Available** |
-| Read the firmware version and let the firmware card confirm a pending update | Existing behaviour, unchanged |
-| Install a signed package from a file picker | **Not in this build.** Until it lands, an update can only come from the published GitHub release, so the on-bike install in step b is blocked. |
-| "Play on controller" per effect (hardware startup preview) | **Not in this build.** Use the selection + save flow and an ignition cycle instead, as written in step c. |
-| In-app animated preview for effects 10..29 (and for 3..9 on 1.7.0) | **Not in this build.** The Lighting row is a static rail, so the strip is the only source of truth. |
-
-Where a step depends on a missing capability it says so and gives the fallback
-that works today.
+| Install a signed package picked from phone storage (Settings, firmware card, "Install from phone storage") | **Available.** Same `SignedOtaImage.validate` with the pinned key as the release path; only the GitHub manifest step is skipped, so nothing has to be published. The "must be newer" rule is not applied to a local file, which is what makes the downgrade in step f possible. |
+| Show the firmware version read from the picked file | **Not possible, and the app says so.** The image does not embed a TwinSignal version: its ESP32 build descriptor is `arduino-lib-builder 6671d0b` for every TwinSignal build. The card shows the package size, SHA-256, signed/unsigned and that build stamp instead, and refuses a file whose descriptor cannot be read. Compare the SHA-256 with the published one before installing. |
+| Pending-verify card with a deliberate Confirm dialog | **Available.** Nothing is confirmed automatically on reconnect or after the install reboot. |
+| "Play on controller" per effect through the hardware startup preview | **Available** in Animation Studio. Requires connected, authenticated, **Owner** session, the preview capability and no brake/indicator/hazard reported. The controller itself does not require Owner for the preview opcode, so the Owner rule is an app-side restriction, stricter than the wire. |
+| In-app animated preview for effects 10..29, or for 3..9 on 1.7.0 | **Not mirrored, by design.** Those rows show one static frame and the note "Plays on the controller, preview not mirrored in the app". The strip is the only source of truth. |
 
 ---
 
@@ -61,13 +60,14 @@ Film: the Lighting screen with the disabled rows and their reason text.
 
 ## b. Install the signed 1.7.0 from the phone
 
-1. Settings, firmware card, "Install from file", pick `TwinSignal-1.7.0.signed.bin`.
-   Not available yet: the file picker is outstanding app work. Until it lands the
-   only install path is the published release, so either publish 1.7.0 as a
-   normal (not pre-release) release with `TwinSignal.signed.bin`,
-   `TwinSignal-ota.json` and `TwinSignal-ota.json.sig`, or wait for the picker.
-2. The app shows the package version read from the file. It must read 1.7.0
-   before you allow the transfer. If it cannot read a version, it must refuse.
+1. Settings, firmware card, "Install from phone storage", pick
+   `TwinSignal-1.7.0.signed.bin`. The card shows the file name, its size, its
+   SHA-256 and "signed, TSOT" before anything is sent.
+2. Compare the SHA-256 with the published value for the package. The card
+   cannot show "1.7.0" from the file: the image carries no TwinSignal version
+   string (its ESP32 build descriptor is identical for every build), and the app
+   says so instead of guessing. If the card refuses the file, stop: the file is
+   not verifiable and must not be installed.
 3. Start the update and let it finish. The controller reboots by itself.
 4. Wait for the app to reconnect, then open the firmware card and read the OTA
    state.
@@ -76,7 +76,9 @@ Expected:
 - The card reports "Update installed, not yet confirmed. Turning the controller
   off now restores the previous version." with a Confirm button.
 - `otaFlags` bit 2 is set (image is pending verify). This is the proof that
-  bootloader rollback is live on your board.
+  bootloader rollback is live on your board. Read it in the firmware card's
+  "Awaiting confirmation" state, or as "Rollback possible: yes" in the
+  Diagnostics Controller block.
 
 **Do not press Confirm yet.**
 
@@ -101,16 +103,18 @@ Anything wrong here is recoverable: ignition off and on reverts to 1.6.4.
 3. Each indicator during a long effect: left at 2 s, right at 2 s, then hazard at
    2 s. Same rule: the indicator owns the strip immediately, the greeting never
    resumes, including between flashes.
-4. Effects 10 to 29, one at a time: select the effect in the app (the chip shows
-   its duration), save, then ignition off and on, and film one full boot each.
-   Confirm the look matches the name and the duration shown on the chip and in
-   the contract table (docs/STARTUP-EFFECTS.md). Use the chip duration as the
+4. Effects 10 to 29, one at a time. Two ways, use both: press "Play on
+   controller" on the row in Animation Studio (the bike parked, no brake or
+   indicator pressed) and watch the strip play that effect for its full
+   duration without saving anything; then select it, save, and confirm it plays
+   from a cold boot with ignition off and on. Film one full boot each.
+   Confirm the look matches the name and the duration shown on the row and in
+   the contract table (docs/STARTUP-EFFECTS.md). Use the row duration as the
    stopwatch target: 2.4 s for Predator Slam, 4.7 s for Corner Draw, 6 s for the
-   epics.
-   Since there is no per-effect "Play on controller" button in this build, the
-   ignition cycle is the trigger. If a button lands later, test each effect from
-   the app *before* selecting it, with the bike parked and no brake or indicator
-   pressed, and expect it to be refused while any real signal is present.
+   epics. The row shows "Plays on the controller, preview not mirrored in the
+   app" and draws one static frame, so the strip is the only judge.
+   While playing, press the brake once and an indicator once: the strip must
+   hand over immediately and the row must stop claiming it is playing.
 5. BLE endurance: stay connected for 10 minutes with the app in the foreground
    while a long effect plays at least once. The link must stay up and the
    telemetry must keep updating.
@@ -173,8 +177,12 @@ version shown after each.
 Rollback is gone once you confirm, so downgrade is a normal OTA with the older
 signed package.
 
-1. Settings, firmware card, "Install from file", pick `TwinSignal-1.6.4.signed.bin`.
-2. Check the version the app reads from the file: it must read 1.6.4.
+1. Settings, firmware card, "Install from phone storage", pick
+   `TwinSignal-1.6.4.signed.bin`.
+2. Check the file name, size, SHA-256 and "signed, TSOT" shown by the card
+   against the published 1.6.4 values. The local path deliberately does not
+   apply the "must be newer" rule, so an older package is allowed; integrity,
+   chip target and signature are still validated.
 3. Start the update, wait for the reboot, reconnect.
 4. The new image is pending again. Confirm it, because 1.6.4 is the version you
    want to keep.
