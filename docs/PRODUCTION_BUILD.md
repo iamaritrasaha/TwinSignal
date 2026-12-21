@@ -46,7 +46,7 @@ To build and sign a production `TSOT` OTA image in one step (never commit privat
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File tools\build_production.ps1 `
-  -KeyPath D:\Development\TwinSignal-Keystore\twinsignal_ota_private.pem
+  -KeyPath D:\Development\TwinSignal-Keystore\twinsignal-ota-private.pem
 ```
 
 ## Release Safeguards Against Shipping Brake-Disabled Firmware
