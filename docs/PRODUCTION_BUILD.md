@@ -46,7 +46,7 @@ To build and sign a production `TSOT` OTA image in one step (never commit privat
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File tools\build_production.ps1 `
-  -KeyPath D:\Development\TwinSignal-Keystore\twinsignal_ota_private.pem
+  -KeyPath D:\Development\TwinSignal-Keystore\twinsignal-ota-private.pem
 ```
 
 ## Release Safeguards Against Shipping Brake-Disabled Firmware
@@ -57,12 +57,29 @@ Three independent checks prevent a release binary from shipping with brake input
 2. **Embedded binary marker verification (`TwinSignal.ino` + `tools/build_production.ps1`):** `setup()` emits `TWINSIGNAL_BUILD_CFG:brk_en=1;brk_lvl=HIGH` (or `LOW` / `brk_en=0`), and `build_production.ps1` verifies the exact `TWINSIGNAL_BUILD_CFG:brk_en=1;brk_lvl=...` marker in `TwinSignal.ino.bin` and rejects `brk_en=0` or insecure dev flags (`TWINSIGNAL_ALLOW_UNSIGNED_OTA=1`, `TWINSIGNAL_ALLOW_OPEN_RESTART=1`).
 3. **OTA signing gate (`tools/sign_firmware.py`):** Signed TSOT packages (`sign` without `--unsigned`) inspect the ESP32 binary image and refuse to sign if `TWINSIGNAL_BUILD_CFG:brk_en=1` is absent or `brk_en=0` is present, unless `--allow-brake-disabled` is explicitly passed for a bench-only build.
 
+## Confirm Policy (decided)
+
+**Decision (recorded for firmware 1.7.1): Option A — keep the deliberate-only
+confirm rule.** The companion app confirms a freshly installed image only when
+the Owner presses Confirm in the firmware card and accepts the dialog. There is
+no automatic confirm on reconnect and no automatic confirm after the
+post-install reboot; both were removed on purpose during the 1.7.0 app work so
+the pending state can be inspected and rollback stays available until the
+Owner decides.
+
+The accepted cost of this choice: an Owner who installs an update and never
+opens the app never confirms it, so the next power cycle restores the previous
+firmware. Release notes and the firmware card must keep stating this plainly.
+Whatever is decided later, `TS_OP_OTA_CONFIRM`, its Owner gating and the
+rollback behaviour (`src/twinsignal_ble_ota.cpp`,
+`esp_ota_mark_app_valid_cancel_rollback`) must not change.
+
 ## Production Release Checklist
 
-For firmware `1.6.2` / BLE protocol `3.7` release preparation:
+For firmware `1.7.1` / BLE protocol `3.8` release preparation:
 
 - [ ] Confirm repository branch and HEAD have been reviewed.
-- [ ] Confirm firmware constants report `1.6.2` and protocol `3.7`.
+- [ ] Confirm firmware constants report `1.7.1` and protocol `3.8`.
 - [ ] Confirm the active partition table has 1,280 KiB OTA slots and the reserved SPIFFS partition.
 - [ ] Confirm no signing key or secret is staged in Git.
 - [ ] Run `test\run-host-tests.ps1`.
