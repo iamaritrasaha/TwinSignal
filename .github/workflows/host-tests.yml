@@ -15,6 +15,12 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install signing test dependency
+        run: python -m pip install 'cryptography>=41.0.0'
       - name: Run host regression suite
         shell: pwsh
         run: ./test/run-host-tests.ps1
