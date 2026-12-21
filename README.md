@@ -307,3 +307,23 @@ TwinSignal is open source under a per-content license structure — see [LICENSE
 - Documentation (including this file and the wiring diagram): CC BY 4.0
 
 Copyright (c) 2026 Aritra Saha. The Adafruit NeoPixel library remains under its own LGPL-3.0 license.
+
+
+## Panigale V4-inspired animation package (introduced in v1.6.5)
+
+A Panigale V4-inspired TSAN package ships at
+`examples/panigale_v4/twinsignal_panigale_package.h`. It uses the existing
+custom-animation upload and persistent library selection protocol (BLE protocol
+3.7); it does not replace startup, brake, indicator, hazard, pass, authentication,
+or OTA behavior and introduces no new BLE opcode.
+
+Upload the package through the PulseShift/TwinSignal owner-authenticated custom
+animation flow, save it to a library slot, then select that slot for playback.
+The sequence is a looping decorative animation; brake and indicator safety
+rendering retains priority. The host regression runner now also decodes this
+bundled package with the firmware's `SequenceEngine`.
+
+Firmware source version is 1.7.1. A signed production OTA binary is not part of
+this source branch yet: it must be built with the repository production build
+process and signed using the authorized release key. Physical ESP32-C3, BLE,
+LED timing, and motorcycle validation remain required before release.

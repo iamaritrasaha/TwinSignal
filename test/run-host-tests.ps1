@@ -98,6 +98,23 @@ if ((Build-Run 'startup_debug_tools' @('TWINSIGNAL_DEBUG_STARTUP_PROBE=1', 'TWIN
   Write-Host 'RESULT: startup debug tools variant FAILED'; $ok = $false
 }
 
+# --- Panigale V4-inspired TSAN package validation ------------------------------
+Write-Host '==> build + run: Panigale TSAN package decoder test'
+$panigaleExe = Join-Path $hostDir 'twinsignal_panigale_package_tests.exe'
+$panigaleSrc = Join-Path $repo 'test\test_panigale_package.cpp'
+if ($vcvars) {
+  $r = Invoke-BuildCmd "cl /nologo /EHsc /std:c++17 /W3 /I `"$hostDir`" /Fe:`"$panigaleExe`" /Fo:`"$hostDir\panigale.obj`" `"$panigaleSrc`""
+} else {
+  $r = Invoke-BuildCmd "g++ -std=c++17 -Wall -I `"$hostDir`" -o `"$panigaleExe`" `"$panigaleSrc`""
+}
+if ($r.code -ne 0 -or -not (Test-Path $panigaleExe)) {
+  Write-Host 'RESULT: Panigale TSAN package test FAILED (build)'; $ok = $false
+} else {
+  $run = & $panigaleExe
+  $run | ForEach-Object { Write-Host "    $_" }
+  if ($LASTEXITCODE -ne 0) { Write-Host 'RESULT: Panigale TSAN package test FAILED'; $ok = $false }
+}
+
 # --- 4b. OTA trailer signature-mode policy suite --------------------------------
 # Compiles the exact twinsignal_ota_policy.h the firmware uses for TSOT
 # packages and asserts both production signed-only (default) and opt-in unsigned builds.
@@ -211,5 +228,11 @@ Get-ChildItem $hostDir -File -ErrorAction SilentlyContinue |
   Where-Object { $_.Name -match '\.(obj|o)$' -or $_.Name -like 'bad.*' -or ($_.Name -like 'twinsignal_tests_*.exe' -and $_.Name -ne 'twinsignal_tests_main.exe') -or $_.Name -eq 'twinsignal_ota_policy_tests.exe' -or $_.Name -eq 'twinsignal_ota_policy_unsigned_tests.exe' -or $_.Name -eq 'twinsignal_animation_tests.exe' -or $_.Name -eq 'twinsignal_custom_animation_tests.exe' } |
   Remove-Item -Force -ErrorAction SilentlyContinue
 
-if ($ok) { Write-Host 'RESULT: ALL HOST TESTS PASSED' }
-else     { Write-Host 'RESULT: HOST TESTS FAILED'; exit 1 }
+if ($ok) {
+  Write-Host 'RESULT: ALL HOST TESTS PASSED'
+  exit 0
+}
+else {
+  Write-Host 'RESULT: HOST TESTS FAILED'
+  exit 1
+}
