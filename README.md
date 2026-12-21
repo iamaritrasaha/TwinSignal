@@ -70,10 +70,11 @@ The slide switches represent the motorcycle's indicator selector. The sketch gen
 
 ## Expected behaviour
 
-On power-up, both strips run a non-blocking 4-stage startup animation (`CometOut` -> `CometIn` -> `Fill` -> `Settle` to dim running tail light at ~14% cap, `TAIL_BRIGHTNESS_LEVEL = 36`). **Braking always has immediate priority over startup and indicators:**
+On power-up, both strips run a non-blocking startup greeting. Startup effect IDs 0-2 (`Comet Fill`, `Center Expand`, `Pulse Wave`) keep the original 4-stage 1550 ms window (`CometOut` -> `CometIn` -> `Fill` -> `Settle` to the dim running tail light at ~14% cap, `TAIL_BRIGHTNESS_LEVEL = 36`). IDs 3-29 are the Panigale port: `Energy Spin-Up` runs TwinSignal's own 6000 ms timeline, and IDs 4-29 are one function per style with the sketch's own durations (2400-6000 ms, see [docs/STARTUP-EFFECTS.md](docs/STARTUP-EFFECTS.md)). **Braking always has immediate priority over startup and indicators:**
 
 - The input debouncer samples `GPIO3`, `GPIO0`, and `GPIO1` on every `loop()` iteration (independent of the 16 ms render frame gate), timestamping `brakeEpoch` immediately on debounced activation.
 - Even when `skipStartupOnBrake = false`, active braking suppresses startup frames immediately and renders the brake strobe -> solid red sequence without dropping `brakeEpoch`. When `skipStartupOnBrake = true` (default), a debounced brake press finishes startup permanently and transitions directly to braking.
+- Startup cancellation **latches**. The first brake press (with `skipStartupOnBrake`), the first indicator signal or a hazard ends the greeting for good; it never resumes. In particular it does not resume during the OFF phase of a blinking indicator, so a cancelled greeting can never flash back on between indicator pulses. Startup also never delays or dims brake output: a brake press at any moment of a 6000 ms greeting shows full brake in the same loop pass, and the brake bytes are identical to brake from idle (regression tests 10g/10h/10j/10k).
 - During simultaneous braking and turning/hazards, TwinSignal uses **dual-zone brake priority** on every multi-pixel strip: inner LEDs (`0 .. floor(N/2) - 1`, or the single pixel when `N == 1`) continuously display brake red (strobe -> solid), while outer LEDs (`floor(N/2) .. N - 1`) sweep amber during the indicator ON pulse and return to full-strip brake red during the indicator OFF interval.
 
 | Input | Left strip | Right strip |
@@ -126,7 +127,9 @@ On Linux/macOS with g++, the same checks reduce to:
 g++ -std=c++17 -Wall -I test/host -o /tmp/twinsignal_tests test/host/test_main.cpp && /tmp/twinsignal_tests
 ```
 
-The runner additionally builds `TWIN_RUN_STARTUP_ANIMATION=false` (boot-straight-to-tail) and asserts that deliberately invalid configurations **fail to compile**. A `0` exit code means everything passed. The tests exercise firmware logic, not peripherals: strip timing, RMT output, BLE MTU negotiation, and electrical behavior still need Wokwi/hardware verification.
+The runner additionally builds `TWIN_RUN_STARTUP_ANIMATION=false` (boot-straight-to-tail), the `TWINSIGNAL_DEBUG_LIGHTING` diagnostics variant, the 12/14/22/24-pixel boundary variants, the production configuration, and a `TWINSIGNAL_DEBUG_STARTUP_PROBE`/`..._CYCLE` variant for the bench tools, and asserts that deliberately invalid configurations **fail to compile**. A `0` exit code means everything passed. The tests exercise firmware logic, not peripherals: strip timing, RMT output, BLE MTU negotiation, and electrical behavior still need Wokwi/hardware verification.
+
+The startup-effect contract (ID, name, duration, renderer) plus the bench sheet for the 30 startup styles is in [docs/STARTUP-EFFECTS.md](docs/STARTUP-EFFECTS.md).
 
 ## Brake safety and regression
 
@@ -254,6 +257,8 @@ The package format, exact opcode parameters, CRC, versioned capability/state pac
 
 Protocol v3.7 additionally adds a persistent animation library in controller flash (16 slots, opcodes `0x76`-`0x81`, specified in [section 8](docs/BLE-PROTOCOL-V3.3.md#8-permanent-custom-animation-library-protocol-v37) of the protocol reference): an uploaded sequence can be committed to flash with an explicit save and readback verification and then survives reboots and power loss. The PulseShift companion keeps a phone-side backup of every animation it saves to the flash library, keyed by a stable 16-byte animation ID, so the phone backup survives controller-side deletion and controller replacement. PulseShift offers one-tap restore for phone-backup-only entries: Restore to Controller restages the exact stored package bytes in controller RAM, saves them to flash under the same stable ID, and reports restored only after the controller confirms the flash save (including its readback-verified flag) and the flash readback/CRC verification; a failed or unconfirmed stage is surfaced as an error, never as restored. A restore also starts the restored animation immediately: it plays, loops, and is set to play after controller reboot. Restoring requires an authenticated Owner session and a custom-animation-library-capable controller.
 
+Protocol v3.8 (firmware 1.7.0) is additive: the `startupEffect` byte keeps its offset but accepts `0..29`, and `TS_FEATURE_STARTUP_EFFECTS_30` (`0x00040000`) advertises the new range. **Release note - startup durations changed:** effect IDs `3..9` used to be clamped to the 1550 ms startup window and now play their own duration (up to 6000 ms), and IDs `10..29` are new. IDs `0..2` are unchanged, a brake press at any moment still shows full brake in the same loop pass, and an older app that only knows `0..9` keeps working because those IDs keep their meaning and frames. Full table in [docs/STARTUP-EFFECTS.md](docs/STARTUP-EFFECTS.md).
+
 ### OTA updates (TSOT format)
 
 Updates stream over the same service: `0x60` begin (total size) → `0x61` data chunks → `0x62` end → reboot → `0x64` confirm. `0x63` aborts a transfer in progress.
@@ -304,9 +309,9 @@ TwinSignal is open source under a per-content license structure — see [LICENSE
 Copyright (c) 2026 Aritra Saha. The Adafruit NeoPixel library remains under its own LGPL-3.0 license.
 
 
-## TwinSignal v1.6.5 – Panigale V4-inspired animation package
+## Panigale V4-inspired animation package (introduced in v1.6.5)
 
-The v1.6.5 development branch adds the Panigale V4-inspired TSAN package at
+A Panigale V4-inspired TSAN package ships at
 `examples/panigale_v4/twinsignal_panigale_package.h`. It uses the existing
 custom-animation upload and persistent library selection protocol (BLE protocol
 3.7); it does not replace startup, brake, indicator, hazard, pass, authentication,
@@ -318,7 +323,7 @@ The sequence is a looping decorative animation; brake and indicator safety
 rendering retains priority. The host regression runner now also decodes this
 bundled package with the firmware's `SequenceEngine`.
 
-Firmware source version is 1.6.5. A signed production OTA binary is not part of
+Firmware source version is 1.7.1. A signed production OTA binary is not part of
 this source branch yet: it must be built with the repository production build
 process and signed using the authorized release key. Physical ESP32-C3, BLE,
 LED timing, and motorcycle validation remain required before release.

@@ -9,6 +9,7 @@
 #include "twinsignal_math.h"
 #include "twinsignal_preview.h"
 #include "twinsignal_animation.h"
+#include "twinsignal_startup_fx.h"
 
 // Shared sketch globals defined in TwinSignal.ino.
 extern Adafruit_NeoPixel leftStrip;
@@ -21,6 +22,9 @@ extern uint32_t leftSignature;
 extern uint32_t rightSignature;
 extern StartupPhase startupPhase;
 extern uint32_t startupPhaseStart;
+// Latched: set by the first brake (when skipStartupOnBrake is enabled) or the
+// first indicator/hazard signal, cleared only when a new greeting starts.
+extern bool g_startupCancelled;
 extern FrameRenderer g_lastLeftRenderer;
 extern FrameRenderer g_lastRightRenderer;
 
@@ -131,6 +135,60 @@ inline void presentStrips() {
 }
 
 // ---------------------------------------------------------------------------
+// Phase 1: per-frame fade easing
+//
+// A fade driven by a 0..255 envelope can drop tens of code values between two
+// 16 ms frames (the 150 ms indicator fade-out moves ~13 codes per frame at the
+// bright end). This one-byte-per-strip state lets the renderer move toward the
+// frame's target envelope instead of snapping to it, spreading each 8-bit step
+// over several frames.
+//
+// The state is reset by every non-fade renderer, so fade residue can never
+// reach the steady tail, the brake renderer, an indicator plateau or a
+// completed startup. Full-on and full-off stay exactly reachable: easeTowardU8
+// snaps at 0 and 255, and every fade target that reaches its end passes those.
+// ---------------------------------------------------------------------------
+constexpr uint8_t FADE_TAG_NONE = 0u;
+constexpr uint8_t FADE_TAG_INDICATOR = 1u;
+constexpr uint8_t FADE_TAG_STARTUP_SETTLE = 2u;
+constexpr uint8_t FADE_TAG_ANIMATION = 3u;
+constexpr uint8_t FADE_EASE_DIVISOR = 4u;  // ~1/4 of the remaining distance per frame
+
+struct FadeEaseState {
+  uint8_t value;
+  uint8_t tag;
+  bool primed;
+};
+
+inline FadeEaseState& fadeEaseState(const Adafruit_NeoPixel& strip) {
+  static FadeEaseState leftState{0u, FADE_TAG_NONE, false};
+  static FadeEaseState rightState{0u, FADE_TAG_NONE, false};
+  return (&strip == &leftStrip) ? leftState : rightState;
+}
+
+inline void fadeEaseReset(const Adafruit_NeoPixel& strip) {
+  FadeEaseState& state = fadeEaseState(strip);
+  state.tag = FADE_TAG_NONE;
+  state.primed = false;
+  state.value = 0u;
+}
+
+// Eases the 0..255 fade envelope toward this frame's target. The first frame of
+// a fade (or a change of fade tag) primes the state, so a fade always starts at
+// its own target rather than easing in from the previous effect's residue.
+inline uint8_t fadeEaseEnvelope(const Adafruit_NeoPixel& strip, uint8_t tag, uint8_t target) {
+  FadeEaseState& state = fadeEaseState(strip);
+  if (!state.primed || state.tag != tag) {
+    state.primed = true;
+    state.tag = tag;
+    state.value = target;
+    return target;
+  }
+  state.value = easeTowardU8(state.value, target, FADE_EASE_DIVISOR);
+  return state.value;
+}
+
+// ---------------------------------------------------------------------------
 // Geometry & signal zone rendering
 // ---------------------------------------------------------------------------
 
@@ -150,7 +208,12 @@ inline uint32_t currentBrakeColor(const TwinSignalRuntimeConfig& cfg, uint32_t b
     return fullColor;
   }
   const uint32_t lowColor = brakeLowNeoColor(cfg);
-  const uint32_t stepMs = scaleDurationBySpeed(cfg, cfg.brakeStrobeStepMs);
+  const uint32_t scaledStepMs = scaleDurationBySpeed(cfg, cfg.brakeStrobeStepMs);
+  // Phase 1: a strobe half-period below two render frames aliases into an
+  // irregular blink at high animation speed. Clamp only the strobe *step*; the
+  // strobe window, the colours and the steady brake output are unchanged, and
+  // the default 100 % step (60 ms) is already above the clamp.
+  const uint32_t stepMs = scaledStepMs < MIN_STROBE_STEP_MS ? MIN_STROBE_STEP_MS : scaledStepMs;
   if (cfg.brakeEffect == TS_BRAKE_EFFECT_PULSE_HOLD) {
     const uint32_t cycle = stepMs * 2u;
     const uint32_t pos = brakeElapsedMs % cycle;
@@ -175,7 +238,13 @@ inline void setIndicatorRange(Adafruit_NeoPixel& strip, const TwinSignalRuntimeC
   if (pulseElapsedMs >= fadeStart) {
     const uint32_t fadeDenom = cfg.indicatorFadeMs > 0u ? cfg.indicatorFadeMs : 1u;
     const float fadeT = static_cast<float>(pulseElapsedMs - fadeStart) / static_cast<float>(fadeDenom);
-    const uint32_t fadeColor = lerpColor(indicatorColor, COLOR_BLACK, smoothstep(fadeT));
+    // Phase 1: smoothstep shapes the fade, per-frame easing spreads its 8-bit
+    // steps across frames, and gamma 2.2 keeps the perceived fade linear.
+    // Envelope 0 maps to exact black, so the ON -> OFF handoff is unchanged.
+    const uint8_t target = envelopeToU8(smoothstep(fadeT));
+    const uint8_t eased = fadeEaseEnvelope(strip, FADE_TAG_INDICATOR, target);
+    const uint32_t fadeColor = lerpColor(indicatorColor, COLOR_BLACK,
+                                        gamma22F(static_cast<float>(eased) / 255.0f));
     for (uint16_t i = 0; i < zoneCount; ++i) {
       strip.setPixelColor(
         physicalPixelIndex(static_cast<uint16_t>(startLogical + i), count, reverseSweep),
@@ -185,6 +254,7 @@ inline void setIndicatorRange(Adafruit_NeoPixel& strip, const TwinSignalRuntimeC
   }
 
   if (cfg.indicatorEffect == TS_IND_EFFECT_SOLID) {
+    fadeEaseReset(strip);
     for (uint16_t i = 0; i < zoneCount; ++i) {
       strip.setPixelColor(
         physicalPixelIndex(static_cast<uint16_t>(startLogical + i), count, reverseSweep),
@@ -203,7 +273,10 @@ inline void setIndicatorRange(Adafruit_NeoPixel& strip, const TwinSignalRuntimeC
     static_cast<float>(pulseElapsedMs) / static_cast<float>(effectiveSweepMs));
 
   if (cfg.indicatorEffect == TS_IND_EFFECT_PULSE) {
-    const uint32_t pulseColor = lerpColor(COLOR_BLACK, indicatorColor, progress);
+    fadeEaseReset(strip);
+    // Phase 1: gamma on the uniform black -> indicator luminance ramp. Exact at
+    // both ends, so the fully-on plateau still emits indicatorColor unchanged.
+    const uint32_t pulseColor = lerpColor(COLOR_BLACK, indicatorColor, gamma22F(progress));
     for (uint16_t i = 0; i < zoneCount; ++i) {
       strip.setPixelColor(
         physicalPixelIndex(static_cast<uint16_t>(startLogical + i), count, reverseSweep),
@@ -212,6 +285,11 @@ inline void setIndicatorRange(Adafruit_NeoPixel& strip, const TwinSignalRuntimeC
     return;
   }
 
+  // Sweep: the moving head keeps its existing linear sub-pixel coverage curve.
+  // Gamma here would reshape the head geometry of every sweep (and of the
+  // comet/fill startup ramps) rather than correcting a luminance fade, which is
+  // outside the Phase 1 smoothing scope.
+  fadeEaseReset(strip);
   const float head = progress * static_cast<float>(zoneCount);
   for (uint16_t i = 0; i < zoneCount; ++i) {
     const uint16_t pixel = physicalPixelIndex(
@@ -226,6 +304,7 @@ inline FrameRenderer renderSideStrip(Adafruit_NeoPixel& strip, const TwinSignalR
                                      bool indicatorSelected, bool indicatorPulse, uint32_t pulseElapsedMs) {
   const uint16_t count = strip.numPixels();
   if (!indicatorSelected) {
+    fadeEaseReset(strip);  // steady tail / steady brake: no fade state may leak
     if (brake) {
       fillStrip(strip, currentBrakeColor(cfg, brakeElapsedMs));
       return FrameRenderer::Brake;
@@ -235,6 +314,7 @@ inline FrameRenderer renderSideStrip(Adafruit_NeoPixel& strip, const TwinSignalR
   }
 
   if (!indicatorPulse) {
+    fadeEaseReset(strip);
     if (brake) {
       fillStrip(strip, currentBrakeColor(cfg, brakeElapsedMs));
       return FrameRenderer::Brake;
@@ -283,6 +363,7 @@ inline void renderAnimationSide(Adafruit_NeoPixel& strip,
                                 const TwinSignalAnimation::ChannelFrame& channel,
                                 bool reverseSweep) {
   if (!channel.enabled) {
+    fadeEaseReset(strip);
     fillStrip(strip, COLOR_BLACK);
     return;
   }
@@ -290,25 +371,39 @@ inline void renderAnimationSide(Adafruit_NeoPixel& strip,
   const uint8_t brightness = static_cast<uint8_t>(
       (static_cast<uint16_t>(channel.brightness) * channel.pulseLevel) / 255u);
   const uint8_t mode = channel.renderMode;
-  const uint16_t progress = channel.progressPermille;
-  const float progress01 = static_cast<float>(progress) / 1000.0f;
-  const uint32_t color = (mode == static_cast<uint8_t>(TwinSignalAnimation::RenderMode::Fade))
-                           ? lerpColor(channel.fromColor, channel.color, progress01)
-                           : channel.color;
+  // Phase 1: 16-bit authoring progress (0..65535) replaces the old 0..1000
+  // permille scale. The wire package format is unchanged - only the internal
+  // interpreter resolution, so a long fade is no longer quantised to
+  // duration/1000 and a sweep head can sit between pixels.
+  const uint16_t progress = channel.progress16;
+  const float progress01 = static_cast<float>(progress) / 65535.0f;
+  uint32_t color = channel.color;
+  if (mode == static_cast<uint8_t>(TwinSignalAnimation::RenderMode::Fade)) {
+    // Per-frame easing + gamma on the from -> to colour fade.
+    const uint8_t target = envelopeToU8(progress01);
+    const uint8_t eased = fadeEaseEnvelope(strip, FADE_TAG_ANIMATION, target);
+    color = lerpColor(channel.fromColor, channel.color,
+                      gamma22F(static_cast<float>(eased) / 255.0f));
+  } else {
+    fadeEaseReset(strip);
+  }
 
   for (uint16_t logical = 0u; logical < count; ++logical) {
     uint32_t pixel = color;
     if (mode == static_cast<uint8_t>(TwinSignalAnimation::RenderMode::Sweep)) {
-      const uint16_t forwardHead = (count == 0u) ? 0u : static_cast<uint16_t>(
-          (static_cast<uint32_t>(progress) * (count - 1u)) / 1000u);
-      const uint16_t head = channel.reverse
-                              ? static_cast<uint16_t>(count - 1u - forwardHead)
-                              : forwardHead;
-      pixel = (logical == head) ? color : COLOR_BLACK;
+      // Phase 1: a squared trail behind a sub-pixel head (same falloff as
+      // renderCometStrip) instead of a single lit pixel hopping between LEDs.
+      const float span = (count > 1u) ? static_cast<float>(count - 1u) : 0.0f;
+      const float forwardHead = progress01 * span;
+      const float head = channel.reverse ? (span - forwardHead) : forwardHead;
+      const float tailWidth = COMET_TAIL_FRACTION * static_cast<float>(count);
+      const float dist = fabsf(static_cast<float>(logical) - head);
+      const float intensity = clamp01(1.0f - (dist / (tailWidth > 0.0f ? tailWidth : 1.0f)));
+      pixel = lerpColor(COLOR_BLACK, color, intensity * intensity);
     } else if (mode == static_cast<uint8_t>(TwinSignalAnimation::RenderMode::Fill) ||
                mode == static_cast<uint8_t>(TwinSignalAnimation::RenderMode::ReverseFill)) {
       const uint16_t filled = static_cast<uint16_t>(
-          (static_cast<uint32_t>(progress) * count) / 1000u);
+          (static_cast<uint32_t>(progress) * count) / 65535u);
       const bool reverse = channel.reverse ||
                            mode == static_cast<uint8_t>(TwinSignalAnimation::RenderMode::ReverseFill);
       const uint16_t progressIndex = reverse
@@ -374,7 +469,23 @@ inline void renderCenterExpandStrip(Adafruit_NeoPixel& strip, const TwinSignalRu
 inline void renderPulseWaveStrip(Adafruit_NeoPixel& strip, const TwinSignalRuntimeConfig& cfg, float phase) {
   const uint32_t baseColor = toNeoColor(cfg.startupColor);
   const float intensity = 0.5f - 0.5f * cosf(phase * 6.2831853f);
-  fillStrip(strip, lerpColor(COLOR_BLACK, baseColor, smoothstep(intensity)));
+  // Phase 1: uniform luminance oscillation -> gamma 2.2. Exact at both ends
+  // (envelope 0 = black, envelope 1 = exact startupColor).
+  fillStrip(strip, lerpColor(COLOR_BLACK, baseColor, gamma22F(smoothstep(intensity))));
+}
+
+// Phase 1: startup settle blend (bright startup colour -> dim running tail).
+// Eased per strip and gamma-corrected. Envelope 255 yields exactly the tail
+// colour, so the first steady-tail frame after startup is unchanged.
+inline void fillSettle(Adafruit_NeoPixel& left, Adafruit_NeoPixel& right,
+                       const TwinSignalRuntimeConfig& cfg, float t) {
+  const uint32_t from = toNeoColor(cfg.startupColor);
+  const uint32_t to = tailNeoColor(cfg);
+  const uint8_t target = envelopeToU8(smoothstep(t));
+  const uint8_t easedLeft = fadeEaseEnvelope(left, FADE_TAG_STARTUP_SETTLE, target);
+  const uint8_t easedRight = fadeEaseEnvelope(right, FADE_TAG_STARTUP_SETTLE, target);
+  fillStrip(left, lerpColor(from, to, gamma22F(static_cast<float>(easedLeft) / 255.0f)));
+  fillStrip(right, lerpColor(from, to, gamma22F(static_cast<float>(easedRight) / 255.0f)));
 }
 
 inline void fillOutward(Adafruit_NeoPixel& strip, uint32_t fromColor, uint32_t toColor, float t) {
@@ -410,20 +521,15 @@ inline StartupPhase startupNextPhase(StartupPhase phase) {
 }
 
 // ---------------------------------------------------------------------------
-// Custom startup presets (TS_STARTUP_EFFECT 3..9)
+// Energy Spin-Up (TS_STARTUP_EFFECT 3)
 //
-// Procedural ports of the PulseShift phone renderers in
-// EnergySpinUpAnimation.kt so device output matches the preview. All custom
-// presets run on the app's flat 1550 ms startup cycle (2x340 comet + 420 fill
-// + 450 settle, speed-normalized); renderCustomStartupFrame receives that
-// scaled cycle value. Safety arbitration (brake/indicator priority) is
-// unchanged: these only render when the caller allows startup output.
+// TwinSignal's own renderer, now driven over its full 6000 ms design timeline
+// instead of the first 1550 ms of it (v1.7.0). Twelve accelerating volleys
+// sweep from tail to center between 300 and 3980 ms, followed by the
+// convergence shimmer, white impact and cooldown. Safety arbitration
+// (brake/indicator priority) is unchanged: this only renders while the caller
+// allows startup output.
 // ---------------------------------------------------------------------------
-
-// Energy Spin-Up: 6000 ms timeline (compressed to its first 1550 ms here).
-// Twelve accelerating volleys sweep from tail to center between 300 and
-// 3980 ms; convergence shimmer, white impact and cooldown start later and are
-// unreachable inside the 1550 ms cycle, matching the phone preview exactly.
 struct TwinSignalVolley { uint16_t startMs; uint16_t endMs; };
 constexpr TwinSignalVolley kCustomVolleys[12] = {
     {300, 720}, {1000, 1380}, {1580, 1920}, {2050, 2350}, {2430, 2700},
@@ -483,148 +589,56 @@ inline void renderSpinUpStrip(Adafruit_NeoPixel& strip, const TwinSignalRuntimeC
   }
 }
 
-inline void renderGatlingStretchStrip(Adafruit_NeoPixel& strip, const TwinSignalRuntimeConfig& cfg,
-                                      bool reverse, uint32_t t) {
-  const uint16_t count = strip.numPixels();
-  const uint32_t tail = tailNeoColor(cfg);
-  const uint32_t burst = Adafruit_NeoPixel::Color(255, 120, 20);
-  const uint32_t core = Adafruit_NeoPixel::Color(255, 240, 200);
-  const float cycle = static_cast<float>(t % 800u) / 800.0f;
-  const float stretchHead = (static_cast<float>(t) / 4000.0f) * static_cast<float>(count);
-  for (uint16_t i = 0; i < count; ++i) {
-    const float dist = fabsf(static_cast<float>(i) - stretchHead * cycle);
-    const uint32_t color = (dist < 2.5f) ? lerpColor(burst, core, 1.0f - dist / 2.5f) : tail;
-    strip.setPixelColor(physicalPixelIndex(i, count, reverse), color);
-  }
-}
-
-inline uint32_t warMachineColor(const TwinSignalRuntimeConfig& cfg, uint32_t t) {
-  const uint32_t armorRed = lerpColor(tailNeoColor(cfg), Adafruit_NeoPixel::Color(220, 10, 0), 0.6f);
-  const uint32_t metallicWhite = Adafruit_NeoPixel::Color(240, 245, 255);
-  const float pulsePhase = clamp01(sinf((static_cast<float>(t) / 300.0f) * 3.14159265f));
-  const uint32_t blend = lerpColor(armorRed, metallicWhite, pulsePhase * 0.7f);
-  if (t >= 3200u && t < 3900u) return blend;
-  return lerpColor(tailNeoColor(cfg), blend, pulsePhase);
-}
-
-inline void renderBladeStormStrip(Adafruit_NeoPixel& strip, const TwinSignalRuntimeConfig& cfg,
-                                  bool reverse, uint32_t t) {
-  const uint16_t count = strip.numPixels();
-  const uint32_t tail = tailNeoColor(cfg);
-  const uint32_t cyan = Adafruit_NeoPixel::Color(0, 220, 255);
-  const uint32_t white = Adafruit_NeoPixel::Color(255, 255, 255);
-  const float pos = static_cast<float>(t % 1200u) / 1200.0f;
-  const float head = pos * static_cast<float>(count);
-  for (uint16_t i = 0; i < count; ++i) {
-    const float dist = fabsf(static_cast<float>(i) - head);
-    const uint32_t color = (dist < 1.8f) ? lerpColor(cyan, white, 1.0f - dist / 1.8f) : tail;
-    strip.setPixelColor(physicalPixelIndex(i, count, reverse), color);
-  }
-}
-
-inline void renderPredatorHuntStrip(Adafruit_NeoPixel& strip, const TwinSignalRuntimeConfig& cfg,
-                                    uint32_t t) {
-  const uint16_t count = strip.numPixels();
-  const uint32_t tail = tailNeoColor(cfg);
-  const uint32_t core = Adafruit_NeoPixel::Color(255, 0, 30);
-  const uint32_t glow = Adafruit_NeoPixel::Color(255, 180, 180);
-  const float scanPos = fabsf(sinf((static_cast<float>(t) / 1500.0f) * 3.14159265f));
-  const float head = scanPos * static_cast<float>(count - 1u);
-  for (uint16_t i = 0; i < count; ++i) {
-    const float dist = fabsf(static_cast<float>(i) - head);
-    strip.setPixelColor(i, (dist < 1.5f) ? lerpColor(core, glow, 1.0f - dist / 1.5f) : tail);
-  }
-}
-
-inline uint32_t glitchStormColor(const TwinSignalRuntimeConfig& cfg, uint32_t t, uint16_t i,
-                                 uint8_t seed) {
-  const uint32_t tail = tailNeoColor(cfg);
-  const uint32_t palette[3] = {
-      Adafruit_NeoPixel::Color(0, 255, 230),
-      Adafruit_NeoPixel::Color(255, 0, 180),
-      Adafruit_NeoPixel::Color(255, 255, 255),
-  };
-  const uint32_t step = t / 90u;
-  if (((step + i * 7u + seed) % 5u) == 0u) {
-    return palette[(step + i) % 3u];
-  }
-  return tail;
-}
-
-inline void renderThunderFrame(Adafruit_NeoPixel& left, Adafruit_NeoPixel& right, uint32_t t) {
-  const bool strike = (t >= 600u && t < 720u) || (t >= 1100u && t < 1180u) ||
-                      (t >= 1900u && t < 2080u);
-  const uint32_t color = strike
-      ? (((t / 50u) % 2u == 0u) ? Adafruit_NeoPixel::Color(255, 255, 255)
-                                : Adafruit_NeoPixel::Color(120, 200, 255))
-      : COLOR_BLACK;
-  fillStrip(left, color);
-  fillStrip(right, color);
-}
-
-inline void renderCustomStartupFrame(Adafruit_NeoPixel& left, Adafruit_NeoPixel& right,
-                                     const TwinSignalRuntimeConfig& cfg, uint32_t scaledCycleMs) {
-  const uint32_t t = scaledCycleMs;
-  switch (cfg.startupEffect) {
-    case TS_STARTUP_EFFECT_ENERGY_SPINUP:
-      renderSpinUpStrip(left, cfg, g_leftStripCfg.reverseSweep, t);
-      renderSpinUpStrip(right, cfg, g_rightStripCfg.reverseSweep, t);
-      break;
-    case TS_STARTUP_EFFECT_GATLING_STRETCH:
-      renderGatlingStretchStrip(left, cfg, g_leftStripCfg.reverseSweep, t);
-      renderGatlingStretchStrip(right, cfg, g_rightStripCfg.reverseSweep, t);
-      break;
-    case TS_STARTUP_EFFECT_WAR_MACHINE: {
-      const uint32_t color = warMachineColor(cfg, t);
-      fillStrip(left, color);
-      fillStrip(right, color);
-      break;
-    }
-    case TS_STARTUP_EFFECT_BLADE_STORM:
-      renderBladeStormStrip(left, cfg, g_leftStripCfg.reverseSweep, t);
-      renderBladeStormStrip(right, cfg, g_rightStripCfg.reverseSweep, t);
-      break;
-    case TS_STARTUP_EFFECT_PREDATOR_HUNT:
-      renderPredatorHuntStrip(left, cfg, t);
-      renderPredatorHuntStrip(right, cfg, t);
-      break;
-    case TS_STARTUP_EFFECT_GLITCH_STORM:
-      for (uint16_t i = 0; i < left.numPixels(); ++i) {
-        left.setPixelColor(i, glitchStormColor(cfg, t, i, 1u));
-        right.setPixelColor(i, glitchStormColor(cfg, t, i, 2u));
-      }
-      break;
-    case TS_STARTUP_EFFECT_THUNDER:
-      renderThunderFrame(left, right, t);
-      break;
-    default:
-      break;
-  }
-}
-
-// Reconstruct the app's flat speed-scaled startup cycle (0..1549 ms) from the
-// phase cursor: sum of preceding base phase durations plus the in-phase
-// fraction times the current phase's base duration.
-inline uint32_t customStartupCycleMs(const TwinSignalRuntimeConfig& cfg, StartupPhase phase, float t) {
-  static constexpr uint32_t kPhaseBaseMs[4] = {340u, 340u, 420u, 450u};
-  uint32_t offset = 0u;
-  for (int i = 0; i < static_cast<int>(phase) && i < 4; ++i) offset += kPhaseBaseMs[i];
-  if (phase == StartupPhase::Done) return offset;
-  const float clamped = clamp01(t);
-  uint32_t scaled = offset + static_cast<uint32_t>(clamped * static_cast<float>(kPhaseBaseMs[static_cast<int>(phase)]) + 0.5f);
-  const uint32_t total = scaleDurationBySpeed(cfg, 1550u);
-  return (scaled > total) ? total : scaled;
-}
-
-inline void renderStartupFrame(Adafruit_NeoPixel& left, Adafruit_NeoPixel& right,
-                               const TwinSignalRuntimeConfig& cfg, StartupPhase phase, float t) {
-  if (cfg.startupEffect >= TS_STARTUP_EFFECT_ENERGY_SPINUP &&
-      phase != StartupPhase::Done) {
-    renderCustomStartupFrame(left, right, cfg, customStartupCycleMs(cfg, phase, t));
+// ---------------------------------------------------------------------------
+// Timed startup styles (TS_STARTUP_EFFECT 3..29), protocol v3.8
+//
+// ID 3 (Energy Spin-Up) keeps TwinSignal's own renderer but now runs its full
+// 6000 ms design instead of the first 1550 ms. IDs 4..29 are the verbatim
+// Panigale port in twinsignal_startup_fx.h: one function per style, original
+// timelines, durations and decay values from the sketch STARTS[] table.
+// Safety arbitration is unchanged: the caller only reaches this function while
+// no brake/indicator/preview output is active.
+// ---------------------------------------------------------------------------
+inline void renderTimedStartupFrame(Adafruit_NeoPixel& left, Adafruit_NeoPixel& right,
+                                    const TwinSignalRuntimeConfig& cfg, uint32_t elapsedMs) {
+  if (cfg.startupEffect == TS_STARTUP_EFFECT_ENERGY_SPINUP) {
+    renderSpinUpStrip(left, cfg, g_leftStripCfg.reverseSweep, elapsedMs);
+    renderSpinUpStrip(right, cfg, g_rightStripCfg.reverseSweep, elapsedMs);
     return;
   }
+  TwinSignalStartupFx::renderer().render(
+      cfg.startupEffect, elapsedMs, toNeoColor(cfg.startupColor), tailNeoColor(cfg),
+      left, right, g_leftStripCfg.reverseSweep, g_rightStripCfg.reverseSweep);
+}
+
+// Base (100 % speed) duration of the configured startup effect.
+//   IDs 0..2: the legacy 4-phase window (2x comet + fill + settle = 1550 ms)
+//   ID 3    : TwinSignal's 6000 ms spin-up design
+//   IDs 4..29: the Panigale style duration from the STARTS[] table
+// Speed scales the total; phase offsets inside the legacy window are scaled by
+// startupPhaseDurationMs() so a phase boundary can never clamp (Phase 1 fix).
+constexpr uint32_t STARTUP_SPINUP_MS = 6000u;
+
+inline uint32_t startupEffectDurationMs(const TwinSignalRuntimeConfig& cfg) {
+  const uint8_t effect = cfg.startupEffect;
+  if (effect <= TS_STARTUP_EFFECT_PULSE_WAVE) {
+    return scaleDurationBySpeed(cfg, STARTUP_COMET_MS) * 2u +
+           scaleDurationBySpeed(cfg, STARTUP_FILL_MS) +
+           scaleDurationBySpeed(cfg, STARTUP_SETTLE_MS);
+  }
+  if (effect == TS_STARTUP_EFFECT_ENERGY_SPINUP) {
+    return scaleDurationBySpeed(cfg, STARTUP_SPINUP_MS);
+  }
+  const TwinSignalStartupFx::Style* style = TwinSignalStartupFx::styleFor(effect);
+  const uint32_t base = (style != nullptr) ? style->durationMs : STARTUP_SPINUP_MS;
+  return scaleDurationBySpeed(cfg, base);
+}
+// Legacy phased renderer for TS_STARTUP_EFFECT 0..2 (Comet Fill, Center Expand,
+// Pulse Wave). These three keep their exact v1.6.x frames: the four-phase
+// window, the closed-form strip functions and their output bytes are unchanged.
+inline void renderPhasedStartupFrame(Adafruit_NeoPixel& left, Adafruit_NeoPixel& right,
+                                     const TwinSignalRuntimeConfig& cfg, StartupPhase phase, float t) {
   const uint32_t startupColor = toNeoColor(cfg.startupColor);
-  const uint32_t tailColor = tailNeoColor(cfg);
 
   if (cfg.startupEffect == TS_STARTUP_EFFECT_CENTER_EXPAND) {
     switch (phase) {
@@ -638,9 +652,7 @@ inline void renderStartupFrame(Adafruit_NeoPixel& left, Adafruit_NeoPixel& right
         renderCenterExpandStrip(right, cfg, 1.0f - t);
         break;
       case StartupPhase::Settle: {
-        const uint32_t c = lerpColor(startupColor, tailColor, smoothstep(t));
-        fillStrip(left, c);
-        fillStrip(right, c);
+        fillSettle(left, right, cfg, t);
         break;
       }
       case StartupPhase::Done:
@@ -658,9 +670,7 @@ inline void renderStartupFrame(Adafruit_NeoPixel& left, Adafruit_NeoPixel& right
         renderPulseWaveStrip(right, cfg, t);
         break;
       case StartupPhase::Settle: {
-        const uint32_t c = lerpColor(startupColor, tailColor, smoothstep(t));
-        fillStrip(left, c);
-        fillStrip(right, c);
+        fillSettle(left, right, cfg, t);
         break;
       }
       case StartupPhase::Done:
@@ -685,9 +695,7 @@ inline void renderStartupFrame(Adafruit_NeoPixel& left, Adafruit_NeoPixel& right
       break;
     }
     case StartupPhase::Settle: {
-      const uint32_t c = lerpColor(startupColor, tailColor, smoothstep(t));
-      fillStrip(left, c);
-      fillStrip(right, c);
+      fillSettle(left, right, cfg, t);
       break;
     }
     case StartupPhase::Done:
@@ -695,10 +703,25 @@ inline void renderStartupFrame(Adafruit_NeoPixel& left, Adafruit_NeoPixel& right
   }
 }
 
-inline void renderStartupFrame(StartupPhase phase, float t) {
+// Startup frame dispatch.
+//   IDs 0..2 : the legacy phased window (unchanged frames)
+//   IDs 3..29: one function per style, driven by absolute elapsed time so the
+//              full STARTS[] duration is reachable and speed scaling applies
+//              to the phase offsets as well as the total (Phase 1 freeze fix).
+inline void renderStartupFrame(uint32_t nowMs) {
   g_lastLeftRenderer = FrameRenderer::Startup;
   g_lastRightRenderer = FrameRenderer::Startup;
-  renderStartupFrame(leftStrip, rightStrip, g_cfg, phase, t);
+  const uint32_t elapsed = nowMs - startupPhaseStart;
+  if (g_cfg.startupEffect <= TS_STARTUP_EFFECT_PULSE_WAVE) {
+    if (startupPhase == StartupPhase::Done) return;
+    const uint32_t duration = startupPhaseDurationMs(startupPhase);
+    const float t = (duration == 0u)
+                        ? 1.0f
+                        : clamp01(static_cast<float>(elapsed) / static_cast<float>(duration));
+    renderPhasedStartupFrame(leftStrip, rightStrip, g_cfg, startupPhase, t);
+    return;
+  }
+  renderTimedStartupFrame(leftStrip, rightStrip, g_cfg, elapsed);
 }
 
 inline void renderPreviewStartupCycle(Adafruit_NeoPixel& left, Adafruit_NeoPixel& right,
@@ -709,6 +732,16 @@ inline void renderPreviewStartupCycle(Adafruit_NeoPixel& left, Adafruit_NeoPixel
     fillStrip(right, tail);
     return;
   }
+  if (cfg.startupEffect > TS_STARTUP_EFFECT_PULSE_WAVE) {
+    // Timed styles: replay the full effect duration on the strip. The FX
+    // accumulators restart at each wrap so the preview loop is repeatable.
+    const uint32_t totalMs = startupEffectDurationMs(cfg);
+    const uint32_t cycle = totalMs > 0u ? (elapsedMs % totalMs) : 0u;
+    if (cycle < elapsedMs) TwinSignalStartupFx::renderer().reset();
+    renderTimedStartupFrame(left, right, cfg, cycle);
+    return;
+  }
+
   const uint32_t cometMs = startupPhaseDurationMs(cfg, StartupPhase::CometOut);
   const uint32_t fillMs = startupPhaseDurationMs(cfg, StartupPhase::Fill);
   const uint32_t settleMs = startupPhaseDurationMs(cfg, StartupPhase::Settle);
@@ -718,17 +751,17 @@ inline void renderPreviewStartupCycle(Adafruit_NeoPixel& left, Adafruit_NeoPixel
   const uint32_t cycle = totalMs > 0u ? (elapsedMs % totalMs) : 0u;
 
   if (cycle < cometMs) {
-    renderStartupFrame(left, right, cfg, StartupPhase::CometOut,
-                       static_cast<float>(cycle) / static_cast<float>(cometMs));
+    renderPhasedStartupFrame(left, right, cfg, StartupPhase::CometOut,
+                             static_cast<float>(cycle) / static_cast<float>(cometMs));
   } else if (cycle < phase2) {
-    renderStartupFrame(left, right, cfg, StartupPhase::CometIn,
-                       static_cast<float>(cycle - cometMs) / static_cast<float>(cometMs));
+    renderPhasedStartupFrame(left, right, cfg, StartupPhase::CometIn,
+                             static_cast<float>(cycle - cometMs) / static_cast<float>(cometMs));
   } else if (cycle < phase3) {
-    renderStartupFrame(left, right, cfg, StartupPhase::Fill,
-                       static_cast<float>(cycle - phase2) / static_cast<float>(fillMs));
+    renderPhasedStartupFrame(left, right, cfg, StartupPhase::Fill,
+                             static_cast<float>(cycle - phase2) / static_cast<float>(fillMs));
   } else {
-    renderStartupFrame(left, right, cfg, StartupPhase::Settle,
-                       static_cast<float>(cycle - phase3) / static_cast<float>(settleMs));
+    renderPhasedStartupFrame(left, right, cfg, StartupPhase::Settle,
+                             static_cast<float>(cycle - phase3) / static_cast<float>(settleMs));
   }
 }
 
@@ -779,15 +812,32 @@ inline void renderPreviewFrame(const TwinSignalRuntimeConfig& cfg, uint8_t scena
 
 // Advances the startup state machine without blocking inputs or suppressing
 // active braking. Returns true when startup is finished (or skipped).
-inline bool advanceStartupState(uint32_t now, bool brakeActive) {
+//
+// Cancellation LATCHES: the first brake press (when skipStartupOnBrake is set),
+// the first indicator or a hazard permanently ends the greeting. It never
+// resumes during the OFF phase of a blinking indicator, because that is the
+// moment the strips must already belong to the indicator renderer.
+inline bool advanceStartupState(uint32_t now, bool brakeActive, bool leftActive, bool rightActive) {
   if (!g_cfg.runStartupAnimation) {
+    g_startupCancelled = true;
     startupPhase = StartupPhase::Done;
     return true;
   }
   if (startupPhase == StartupPhase::Done) return true;
 
-  if (g_cfg.skipStartupOnBrake && brakeActive) {
+  const bool brakeCancels = g_cfg.skipStartupOnBrake && brakeActive;
+  if (g_startupCancelled || brakeCancels || leftActive || rightActive) {
+    g_startupCancelled = true;
     startupPhase = StartupPhase::Done;
+    TwinSignalStartupFx::renderer().reset();
+    return true;
+  }
+
+  if (g_cfg.startupEffect > TS_STARTUP_EFFECT_PULSE_WAVE) {
+    const uint32_t duration = startupEffectDurationMs(g_cfg);
+    if ((now - startupPhaseStart) < duration) return false;
+    startupPhase = StartupPhase::Done;
+    TwinSignalStartupFx::renderer().reset();
     return true;
   }
 

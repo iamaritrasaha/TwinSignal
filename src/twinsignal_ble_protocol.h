@@ -6,11 +6,19 @@
 #include <stddef.h>
 
 #define TWINSIGNAL_FW_VERSION_MAJOR 1
-#define TWINSIGNAL_FW_VERSION_MINOR 6
-#define TWINSIGNAL_FW_VERSION_PATCH 5
+#define TWINSIGNAL_FW_VERSION_MINOR 7
+// 1.7.1: fixes the CAPABILITIES featureMask, which 1.7.0 still published as the
+// v3.7 mask (0x0003FFFF) although the firmware already spoke protocol 3.8, so
+// TS_FEATURE_STARTUP_EFFECTS_30 (0x00040000) was never advertised and the
+// companion app kept startup effects 10..29 disabled. Protocol minor stays 8:
+// no opcode, packet, UUID, auth, OTA or NVS change.
+#define TWINSIGNAL_FW_VERSION_PATCH 1
 
 #define TWINSIGNAL_BLE_PROTOCOL_MAJOR 3
-#define TWINSIGNAL_BLE_PROTOCOL_MINOR 7
+// v3.8 (minor 8): additive startup-effect catalogue 0..29 plus per-effect
+// startup durations and the TS_FEATURE_STARTUP_EFFECTS_30 capability bit.
+// No opcode, packet struct, UUID, auth, OTA or NVS change.
+#define TWINSIGNAL_BLE_PROTOCOL_MINOR 8
 
 #define TWINSIGNAL_PRODUCT_ID       0x0002
 #define TWINSIGNAL_HARDWARE_FAMILY  0x02 // ESP32-C3
@@ -120,8 +128,35 @@ enum TwinSignalFeatureMask : uint32_t {
   TS_FEATURE_CUSTOM_ANIMATION = 0x00010000u,
   TS_FEATURE_MASK_V3_6        = TS_FEATURE_MASK_V3_5 | TS_FEATURE_CUSTOM_ANIMATION,
   TS_FEATURE_CUSTOM_ANIM_LIBRARY = 0x00020000u,
-  TS_FEATURE_MASK_V3_7        = TS_FEATURE_MASK_V3_6 | TS_FEATURE_CUSTOM_ANIM_LIBRARY
+  TS_FEATURE_MASK_V3_7        = TS_FEATURE_MASK_V3_6 | TS_FEATURE_CUSTOM_ANIM_LIBRARY,
+  // v3.8: startup styles 10..29 with per-effect durations. 0x00020000 is taken
+  // by CUSTOM_ANIM_LIBRARY (v3.7), so the first free bit is 0x00040000.
+  TS_FEATURE_STARTUP_EFFECTS_30 = 0x00040000u,
+  TS_FEATURE_MASK_V3_8        = TS_FEATURE_MASK_V3_7 | TS_FEATURE_STARTUP_EFFECTS_30
 };
+
+// ---------------------------------------------------------------------------
+// Published capability surface: the single source of truth.
+//
+// TWINSIGNAL_PUBLISHED_FEATURE_MASK is the exact featureMask value the firmware
+// publishes in the CAPABILITIES characteristic. The protocol header, the ESP32
+// runtime (twinsignalEncodeCapabilitiesPacket, used by publishSnapshotAndCaps)
+// and the host golden tests all read this one constant, so the negotiated
+// feature surface can no longer lag behind the protocol version the way it did
+// in 1.7.0 (protocol minor 8 reported, v3.7 mask advertised). The companion
+// app's contract test pins the same bytes via test/fixtures/capabilities_v3_8.hex.
+// ---------------------------------------------------------------------------
+inline constexpr uint32_t TWINSIGNAL_PUBLISHED_FEATURE_MASK = TS_FEATURE_MASK_V3_8;
+
+// The published mask and the protocol minor can never disagree again: any
+// protocol minor that promises the extended startup-effect catalogue must
+// advertise its capability bit, and the mask may never contain bits outside
+// the newest named mask.
+static_assert((TWINSIGNAL_BLE_PROTOCOL_MINOR < 8u) ||
+                  ((TWINSIGNAL_PUBLISHED_FEATURE_MASK & TS_FEATURE_STARTUP_EFFECTS_30) != 0u),
+              "protocol minor 8+ must advertise TS_FEATURE_STARTUP_EFFECTS_30");
+static_assert((TWINSIGNAL_PUBLISHED_FEATURE_MASK & ~TS_FEATURE_MASK_V3_8) == 0u,
+              "published feature mask must not contain bits unknown to the protocol header");
 
 enum TwinSignalCommandHeaderFlag : uint8_t {
   TS_CMD_FLAG_NONE        = 0x00,
@@ -144,17 +179,41 @@ enum TwinSignalStartupEffect : uint8_t {
   TS_STARTUP_EFFECT_COMET_FILL    = 0,
   TS_STARTUP_EFFECT_CENTER_EXPAND = 1,
   TS_STARTUP_EFFECT_PULSE_WAVE    = 2,
-  // Custom preset effects (3..9) are rendered by the firmware startup engine
-  // with the same procedural math as the PulseShift preview renderer
-  // (EnergySpinUpAnimation.kt), so phone preview and device output match.
+  // IDs 0..2 keep the original 4-phase 1550 ms startup geometry.
+  // IDs 3..9 keep their existing meaning but now run their full native 6000 ms
+  // timeline instead of being compressed into 1550 ms (v3.8).
   TS_STARTUP_EFFECT_ENERGY_SPINUP   = 3,
   TS_STARTUP_EFFECT_GATLING_STRETCH = 4,
   TS_STARTUP_EFFECT_WAR_MACHINE     = 5,
   TS_STARTUP_EFFECT_BLADE_STORM     = 6,
   TS_STARTUP_EFFECT_PREDATOR_HUNT   = 7,
   TS_STARTUP_EFFECT_GLITCH_STORM    = 8,
-  TS_STARTUP_EFFECT_THUNDER         = 9
+  TS_STARTUP_EFFECT_THUNDER         = 9,
+  // v3.8 additive catalogue (IDs 10..29). Ported verbatim from the Panigale
+  // sketch STARTS[] table with their original timelines and decay values.
+  TS_STARTUP_EFFECT_PREDATOR_SLAM   = 10,
+  TS_STARTUP_EFFECT_GLITCH          = 11,
+  TS_STARTUP_EFFECT_VOLLEY_FIRE     = 12,
+  TS_STARTUP_EFFECT_RAGE_BURST      = 13,
+  TS_STARTUP_EFFECT_HYPER_SCAN      = 14,
+  TS_STARTUP_EFFECT_IGNITION_CRANK  = 15,
+  TS_STARTUP_EFFECT_BLADE_CROSS     = 16,
+  TS_STARTUP_EFFECT_LIGHTNING       = 17,
+  TS_STARTUP_EFFECT_PISTON          = 18,
+  TS_STARTUP_EFFECT_SHUTTER_SLAM    = 19,
+  TS_STARTUP_EFFECT_CROSSFIRE       = 20,
+  TS_STARTUP_EFFECT_BURST_FIRE      = 21,
+  TS_STARTUP_EFFECT_TWIN_BARREL     = 22,
+  TS_STARTUP_EFFECT_RICOCHET        = 23,
+  TS_STARTUP_EFFECT_KATANA_STRIKE   = 24,
+  TS_STARTUP_EFFECT_LOCK_ON         = 25,
+  TS_STARTUP_EFFECT_SNIPER          = 26,
+  TS_STARTUP_EFFECT_CAUTION_STRIPES = 27,
+  TS_STARTUP_EFFECT_IMPACT          = 28,
+  TS_STARTUP_EFFECT_CORNER_DRAW     = 29
 };
+
+inline constexpr uint8_t TS_STARTUP_EFFECT_MAX = TS_STARTUP_EFFECT_CORNER_DRAW;
 
 enum TwinSignalPassEffect : uint8_t {
   TS_PASS_EFFECT_DOUBLE_FLASH = 0,
@@ -500,7 +559,7 @@ inline bool validateTwinSignalAnimation(const TwinSignalRuntimeConfig& cfg) {
   }
   if (cfg.indicatorEffect > TS_IND_EFFECT_PULSE) return false;
   if (cfg.brakeEffect > TS_BRAKE_EFFECT_PULSE_HOLD) return false;
-  if (cfg.startupEffect > TS_STARTUP_EFFECT_THUNDER) return false;
+  if (cfg.startupEffect > TS_STARTUP_EFFECT_MAX) return false;
   if (cfg.passEffect > TS_PASS_EFFECT_SOLID_FLASH) return false;
   return true;
 }
@@ -532,7 +591,7 @@ inline bool migrateLegacyTwinSignalConfig(TwinSignalRuntimeConfig& cfg) {
   }
   if (cfg.indicatorEffect > TS_IND_EFFECT_PULSE) cfg.indicatorEffect = TS_IND_EFFECT_SWEEP;
   if (cfg.brakeEffect > TS_BRAKE_EFFECT_PULSE_HOLD) cfg.brakeEffect = TS_BRAKE_EFFECT_STROBE_SOLID;
-  if (cfg.startupEffect > TS_STARTUP_EFFECT_THUNDER) cfg.startupEffect = TS_STARTUP_EFFECT_COMET_FILL;
+  if (cfg.startupEffect > TS_STARTUP_EFFECT_MAX) cfg.startupEffect = TS_STARTUP_EFFECT_COMET_FILL;
   if (cfg.passEffect > TS_PASS_EFFECT_SOLID_FLASH) cfg.passEffect = TS_PASS_EFFECT_DOUBLE_FLASH;
   if (!isValidTailRgb(cfg.tailColor)) cfg.tailColor = TWINSIGNAL_DEFAULT_TAIL_RGB;
   if (!isValidBrakeRgb(cfg.brakeColor)) cfg.brakeColor = TWINSIGNAL_DEFAULT_BRAKE_RGB;
@@ -1040,4 +1099,54 @@ inline TwinSignalDiagnosticsPacket twinsignalEncodeDiagnosticsPacket(
                   TS_DIAG_BRAKE_INPUT_KNOWN |
                   (brakeInputEnabled ? TS_DIAG_BRAKE_INPUT_ENABLED : 0x00);
   return diag;
+}
+
+// ---------------------------------------------------------------------------
+// Pure packet encoders shared by the ESP32 runtime and the host golden tests.
+//
+// Both functions are byte-for-byte equivalent to the field-by-field struct
+// filling the runtime used before 1.7.1; the ONLY behavioural change is that
+// the capabilities featureMask now comes from TWINSIGNAL_PUBLISHED_FEATURE_MASK
+// (0x0007FFFF) instead of the stale TS_FEATURE_MASK_V3_7 (0x0003FFFF). Keeping
+// the construction in this header lets the host suite encode the exact wire
+// bytes a BLE client reads and pin them as golden fixtures.
+// ---------------------------------------------------------------------------
+
+struct TwinSignalCapabilitiesInputs {
+  uint32_t configRevision;     // active runtime configuration revision
+  uint8_t  otaActiveSlot;      // 0 = app0, 1 = app1, 0xFF = unknown
+  uint8_t  otaFlags;           // bit0 supported, bit1 dual slot, bit2 rollback possible
+  uint8_t  securityFlags;      // TwinSignalSecurityFlag composition
+  uint8_t  pairedDeviceCount;  // occupied authorized-device slots
+};
+
+inline TwinSignalCapabilitiesPacket twinsignalEncodeCapabilitiesPacket(const TwinSignalCapabilitiesInputs& in) {
+  TwinSignalCapabilitiesPacket caps{};
+  caps.version = TWINSIGNAL_BLE_PROTOCOL_MAJOR;
+  caps.hardwareFamily = TWINSIGNAL_HARDWARE_FAMILY;
+  caps.featureMask = TWINSIGNAL_PUBLISHED_FEATURE_MASK;
+  caps.configRevision = in.configRevision;
+  caps.firmwareMajor = TWINSIGNAL_FW_VERSION_MAJOR;
+  caps.firmwareMinor = TWINSIGNAL_FW_VERSION_MINOR;
+  caps.firmwarePatch = TWINSIGNAL_FW_VERSION_PATCH;
+  caps.otaActiveSlot = in.otaActiveSlot;
+  caps.otaFlags = in.otaFlags;
+  caps.maxPixelsPerStrip = TWINSIGNAL_MAX_PIXELS;
+  caps.securityFlags = in.securityFlags;
+  caps.pairedDeviceCount = in.pairedDeviceCount;
+  caps.maxPairedDevices = TWINSIGNAL_MAX_AUTHORIZED_DEVICES;
+  return caps;
+}
+
+inline TwinSignalDeviceIdentityPacket twinsignalEncodeDeviceIdentityPacket() {
+  TwinSignalDeviceIdentityPacket id{};
+  id.identitySchemaVersion = 1;
+  id.productId = TWINSIGNAL_PRODUCT_ID;
+  id.hardwareFamily = TWINSIGNAL_HARDWARE_FAMILY;
+  id.protocolMajor = TWINSIGNAL_BLE_PROTOCOL_MAJOR;
+  id.protocolMinor = TWINSIGNAL_BLE_PROTOCOL_MINOR;
+  id.firmwareMajor = TWINSIGNAL_FW_VERSION_MAJOR;
+  id.firmwareMinor = TWINSIGNAL_FW_VERSION_MINOR;
+  id.firmwarePatch = TWINSIGNAL_FW_VERSION_PATCH;
+  return id;
 }

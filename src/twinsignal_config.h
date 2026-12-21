@@ -67,7 +67,11 @@ constexpr StripConfig RIGHT_STRIP_CONFIG = { Pins::RIGHT_STRIP, TWIN_RIGHT_PIXEL
 #define TWIN_SWEEP_DURATION_MS 260  // amber sweep travel time
 #endif
 #ifndef TWIN_INDICATOR_FADE_MS
-#define TWIN_INDICATOR_FADE_MS 80  // amber fade-out at the end of ON
+// Amber fade-out at the end of ON. Phase 1 raised this from 80 ms so the fade
+// spans ~9 render frames instead of ~5, which is what lets the per-frame easing
+// in twinsignal_math.h spread the 8-bit steps out. The ON window and the
+// flasher period are unchanged; only the fade length inside ON grows.
+#define TWIN_INDICATOR_FADE_MS 150
 #endif
 #ifndef TWIN_BRAKE_STROBE_MS
 #define TWIN_BRAKE_STROBE_MS 360  // 3 crisp pulses, then solid red
@@ -102,6 +106,13 @@ constexpr uint32_t STARTUP_FILL_MS = TWIN_STARTUP_FILL_MS;
 constexpr uint32_t STARTUP_SETTLE_MS = TWIN_STARTUP_SETTLE_MS;
 constexpr uint32_t FRAME_INTERVAL_MS = TWIN_FRAME_INTERVAL_MS;
 constexpr uint32_t DEBOUNCE_MS = TWIN_DEBOUNCE_MS;
+
+// Phase 1: a strobe half-period shorter than two render frames cannot be
+// reproduced by a 16 ms renderer - it aliases into an irregular blink. The
+// animation speed setting is allowed to shorten the strobe step, so the clamp
+// is applied at the render site (twinsignal_lighting.h currentBrakeColor).
+// Default speed (100 %) leaves the 60 ms step untouched.
+constexpr uint32_t MIN_STROBE_STEP_MS = 2u * FRAME_INTERVAL_MS;
 
 // Behaviour switches.
 // Disable GPIO3 brake sampling by default until a conditioned brake signal is
@@ -146,6 +157,42 @@ constexpr uint8_t BRIGHTNESS = TWIN_BRIGHTNESS;
 #define TWINSIGNAL_DEBUG_LIGHTING 0
 #endif
 
+// Debug-only startup instrumentation (frame-time probe and effect cycler).
+// Both are excluded from production images: a production build that enables
+// either fails to compile, so no probe or cycler code can reach a shipped bin.
+#ifndef TWINSIGNAL_DEBUG_STARTUP_PROBE
+#define TWINSIGNAL_DEBUG_STARTUP_PROBE 0
+#endif
+#ifndef TWINSIGNAL_DEBUG_STARTUP_CYCLE
+#define TWINSIGNAL_DEBUG_STARTUP_CYCLE 0
+#endif
+// Bench autostart: switches the probe and the effect cycler on at boot. Off by
+// default so a debug build behaves like a normal one until asked to cycle.
+#ifndef TWINSIGNAL_DEBUG_STARTUP_TOOLS_AUTOSTART
+#define TWINSIGNAL_DEBUG_STARTUP_TOOLS_AUTOSTART 0
+#endif
+#if defined(TWIN_PRODUCTION_BUILD) && TWIN_PRODUCTION_BUILD
+static_assert(TWINSIGNAL_DEBUG_STARTUP_PROBE == 0,
+              "TWINSIGNAL_DEBUG_STARTUP_PROBE is a debug tool and must be 0 in a production build");
+static_assert(TWINSIGNAL_DEBUG_STARTUP_CYCLE == 0,
+              "TWINSIGNAL_DEBUG_STARTUP_CYCLE is a debug tool and must be 0 in a production build");
+static_assert(TWINSIGNAL_DEBUG_STARTUP_TOOLS_AUTOSTART == 0,
+              "TWINSIGNAL_DEBUG_STARTUP_TOOLS_AUTOSTART must be 0 in a production build");
+#endif
+
+// Startup safety guards (production behaviour, see twinsignal_startup_guard.h).
+// A startup render frame longer than FRAME_US is "slow". The greeting is
+// cancelled after CONSECUTIVE slow frames in a row, so one frame delayed by BLE
+// traffic or a flash write cannot cancel an effect.
+#ifndef TWIN_STARTUP_GUARD_FRAME_US
+#define TWIN_STARTUP_GUARD_FRAME_US 8000u
+#endif
+#ifndef TWIN_STARTUP_GUARD_CONSECUTIVE
+#define TWIN_STARTUP_GUARD_CONSECUTIVE 3u
+#endif
+constexpr uint32_t STARTUP_GUARD_FRAME_US = TWIN_STARTUP_GUARD_FRAME_US;
+constexpr uint8_t STARTUP_GUARD_SLOW_FRAMES = TWIN_STARTUP_GUARD_CONSECUTIVE;
+
 // Separate 8-bit brightness levels for running tail vs. active brake so idle
 // WS2812B output stays visibly dim while brake hits full intensity.
 #ifndef TWIN_TAIL_BRIGHTNESS_LEVEL
@@ -185,6 +232,8 @@ static_assert(INDICATOR_FADE_MS < INDICATOR_ON_MS,
 static_assert(SWEEP_DURATION_MS + INDICATOR_FADE_MS <= INDICATOR_ON_MS,
               "sweep + fade must fit inside the indicator ON window "
               "(the sweep would otherwise be cut short mid-travel)");
+static_assert(MIN_STROBE_STEP_MS >= FRAME_INTERVAL_MS,
+              "MIN_STROBE_STEP_MS must cover at least one render frame");
 static_assert(COMET_TAIL_FRACTION > 0.0f, "COMET_TAIL_FRACTION must be positive (divide by zero)");
 static_assert(isValidTwinSignalLedCount(LEFT_STRIP_CONFIG.pixelCount) &&
               isValidTwinSignalLedCount(RIGHT_STRIP_CONFIG.pixelCount),

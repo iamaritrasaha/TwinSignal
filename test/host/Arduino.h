@@ -20,6 +20,20 @@
 extern uint32_t g_millis;
 
 inline uint32_t millis() { return g_millis; }
+// Microsecond clock. g_microsStepUs lets a test make one render pass look slow:
+// every micros() call advances the clock by that many microseconds, so the
+// startup frame-time guard can be driven end to end from loop().
+extern uint32_t g_micros;
+extern uint32_t g_microsStepUs;
+inline uint32_t micros() {
+  g_micros += g_microsStepUs;
+  return g_micros;
+}
+
+// Arduino's flash-string helper. The host shim keeps strings in normal memory.
+#ifndef F
+#define F(x) (x)
+#endif
 
 // --- blocking-call detector ------------------------------------------------
 // The firmware must never call delay()/delayMicroseconds() on its running
@@ -39,6 +53,11 @@ inline int digitalRead(uint8_t pin) { return pin < 32 ? g_pinLevel[pin] : LOW; }
 struct SerialShim {
   void begin(unsigned long) { open = true; }
   void print(const char* s) { buf += s; }
+  // String-literal overloads keep F("...") unambiguous under MSVC.
+  template <size_t N>
+  void print(const char (&s)[N]) { buf += s; }
+  template <size_t N>
+  void println(const char (&s)[N]) { buf += s; buf += '\n'; }
   void print(const std::string& s) { buf += s; }
   void print(unsigned long v) { buf += std::to_string(v); }
   void print(uint32_t v) { buf += std::to_string(v); }

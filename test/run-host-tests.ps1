@@ -90,6 +90,14 @@ if ((Build-Run 'production_cfg' @('TWIN_PRODUCTION_BUILD=1', 'TWIN_ENABLE_BRAKE_
   Write-Host 'RESULT: production config variant FAILED'; $ok = $false
 }
 
+# --- 3b. Debug-only startup tools (probe + bench cycler) ------------------------
+# These tools must never reach a production image (the static_assert in
+# twinsignal_config.h rejects them there), so their behaviour is exercised in a
+# dedicated debug variant instead.
+if ((Build-Run 'startup_debug_tools' @('TWINSIGNAL_DEBUG_STARTUP_PROBE=1', 'TWINSIGNAL_DEBUG_STARTUP_CYCLE=1', 'TWIN_ENABLE_BRAKE_INPUT=true')) -ne 0) {
+  Write-Host 'RESULT: startup debug tools variant FAILED'; $ok = $false
+}
+
 # --- Panigale V4-inspired TSAN package validation ------------------------------
 Write-Host '==> build + run: Panigale TSAN package decoder test'
 $panigaleExe = Join-Path $hostDir 'twinsignal_panigale_package_tests.exe'

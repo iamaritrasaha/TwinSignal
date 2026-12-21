@@ -13,7 +13,7 @@
 #
 # Usage:
 #   powershell -ExecutionPolicy Bypass -File tools\build_production.ps1
-#   powershell -ExecutionPolicy Bypass -File tools\build_production.ps1 -KeyPath D:\Development\TwinSignal-Keystore\twinsignal_ota_private.pem
+#   powershell -ExecutionPolicy Bypass -File tools\build_production.ps1 -KeyPath D:\Development\TwinSignal-Keystore\twinsignal-ota-private.pem
 
 param(
   [string]$OutputDir = '',

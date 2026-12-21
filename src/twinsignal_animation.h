@@ -25,6 +25,13 @@ inline constexpr uint8_t MODE_LOOP = 1u;
 inline constexpr uint8_t MAX_CHUNK_BYTES = 213u;
 inline constexpr uint16_t REQUIRED_CAPABILITIES = 0x000Fu;
 
+// Phase 1: full-scale authoring progress. The interpreter reports progress in
+// this 16-bit domain instead of the former 0..1000 permille, so a long fade is
+// no longer quantised to duration/1000 ms and a sweep head can sit between two
+// pixels. Nothing on the wire changes: instruction durations still come from the
+// package as milliseconds.
+inline constexpr uint16_t PROGRESS_FULL = 0xFFFFu;
+
 enum Opcode : uint8_t {
   OP_SET_COLOR = 1u,
   OP_SET_BRIGHTNESS = 2u,
@@ -74,7 +81,10 @@ enum class RenderMode : uint8_t {
 struct ChannelFrame {
   uint32_t color = 0;
   uint32_t fromColor = 0;
-  uint16_t progressPermille = 0;
+  // Phase 1: 16-bit authoring progress (0..PROGRESS_FULL) replaces the former
+  // 0..1000 permille field. This is internal interpreter resolution only - the
+  // wire package format, opcodes and field layout are unchanged.
+  uint16_t progress16 = 0;
   uint8_t brightness = 255u;
   uint8_t pulseFloor = 0u;
   uint8_t pulseLevel = 255u;
@@ -376,8 +386,7 @@ class SequenceEngine {
       if (ins.durationMs != 0u) {
         const uint32_t elapsed = nowMs - instructionStartedMs_;
         const uint32_t bounded = elapsed < ins.durationMs ? elapsed : ins.durationMs;
-        const uint16_t progress = static_cast<uint16_t>(
-            (bounded * 1000u) / ins.durationMs);
+        const uint16_t progress = progressFor(bounded, ins.durationMs);
         for (uint8_t side = 0u; side < 2u; ++side) {
           if ((ins.channels & (1u << side)) != 0u) sceneFrame(side, ins, progress, out);
         }
@@ -442,6 +451,17 @@ class SequenceEngine {
     return ins.red == 0u && ins.green == 0u && ins.blue == 0u;
   }
 
+  // 16-bit progress with an overflow-safe product: elapsed is bounded by
+  // MAX_INSTRUCTION_MS (60000 ms), and 60000 * 65535 = 3.93e9 < 4.29e9, so the
+  // multiply stays inside uint32.
+  static uint16_t progressFor(uint32_t elapsedMs, uint16_t durationMs) {
+    if (durationMs == 0u) return PROGRESS_FULL;
+    const uint32_t bounded = elapsedMs < durationMs ? elapsedMs : durationMs;
+    const uint32_t scaled =
+        (bounded * static_cast<uint32_t>(PROGRESS_FULL)) / static_cast<uint32_t>(durationMs);
+    return static_cast<uint16_t>(scaled > PROGRESS_FULL ? PROGRESS_FULL : scaled);
+  }
+
   static bool isTimed(uint8_t opcode) {
     return opcode == OP_SWEEP || opcode == OP_FILL || opcode == OP_REVERSE ||
            opcode == OP_PULSE || opcode == OP_FADE || opcode == OP_HOLD || opcode == OP_WAIT;
@@ -454,12 +474,17 @@ class SequenceEngine {
   }
 
   static uint8_t pulseLevelAt(const Instruction& ins, uint16_t progress) {
-    const uint32_t phase = (static_cast<uint32_t>(progress) * ins.argument) % 1000u;
-    const uint16_t triangle = phase < 500u
-                                ? static_cast<uint16_t>(phase * 2u)
-                                : static_cast<uint16_t>((1000u - phase) * 2u);
+    // 16-bit pulse phase: `argument` cycles over the instruction, wrapping on a
+    // power-of-two boundary so the mask is exact. The triangle is full scale in
+    // the 16-bit domain and the level is rounded, keeping the floor and ceiling
+    // (ins.value .. 255) exactly reachable.
+    const uint32_t phase = (static_cast<uint32_t>(progress) * ins.argument) & 0xFFFFu;
+    const uint32_t triangle = phase < 32768u
+                                ? phase * 2u
+                                : (65536u - phase) * 2u;
+    const uint32_t span = static_cast<uint32_t>(255u - ins.value);
     return static_cast<uint8_t>(
-        ins.value + ((static_cast<uint16_t>(255u - ins.value) * triangle) / 1000u));
+        ins.value + ((span * triangle + 32767u) / 65535u));
   }
 
   void resetPlayback(uint32_t nowMs) {
@@ -524,21 +549,21 @@ class SequenceEngine {
         case OP_SWEEP:
           channel.color = color(ins);
           channel.renderMode = static_cast<uint8_t>(RenderMode::Sweep);
-          channel.progressPermille = 0u;
+          channel.progress16 = 0u;
           channel.reverse = ins.argument != 0u;
           channel.enabled = true;
           break;
         case OP_FILL:
           channel.color = color(ins);
           channel.renderMode = static_cast<uint8_t>(RenderMode::Fill);
-          channel.progressPermille = 0u;
+          channel.progress16 = 0u;
           channel.reverse = ins.argument != 0u;
           channel.enabled = true;
           break;
         case OP_REVERSE:
           channel.color = color(ins);
           channel.renderMode = static_cast<uint8_t>(RenderMode::ReverseFill);
-          channel.progressPermille = 0u;
+          channel.progress16 = 0u;
           channel.reverse = true;
           channel.enabled = true;
           break;
@@ -547,14 +572,14 @@ class SequenceEngine {
           channel.renderMode = static_cast<uint8_t>(RenderMode::Pulse);
           channel.pulseFloor = ins.value;
           channel.pulseLevel = 255u;
-          channel.progressPermille = 0u;
+          channel.progress16 = 0u;
           channel.enabled = true;
           break;
         case OP_FADE:
           channel.fromColor = channel.color;
           channel.color = color(ins);
           channel.renderMode = static_cast<uint8_t>(RenderMode::Fade);
-          channel.progressPermille = 0u;
+          channel.progress16 = 0u;
           channel.enabled = true;
           break;
         default:
@@ -564,13 +589,12 @@ class SequenceEngine {
   }
 
   void updateTimedInstruction(const Instruction& ins, uint32_t elapsed) {
-    const uint16_t progress = static_cast<uint16_t>(
-        (elapsed * 1000u) / ins.durationMs);
+    const uint16_t progress = progressFor(elapsed, ins.durationMs);
     for (uint8_t side = 0u; side < 2u; ++side) {
       if ((ins.channels & (1u << side)) == 0u) continue;
       if (ins.opcode == OP_SWEEP || ins.opcode == OP_FILL || ins.opcode == OP_REVERSE ||
           ins.opcode == OP_PULSE || ins.opcode == OP_FADE) {
-        scene_[side].progressPermille = progress;
+        scene_[side].progress16 = progress;
       }
       if (ins.opcode == OP_PULSE) scene_[side].pulseLevel = pulseLevelAt(ins, progress);
     }
@@ -581,10 +605,10 @@ class SequenceEngine {
     if (ins.opcode == OP_PULSE) {
       channel.pulseFloor = ins.value;
       channel.pulseLevel = pulseLevelAt(ins, progress);
-      channel.progressPermille = progress;
+      channel.progress16 = progress;
     } else if (ins.opcode == OP_FADE || ins.opcode == OP_SWEEP ||
                ins.opcode == OP_FILL || ins.opcode == OP_REVERSE) {
-      channel.progressPermille = progress;
+      channel.progress16 = progress;
     }
   }
 

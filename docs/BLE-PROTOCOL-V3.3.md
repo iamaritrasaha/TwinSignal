@@ -1,7 +1,7 @@
-# TwinSignal BLE Protocol v3.3 / v3.4 / v3.5 / v3.6 / v3.7 Specification
+# TwinSignal BLE Protocol v3.3 / v3.4 / v3.5 / v3.6 / v3.7 / v3.8 Specification
 
-**Firmware Version:** `1.6.2` (`TWINSIGNAL_FW_VERSION_MAJOR=1`, `MINOR=6`, `PATCH=1`)
-**Protocol Version:** `3.7` (`TWINSIGNAL_BLE_PROTOCOL_MAJOR=3`, `TWINSIGNAL_BLE_PROTOCOL_MINOR=7`)
+**Firmware Version:** `1.7.0` (`TWINSIGNAL_FW_VERSION_MAJOR=1`, `MINOR=7`, `PATCH=0`)
+**Protocol Version:** `3.8` (`TWINSIGNAL_BLE_PROTOCOL_MAJOR=3`, `TWINSIGNAL_BLE_PROTOCOL_MINOR=8`)
 **Scope:** v3.3 lighting configuration and optional authentication, v3.4 transient hardware preview, v3.5 owner-authorized autonomous sequence engine v2, and v3.6 PulseShift TSAN custom multi-phase animation upload/playback. Protocol major remains 3; v3.1-v3.5 clients retain their existing command behavior.
 
 ---
@@ -17,8 +17,8 @@ Service UUID: `fe13d210-3d4f-4b9d-a21c-92782ecb4000` (characteristic UUIDs share
 | `CONFIG_CMD` | `fe13d215-...` | WRITE | var (<=244 B) | v3 authenticated HMAC frames (and Normal-mode open frames `flags=0x01` for allowlisted basic ops); also carries OTA (`0x60`–`0x64`). |
 | `CONFIG_RESULT` | `fe13d216-...` | READ \| NOTIFY | 20 B | Command ack/status (`TwinSignalConfigResultPacketV2`). |
 | `CONFIG_SNAPSHOT` | `fe13d217-...` | READ | 28 B | Effective runtime configuration (`TwinSignalConfigSnapshotPacket`). |
-| `CAPABILITIES` | `fe13d218-...` | READ | 20 B | Hardware family, `featureMask`, revision, firmware `1.6.2`, OTA flags, `securityFlags`, device counts (`TwinSignalCapabilitiesPacket`). |
-| `DEVICE_IDENTITY` | `fe13d219-...` | READ | 16 B | Reports `productId=0x0002`, `hardwareFamily=0x02`, `protocolMajor=3`, `protocolMinor=7`, `firmware=1.6.2`. |
+| `CAPABILITIES` | `fe13d218-...` | READ | 20 B | Hardware family, `featureMask` (published value `TS_FEATURE_MASK_V3_8 = 0x0007FFFF` since firmware 1.7.1), revision, firmware `1.7.1`, OTA flags, `securityFlags`, device counts (`TwinSignalCapabilitiesPacket`). |
+| `DEVICE_IDENTITY` | `fe13d219-...` | READ | 16 B | Reports `productId=0x0002`, `hardwareFamily=0x02`, `protocolMajor=3`, `protocolMinor=8`, `firmware=1.7.1`. |
 | `AUTH_CHALLENGE` | `fe13d21a-...` | READ | 127 B | Per-read single-use server nonce + ephemeral P-256 `serverPub[65]` + salts (`TwinSignalAuthChallengePacket`). |
 | `AUTH_PROOF` | `fe13d21b-...` | WRITE | var | `TOKEN_AUTH` (69 B), `CLAIM_OWNER` (181 B), `PIN_PAIR` (159 B), `CHANGE_PIN` (126 B), `RECOVER_OWNER` (213 B). |
 | `AUTH_STATUS` | `fe13d21c-...` | READ \| NOTIFY | 76 B | Handshake status, `sessionRole`, throttle counters, wrapped `deviceKey` (`TwinSignalAuthStatusPacket`). |
@@ -49,6 +49,8 @@ Clients **must** discover newer characteristics optionally and check `Capabiliti
 - `TS_FEATURE_MASK_V3_6 = 0x0001FFFFu`.
 - `0x00020000` (`TS_FEATURE_CUSTOM_ANIM_LIBRARY`, v3.7): persistent custom animation library (`0x7A`–`0x81`) and flash readback verification.
 - `TS_FEATURE_MASK_V3_7 = 0x0003FFFFu`.
+- `0x00040000` (`TS_FEATURE_STARTUP_EFFECTS_30`, v3.8): startup effect IDs 10-29 with per-effect durations (see section 9). `0x00020000` is already `TS_FEATURE_CUSTOM_ANIM_LIBRARY`, so the first free bit is `0x00040000`.
+- `TS_FEATURE_MASK_V3_8 = 0x0007FFFFu`.
 
 ### `securityFlags` (`TwinSignalSecurityFlag`)
 - `0x01` (`TS_SECURITY_AUTH_REQUIRED`): Set in **Protected** mode (`authMode == 1`); cleared in **Normal** mode (`authMode == 0`).
@@ -70,7 +72,7 @@ Clients **must** discover newer characteristics optionally and check `Capabiliti
 | `1` | `u8` | `animationSpeedPct` | `50..200` (default `100`) |
 | `2` | `u8` | `indicatorEffect` | `0=Sweep`, `1=Solid`, `2=Pulse` (default `0`) |
 | `3` | `u8` | `brakeEffect` | `0=StrobeThenSolid`, `1=Solid`, `2=PulseHold` (default `0`) |
-| `4` | `u8` | `startupEffect` | `0=CometFill`, `1=CenterExpand`, `2=PulseWave` (default `0`) |
+| `4` | `u8` | `startupEffect` | `0=CometFill`, `1=CenterExpand`, `2=PulseWave`, `3=EnergySpinUp`, `4..29` = the v3.8 startup styles (default `0`). Values above `29` are rejected; unknown higher IDs from a future firmware are refused, never written. |
 | `5` | `u8` | `passEffect` | `0=DoubleFlash`, `1=SweepFlash`, `2=SolidFlash` (default `0`) |
 | `6..8` | `u8[3]` | `tailRgb` | Default `(128, 0, 0)`; safety: `r >= 40 && g <= r/3 && b <= r/3` |
 | `9..11` | `u8[3]` | `brakeRgb` | Default `(255, 0, 0)`; safety: `r >= 128 && g <= r/3 && b <= r/3` |
@@ -312,3 +314,57 @@ All library opcodes require an authenticated Owner session:
 The controller library uses the reserved SPIFFS partition, alternating A/B sectors, monotonic sequences, record CRC32, TSAN CRC32, and readback verification. It does not modify NVS or OTA partitions. The maximum logical slot count is derived from partition sector capacity and capped at 16 slots. The default 1.375 MiB SPIFFS partition provides 344 sectors: 2 control sectors plus up to 171 slot pairs, so the firmware reports no more than 16 usable library slots.
 
 **Stable animation identity.** The 16-byte `stableId` in `0x7D LIB_SAVE` and the `0x7C LIB_META` chunks is the identity of a logical animation across phone and controller. The controller upserts on save: a save whose `stableId` matches an existing slot replaces that slot's stored content, name and playback flags. A re-save reports `skippedIdentical` only when the existing record is byte-identical (same ID, name, flags, package length and CRC32 confirmed by a full flash readback comparison); differing content under the same ID is rewritten, not skipped. Companion apps must derive the ID deterministically from the animation's preset identity (PulseShift Android uses `TwinSignalAnimationStableIds.forPreset(presetId)`, a SHA-256 based 32-hex-digit derivation), so a repeated save updates the existing phone backup and controller entry instead of minting duplicates. Note that because identity is per preset, a user-applied rename or playback change to the controller entry is replaced by the next save of the same preset. The shared identity is the contract that allows a phone backup entry to be re-uploaded to a replacement controller without creating a duplicate entry. PulseShift implements this as a one-tap restore for phone-backup-only entries (entries whose stable ID has no live controller flash slot, for example after the controller entry was deleted or the controller was replaced): the exact stored TSAN package bytes are re-staged in controller RAM over the `0x76`-`0x79` upload opcodes, saved to flash with `0x7D LIB_SAVE` under the entry's stable ID, and reported as restored only after the controller confirms the flash save (including its `readbackVerified` flag) and the `0x7E LIB_VERIFY` flash readback/CRC verification; a failed or unconfirmed stage is surfaced as an error and never reported as restored. A restore also starts the restored animation immediately: it plays, loops, and is saved with the boot-persist flag so it plays after controller reboot. The phone backup entry is never modified by a restore, and the phone backup survives controller deletion and controller replacement. Minting fresh random IDs per save is a protocol misuse that silently consumes controller slots with duplicate entries.
+
+
+---
+
+## 9. Startup Effect Range and Durations (Protocol v3.8)
+
+Protocol v3.8 extends the `startupEffect` field of `LIGHTING_EXT` (offset `4`, unchanged byte) from `0..9` to `0..29` and adds `TS_FEATURE_STARTUP_EFFECTS_30` (`0x00040000u`). It is an additive change: no opcode, UUID, characteristic length, auth rule, OTA verification step, command header or MAC changes, and the meaning of IDs `0..9` is untouched.
+
+**Duration model.** IDs `0..2` keep the original 1550 ms four-phase window. ID `3` (`Energy Spin-Up`) runs its full 6000 ms design timeline. IDs `4..29` run the per-style duration below. `animationSpeedPct` (50-200 %) scales the total duration and the internal phase offsets, so no style can freeze at any speed. Durations are base values at 100 %:
+
+| ID | Name | ms | Source |
+|---|---|---|---|
+| 0 | Comet Fill | 1550 | TwinSignal v1.6 (unchanged) |
+| 1 | Center Expand | 1550 | TwinSignal v1.6 (unchanged) |
+| 2 | Pulse Wave | 1550 | TwinSignal v1.6 (unchanged) |
+| 3 | Energy Spin-Up | 6000 | TwinSignal (full timeline) |
+| 4 | Gatling Stretch | 6000 | Panigale |
+| 5 | War Machine | 6000 | Panigale |
+| 6 | Blade Storm | 6000 | Panigale |
+| 7 | Predator Hunt | 6000 | Panigale |
+| 8 | Glitch Storm | 6000 | Panigale |
+| 9 | Thunder | 6000 | Panigale |
+| 10 | Predator Slam | 2400 | Panigale |
+| 11 | Glitch | 2700 | Panigale |
+| 12 | Volley Fire | 2900 | Panigale |
+| 13 | Rage Burst | 2400 | Panigale |
+| 14 | Hyper Scan | 2700 | Panigale |
+| 15 | Ignition Crank | 2900 | Panigale |
+| 16 | Blade Cross | 2500 | Panigale |
+| 17 | Lightning | 2500 | Panigale |
+| 18 | Piston | 2700 | Panigale |
+| 19 | Shutter Slam | 2500 | Panigale |
+| 20 | Crossfire | 2900 | Panigale |
+| 21 | Burst Fire | 3100 | Panigale |
+| 22 | Twin Barrel | 3000 | Panigale |
+| 23 | Ricochet | 2600 | Panigale |
+| 24 | Katana Strike | 2400 | Panigale |
+| 25 | Lock-On | 2650 | Panigale |
+| 26 | Sniper | 2600 | Panigale |
+| 27 | Caution Stripes | 2700 | Panigale |
+| 28 | Impact | 2500 | Panigale |
+| 29 | Corner Draw | 4700 | Panigale |
+
+**Behaviour change clients must expect.** A style in `4..29` now plays for its own duration instead of the previous hard 1550 ms clamp. A brake press at any moment of that window still renders full brake in the same loop pass, and the cancellation latches.
+
+**Additive compatibility matrix.**
+
+| Firmware | App | Result |
+|---|---|---|
+| v3.7 and older | New app advertising v3.8 support | App sees no `0x00040000` bit, keeps the v3.7 list; IDs `10..29` are shown as unsupported and never written. IDs `0..9` behave exactly as before. |
+| v3.8 | v3.7 and older app | App writes only IDs `0..9`, which keep their v3.7 meaning and frames. |
+| v3.8 | v3.8 app | Full `0..29` range. |
+
+Out-of-range values (`> 29`) are rejected by `validateTwinSignalConfig` and are never persisted; a stored legacy value above the range is migrated back to `0` (`Comet Fill`).
