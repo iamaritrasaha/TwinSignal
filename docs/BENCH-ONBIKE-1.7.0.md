@@ -62,14 +62,27 @@ Film: the Lighting screen with the disabled rows and their reason text.
 
 1. Settings, firmware card, "Install from phone storage", pick
    `TwinSignal-1.7.0.signed.bin`. The card shows the file name, its size, its
-   SHA-256 and "signed, TSOT" before anything is sent.
-2. Compare the SHA-256 with the published value for the package. The card
-   cannot show "1.7.0" from the file: the image carries no TwinSignal version
-   string (its ESP32 build descriptor is identical for every build), and the app
-   says so instead of guessing. If the card refuses the file, stop: the file is
-   not verifiable and must not be installed.
-3. Start the update and let it finish. The controller reboots by itself.
-4. Wait for the app to reconnect, then open the firmware card and read the OTA
+   whole-file SHA-256 and "signed, TSOT" before anything is sent.
+2. Compare the whole-file SHA-256 with this value (first 12 characters are what
+   the card shows in full-width text):
+
+   | File | Bytes | SHA-256 (whole file) | Card shows |
+   |---|---|---|---|
+   | `TwinSignal-1.7.0.signed.bin` | 755,852 | `d6b9616cc73756feaa7589a64c3e4c006154895de73944d835f9c328de601ab6` | `d6b9616cc737` |
+   | `TwinSignal-1.6.4.signed.bin` | 736,364 | `a027e88035c24e484ad2d058f5b1deef3de2f852c0498ac81cafe0dfb1d21b87` | `a027e88035c2` |
+
+   On the phone, `Get-FileHash <file> -Algorithm SHA256` on a PC, or any file
+   hasher on the phone, must produce the same string. The card hashes the file
+   you picked, including the 76-byte TSOT trailer. The payload hash
+   (`a3ff15f0...` for 1.7.0) is what the OTA manifest carries and is deliberately
+   not the number shown.
+3. The card cannot show "1.7.0" from the file: the image carries no TwinSignal
+   version string (its ESP32 build descriptor reads `arduino-lib-builder
+   6671d0b` for every build), and the app says so instead of guessing. If the
+   card refuses the file, stop: the file is not verifiable and must not be
+   installed.
+4. Start the update and let it finish. The controller reboots by itself.
+5. Wait for the app to reconnect, then open the firmware card and read the OTA
    state.
 
 Expected:
@@ -153,6 +166,10 @@ board needs USB).
 
 Only if everything in c passed.
 
+Note: confirming only on an explicit press is a temporary product decision. It
+is recorded as an open decision in `docs/PRODUCTION_BUILD.md`, to be settled
+before any public release. Do not read this script as the final policy.
+
 1. Press Confirm deliberately. The app sends CONFIRM, then re-reads the OTA state.
 2. Expected: state reports valid, confirm button gone, no pending warning.
 3. Ignition off and on three times. After each: reconnect and check that the
@@ -179,10 +196,11 @@ signed package.
 
 1. Settings, firmware card, "Install from phone storage", pick
    `TwinSignal-1.6.4.signed.bin`.
-2. Check the file name, size, SHA-256 and "signed, TSOT" shown by the card
-   against the published 1.6.4 values. The local path deliberately does not
-   apply the "must be newer" rule, so an older package is allowed; integrity,
-   chip target and signature are still validated.
+2. Check the file name, size and whole-file SHA-256 shown by the card:
+   `a027e88035c24e484ad2d058f5b1deef3de2f852c0498ac81cafe0dfb1d21b87`
+   (card prefix `a027e88035c2`), 736,364 bytes, "signed, TSOT". The local path
+   deliberately does not apply the "must be newer" rule, so an older package is
+   allowed; integrity, chip target and signature are still validated.
 3. Start the update, wait for the reboot, reconnect.
 4. The new image is pending again. Confirm it, because 1.6.4 is the version you
    want to keep.

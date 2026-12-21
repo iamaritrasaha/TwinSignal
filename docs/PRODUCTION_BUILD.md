@@ -57,6 +57,29 @@ Three independent checks prevent a release binary from shipping with brake input
 2. **Embedded binary marker verification (`TwinSignal.ino` + `tools/build_production.ps1`):** `setup()` emits `TWINSIGNAL_BUILD_CFG:brk_en=1;brk_lvl=HIGH` (or `LOW` / `brk_en=0`), and `build_production.ps1` verifies the exact `TWINSIGNAL_BUILD_CFG:brk_en=1;brk_lvl=...` marker in `TwinSignal.ino.bin` and rejects `brk_en=0` or insecure dev flags (`TWINSIGNAL_ALLOW_UNSIGNED_OTA=1`, `TWINSIGNAL_ALLOW_OPEN_RESTART=1`).
 3. **OTA signing gate (`tools/sign_firmware.py`):** Signed TSOT packages (`sign` without `--unsigned`) inspect the ESP32 binary image and refuse to sign if `TWINSIGNAL_BUILD_CFG:brk_en=1` is absent or `brk_en=0` is present, unless `--allow-brake-disabled` is explicitly passed for a bench-only build.
 
+## Open Decision Before Any Public Release: When the App Confirms an Image
+
+TwinSignal firmware 1.7.0 keeps the documented rule that only an explicit
+`TS_OP_OTA_CONFIRM` marks the running image valid, and that any reset before
+that call rolls the bootloader back to the previous slot
+(`src/twinsignal_ble_ota.cpp`, `esp_ota_mark_app_valid_cancel_rollback`).
+
+The companion app no longer confirms automatically. Since the 1.7.0 app work,
+the app confirms only when the Owner presses Confirm in the firmware card and
+accepts the dialog: the previous automatic confirm on reconnect, and the
+automatic confirm after the post-install reboot, were both removed on purpose
+so the pending state can be inspected and rollback stays available until the
+Owner decides.
+
+That is a product decision, not a protocol one, and it has a cost: an Owner who
+installs an update and never opens the app never confirms it, so the next power
+cycle silently restores the old firmware. **Before the first public release,
+decide the confirm policy** and record the choice here, for example: keep the
+deliberate-only rule, add a bounded auto-confirm after a verified reconnect, or
+confirm on the first successful boot check reported by the controller. Whichever
+is chosen, `TS_OP_OTA_CONFIRM`, its Owner gating and the rollback behaviour must
+not change.
+
 ## Production Release Checklist
 
 For firmware `1.6.2` / BLE protocol `3.7` release preparation:
