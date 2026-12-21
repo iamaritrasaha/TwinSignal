@@ -180,6 +180,19 @@ static_assert(TWINSIGNAL_DEBUG_STARTUP_TOOLS_AUTOSTART == 0,
               "TWINSIGNAL_DEBUG_STARTUP_TOOLS_AUTOSTART must be 0 in a production build");
 #endif
 
+// Startup safety guards (production behaviour, see twinsignal_startup_guard.h).
+// A startup render frame longer than FRAME_US is "slow". The greeting is
+// cancelled after CONSECUTIVE slow frames in a row, so one frame delayed by BLE
+// traffic or a flash write cannot cancel an effect.
+#ifndef TWIN_STARTUP_GUARD_FRAME_US
+#define TWIN_STARTUP_GUARD_FRAME_US 8000u
+#endif
+#ifndef TWIN_STARTUP_GUARD_CONSECUTIVE
+#define TWIN_STARTUP_GUARD_CONSECUTIVE 3u
+#endif
+constexpr uint32_t STARTUP_GUARD_FRAME_US = TWIN_STARTUP_GUARD_FRAME_US;
+constexpr uint8_t STARTUP_GUARD_SLOW_FRAMES = TWIN_STARTUP_GUARD_CONSECUTIVE;
+
 // Separate 8-bit brightness levels for running tail vs. active brake so idle
 // WS2812B output stays visibly dim while brake hits full intensity.
 #ifndef TWIN_TAIL_BRIGHTNESS_LEVEL

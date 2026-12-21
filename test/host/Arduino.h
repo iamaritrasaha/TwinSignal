@@ -20,9 +20,15 @@
 extern uint32_t g_millis;
 
 inline uint32_t millis() { return g_millis; }
-// Deterministic microsecond clock derived from the virtual millisecond clock.
-// Only the debug-only startup probe needs it; production code never calls it.
-inline uint32_t micros() { return g_millis * 1000u; }
+// Microsecond clock. g_microsStepUs lets a test make one render pass look slow:
+// every micros() call advances the clock by that many microseconds, so the
+// startup frame-time guard can be driven end to end from loop().
+extern uint32_t g_micros;
+extern uint32_t g_microsStepUs;
+inline uint32_t micros() {
+  g_micros += g_microsStepUs;
+  return g_micros;
+}
 
 // Arduino's flash-string helper. The host shim keeps strings in normal memory.
 #ifndef F

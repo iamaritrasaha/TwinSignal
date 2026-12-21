@@ -42,6 +42,8 @@
 SerialShim Serial;
 uint32_t g_millis = 0;
 uint32_t g_delayCalls = 0;
+uint32_t g_micros = 0;
+uint32_t g_microsStepUs = 0;
 uint8_t g_pinMode[32] = {0};
 uint8_t g_pinLevel[32] = {0};
 std::vector<TxRecord> g_txLog;
@@ -53,6 +55,10 @@ void Adafruit_NeoPixel::show() {
 // --- firmware under test -----------------------------------------------------
 #include "../../TwinSignal.ino"
 #include "../../src/twinsignal_auth_session.h"
+
+// Reset reason setup() observes; the boot-kind scenarios set it before booting.
+TwinSignalStartupGuard::BootKind TwinSignalStartupGuard::g_hostBootKind =
+    TwinSignalStartupGuard::BootKind::PowerOn;
 
 // --- tiny check framework ----------------------------------------------------
 static int g_checksPassed = 0;
@@ -127,6 +133,8 @@ static int countOccurrence(const std::string& hay, const char* needle) {
 static void resetFixture() {
   g_millis = 0;
   g_delayCalls = 0;
+  g_micros = 0;
+  g_microsStepUs = 0;
   for (int i = 0; i < 32; ++i) { g_pinMode[i] = 0; g_pinLevel[i] = LOW; }
   g_pinLevel[Pins::BRAKE] = BRAKE_IDLE;
   g_pinLevel[Pins::LEFT_SWITCH] = SWITCH_IDLE;
@@ -3745,6 +3753,123 @@ static uint64_t startupFrameSignature(uint8_t effect, uint32_t elapsedMs,
   return hash;
 }
 
+// ---------------------------------------------------------------------------
+// Startup safety guards (S1).
+//
+//   Guard 1: skip the greeting for one boot after panic / task WDT / int WDT /
+//            WDT / brownout. Nothing stored, next clean boot plays normally.
+//   Guard 2: cancel the greeting only after THREE consecutive startup frames
+//            over 8000 us. One slow frame (BLE preemption, flash write) must
+//            never cancel an effect, and a good frame resets the streak.
+// ---------------------------------------------------------------------------
+static void sc_startup_reset_reason_skip() {
+  using TwinSignalStartupGuard::BootKind;
+  // Policy: abnormal terminations skip, everything else plays.
+  CHECK(TwinSignalStartupGuard::shouldSkipStartupForReset(BootKind::Panic));
+  CHECK(TwinSignalStartupGuard::shouldSkipStartupForReset(BootKind::TaskWdt));
+  CHECK(TwinSignalStartupGuard::shouldSkipStartupForReset(BootKind::IntWdt));
+  CHECK(TwinSignalStartupGuard::shouldSkipStartupForReset(BootKind::Wdt));
+  CHECK(TwinSignalStartupGuard::shouldSkipStartupForReset(BootKind::Brownout));
+  CHECK(!TwinSignalStartupGuard::shouldSkipStartupForReset(BootKind::PowerOn));
+  CHECK(!TwinSignalStartupGuard::shouldSkipStartupForReset(BootKind::Software));
+  CHECK(!TwinSignalStartupGuard::shouldSkipStartupForReset(BootKind::DeepSleep));
+  CHECK(!TwinSignalStartupGuard::shouldSkipStartupForReset(BootKind::External));
+  CHECK(!TwinSignalStartupGuard::shouldSkipStartupForReset(BootKind::Clean));
+  CHECK(!TwinSignalStartupGuard::shouldSkipStartupForReset(BootKind::Other));
+
+  // End to end: a panicked boot skips the greeting and lands on the tail.
+  TwinSignalStartupGuard::g_hostBootKind = BootKind::Panic;
+  resetFixture();
+  CHECK(startupPhase == StartupPhase::Done);
+  CHECK(g_startupCancelled);
+  pump(60);
+  CHECK(g_lastLeftRenderer != FrameRenderer::Startup);
+  CHECK(allPixelsAre(leftStrip, COLOR_TAIL));
+  CHECK(allPixelsAre(rightStrip, COLOR_TAIL));
+  CHECK(Serial.buf.find("STARTUP_SKIP") != std::string::npos);
+
+  // A brownout boot behaves the same.
+  TwinSignalStartupGuard::g_hostBootKind = BootKind::Brownout;
+  resetFixture();
+  CHECK(startupPhase == StartupPhase::Done);
+
+  // A clean power-on boot plays the greeting again (nothing was stored).
+  TwinSignalStartupGuard::g_hostBootKind = BootKind::PowerOn;
+  resetFixture();
+  CHECK(startupPhase == StartupPhase::CometOut);
+  CHECK(!g_startupCancelled);
+  pump(60);
+  CHECK(g_lastLeftRenderer == FrameRenderer::Startup);
+  TwinSignalStartupGuard::g_hostBootKind = BootKind::PowerOn;
+}
+
+static void sc_startup_frame_time_guard() {
+  using TwinSignalStartupGuard::FrameTimeGuard;
+
+  // Unit level: one slow frame never cancels.
+  FrameTimeGuard guard;
+  CHECK(!guard.observe(STARTUP_GUARD_FRAME_US + 1u));
+  CHECK(!guard.tripped);
+  CHECK(guard.slowStreak == 1u);
+  CHECK(!guard.observe(200u));  // good frame resets the streak
+  CHECK(guard.slowStreak == 0u);
+  CHECK(!guard.tripped);
+
+  // Three consecutive slow frames cancel, and the guard stays tripped.
+  FrameTimeGuard tripping;
+  CHECK(!tripping.observe(STARTUP_GUARD_FRAME_US + 1u));
+  CHECK(!tripping.observe(STARTUP_GUARD_FRAME_US + 1u));
+  CHECK(tripping.slowStreak == 2u);
+  CHECK(tripping.observe(STARTUP_GUARD_FRAME_US + 1u));
+  CHECK(tripping.tripped);
+  CHECK(tripping.observe(0u));  // even after a good frame the guard stays tripped
+  CHECK(tripping.tripped);
+  tripping.reset();
+  CHECK(!tripping.tripped);
+  CHECK(tripping.slowStreak == 0u);
+
+  // Slow, slow, good, slow, slow: never three in a row, so no cancel.
+  FrameTimeGuard interleaved;
+  CHECK(!interleaved.observe(9000u));
+  CHECK(!interleaved.observe(9000u));
+  CHECK(!interleaved.observe(7000u));
+  CHECK(interleaved.slowStreak == 0u);
+  CHECK(!interleaved.observe(9000u));
+  CHECK(!interleaved.observe(9000u));
+  CHECK(!interleaved.tripped);
+
+  // The threshold is exclusive: exactly 8000 us is inside budget.
+  FrameTimeGuard boundary;
+  CHECK(!boundary.observe(STARTUP_GUARD_FRAME_US));
+  CHECK(boundary.slowStreak == 0u);
+
+  // End to end through loop(): 9 ms frames cancel the greeting on the third one.
+  resetFixture();
+  pump(20);  // a couple of normal frames first
+  CHECK(!g_startupFrameGuard.tripped);
+  CHECK(startupPhase != StartupPhase::Done);
+  g_microsStepUs = 9000u;
+  pump(48);  // three rendered frames (16 ms render gate)
+  CHECK(g_startupFrameGuard.tripped);
+  CHECK(startupPhase == StartupPhase::Done);
+  CHECK(g_startupCancelled);
+  g_microsStepUs = 0u;
+  pump(60);
+  CHECK(allPixelsAre(leftStrip, COLOR_TAIL));
+
+  // A single 9 ms frame followed by normal frames does not cancel.
+  resetFixture();
+  pump(20);
+  g_microsStepUs = 9000u;
+  pump(16);  // exactly one rendered frame over budget
+  g_microsStepUs = 0u;
+  CHECK(!g_startupFrameGuard.tripped);
+  CHECK(startupPhase != StartupPhase::Done);
+  pump(60);
+  CHECK(!g_startupFrameGuard.tripped);
+  CHECK(g_lastLeftRenderer == FrameRenderer::Startup);
+}
+
 static void sc_startup_effects_v38() {
   const TwinSignalRuntimeConfig base = g_cfg;
 
@@ -4149,6 +4274,8 @@ int main() {
     runScenario("10f. startup lifecycle runs exactly once and never restarts", sc_startup_lifecycle_runs_exactly_once);
     runScenario("10i. custom startup presets validate, render and complete once", sc_custom_startup_presets_range_render_lifecycle);
     runScenario("10k. v3.8 startup styles: distinct, bounded, self-terminating, brake/tail unchanged", sc_startup_effects_v38);
+    runScenario("10l. startup guard 1: reset-reason skip for one boot", sc_startup_reset_reason_skip);
+    runScenario("10m. startup guard 2: three consecutive slow frames cancel", sc_startup_frame_time_guard);
     if (ENABLE_BRAKE_INPUT) {
       if (SKIP_STARTUP_ON_BRAKE) {
         runScenario("10. startup animation interrupted by brake", sc_startup_interrupt);

@@ -21,6 +21,7 @@
 #include "src/twinsignal_ble.h"
 #include "src/twinsignal_config.h"
 #include "src/twinsignal_inputs.h"
+#include "src/twinsignal_startup_guard.h"
 #include "src/twinsignal_lighting.h"
 #include "src/twinsignal_startup_probe.h"
 
@@ -58,6 +59,8 @@ uint32_t startupPhaseStart = 0;
 // greeting, so startup never resumes inside the OFF phase of a blinking
 // indicator. Cleared only when a new greeting is armed in setup().
 bool g_startupCancelled = false;
+// Guard 2 state, defined once. See twinsignal_startup_guard.h.
+TwinSignalStartupGuard::FrameTimeGuard g_startupFrameGuard;
 
 FrameRenderer g_lastLeftRenderer = FrameRenderer::None;
 FrameRenderer g_lastRightRenderer = FrameRenderer::None;
@@ -260,12 +263,22 @@ void setup() {
 
   const uint32_t now = millis();
   g_startupCancelled = false;
+  g_startupFrameGuard.reset();
   TwinSignalStartupFx::renderer().reset();
-  if (g_cfg.runStartupAnimation) {
+  // Guard 1: a decorative greeting never survives a boot that ended in a panic,
+  // a watchdog or a brownout. Nothing is stored, so the next clean boot plays.
+  const TwinSignalStartupGuard::BootKind bootKind = TwinSignalStartupGuard::currentBootKind();
+  const bool skipStartupThisBoot = TwinSignalStartupGuard::shouldSkipStartupForReset(bootKind);
+  if (skipStartupThisBoot) {
+    Serial.print(F("STARTUP_SKIP boot_kind="));
+    Serial.println(static_cast<unsigned>(bootKind));
+  }
+  if (g_cfg.runStartupAnimation && !skipStartupThisBoot) {
     startupPhase = StartupPhase::CometOut;
     startupPhaseStart = now;
   } else {
     startupPhase = StartupPhase::Done;
+    g_startupCancelled = true;
   }
 
   const int initialBrakePin = ENABLE_BRAKE_INPUT
@@ -473,13 +486,22 @@ void loop() {
     // either indicator, or a hazard hand the strips to the safety renderer
     // immediately; the startup clock keeps advancing in the background and
     // still completes exactly once (never restarts) via advanceStartupState.
+    //
+    // Guard 2: measure this frame in production. Three consecutive oversize
+    // frames cancel the greeting for this boot; one slow frame (BLE traffic, a
+    // flash write on the same tick) only resets the streak, it never cancels.
+    const uint32_t frameStartUs = micros();
+    renderStartupFrame(now);
+    const uint32_t frameUs = micros() - frameStartUs;
 #if TWINSIGNAL_DEBUG_STARTUP_PROBE
-    const uint32_t probeStart = micros();
-    renderStartupFrame(now);
-    TwinSignalStartupProbe::record(g_cfg.startupEffect, micros() - probeStart);
-#else
-    renderStartupFrame(now);
+    TwinSignalStartupProbe::record(g_cfg.startupEffect, frameUs);
 #endif
+    if (g_startupFrameGuard.observe(frameUs)) {
+      g_startupCancelled = true;
+      startupPhase = StartupPhase::Done;
+      TwinSignalStartupFx::renderer().reset();
+      startupDone = true;
+    }
     presentStrips();
 #if TWINSIGNAL_DEBUG_LIGHTING
     emitLightingDebugDiag(now, in, rawBrakePin, rawBrakeActive);
