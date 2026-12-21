@@ -17,6 +17,24 @@ logic. Never connect 12 V to GPIO3, GPIO0 or GPIO1, and never test on a bike
 whose signal converter is unplugged or suspect. If a pin is driven directly,
 only from the controller's own 3V3 rail through the existing converter harness.
 
+## What the current app build can and cannot do
+
+Read this before step a, because two steps below depend on app work that is not
+in this build yet.
+
+| Capability | Status in this build |
+|---|---|
+| Show all 30 startup effects grouped (Original / Long 6 s / Short) with durations, descriptions and family notes | **Available** |
+| Disable effects 10..29 on an older controller with the reason, and refuse to write them | **Available** (gate, encoder guard, ViewModel and repository checks) |
+| Report an unknown controller effect code instead of silently showing Comet Fill | **Available** |
+| Read the firmware version and let the firmware card confirm a pending update | Existing behaviour, unchanged |
+| Install a signed package from a file picker | **Not in this build.** Until it lands, an update can only come from the published GitHub release, so the on-bike install in step b is blocked. |
+| "Play on controller" per effect (hardware startup preview) | **Not in this build.** Use the selection + save flow and an ignition cycle instead, as written in step c. |
+| In-app animated preview for effects 10..29 (and for 3..9 on 1.7.0) | **Not in this build.** The Lighting row is a static rail, so the strip is the only source of truth. |
+
+Where a step depends on a missing capability it says so and gives the fallback
+that works today.
+
 ---
 
 ## a. App first, against the firmware you already have
@@ -44,6 +62,10 @@ Film: the Lighting screen with the disabled rows and their reason text.
 ## b. Install the signed 1.7.0 from the phone
 
 1. Settings, firmware card, "Install from file", pick `TwinSignal-1.7.0.signed.bin`.
+   Not available yet: the file picker is outstanding app work. Until it lands the
+   only install path is the published release, so either publish 1.7.0 as a
+   normal (not pre-release) release with `TwinSignal.signed.bin`,
+   `TwinSignal-ota.json` and `TwinSignal-ota.json.sig`, or wait for the picker.
 2. The app shows the package version read from the file. It must read 1.7.0
    before you allow the transfer. If it cannot read a version, it must refuse.
 3. Start the update and let it finish. The controller reboots by itself.
@@ -79,9 +101,16 @@ Anything wrong here is recoverable: ignition off and on reverts to 1.6.4.
 3. Each indicator during a long effect: left at 2 s, right at 2 s, then hazard at
    2 s. Same rule: the indicator owns the strip immediately, the greeting never
    resumes, including between flashes.
-4. Effects 10 to 29, one at a time: select the effect, save, ignition off and on,
-   film one full boot each. Confirm the look matches the name and the duration in
-   the contract table (docs/STARTUP-EFFECTS.md).
+4. Effects 10 to 29, one at a time: select the effect in the app (the chip shows
+   its duration), save, then ignition off and on, and film one full boot each.
+   Confirm the look matches the name and the duration shown on the chip and in
+   the contract table (docs/STARTUP-EFFECTS.md). Use the chip duration as the
+   stopwatch target: 2.4 s for Predator Slam, 4.7 s for Corner Draw, 6 s for the
+   epics.
+   Since there is no per-effect "Play on controller" button in this build, the
+   ignition cycle is the trigger. If a button lands later, test each effect from
+   the app *before* selecting it, with the bike parked and no brake or indicator
+   pressed, and expect it to be refused while any real signal is present.
 5. BLE endurance: stay connected for 10 minutes with the app in the foreground
    while a long effect plays at least once. The link must stay up and the
    telemetry must keep updating.
