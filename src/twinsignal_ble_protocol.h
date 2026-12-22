@@ -7,12 +7,11 @@
 
 #define TWINSIGNAL_FW_VERSION_MAJOR 1
 #define TWINSIGNAL_FW_VERSION_MINOR 7
-// 1.7.1: fixes the CAPABILITIES featureMask, which 1.7.0 still published as the
-// v3.7 mask (0x0003FFFF) although the firmware already spoke protocol 3.8, so
-// TS_FEATURE_STARTUP_EFFECTS_30 (0x00040000) was never advertised and the
-// companion app kept startup effects 10..29 disabled. Protocol minor stays 8:
-// no opcode, packet, UUID, auth, OTA or NVS change.
-#define TWINSIGNAL_FW_VERSION_PATCH 1
+// 1.7.2: built-in per-effect colour palettes for startup effects 3..29 and
+// preview cycle-wrap FX reset fix. IDs 0..2 keep startupColor unchanged.
+// Protocol minor stays 8: no opcode, packet, UUID, auth, OTA, NVS, or road
+// signal change.
+#define TWINSIGNAL_FW_VERSION_PATCH 2
 
 #define TWINSIGNAL_BLE_PROTOCOL_MAJOR 3
 // v3.8 (minor 8): additive startup-effect catalogue 0..29 plus per-effect

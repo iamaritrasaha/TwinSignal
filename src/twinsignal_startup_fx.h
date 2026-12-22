@@ -937,6 +937,64 @@ inline const Style* styleFor(uint8_t effectId) {
   return &styleTable()[effectId - 4u];
 }
 
+// ---------------------------------------------------------------------------
+// Built-in per-effect RGB palettes for startup IDs 3..29 (v1.7.2).
+// IDs 0..2 keep using cfg.startupColor unchanged. Stored startupColor remains
+// in NVS and the protocol untouched; it is ignored for IDs 3..29.
+// Road signals (tail, brake, left/right indicator) are never touched here.
+// ---------------------------------------------------------------------------
+struct Rgb {
+  uint8_t r;
+  uint8_t g;
+  uint8_t b;
+};
+
+struct Palette {
+  Rgb primary;
+  Rgb secondary;
+  Rgb accent;
+};
+
+inline const Palette* paletteTable() {
+  static const Palette table[27] = {
+      {{185, 8, 0},   {255, 64, 18},  {255, 220, 175}},  // 3  Energy Spin-Up   (#B90800 / #FF4012 / #FFDCAF)
+      {{255, 120, 20},{255, 180, 40}, {255, 240, 200}},  // 4  Gatling Stretch  (#FF7814 / #FFB428 / #FFF0C8)
+      {{220, 10, 0},  {110, 140, 180},{240, 245, 255}},  // 5  War Machine      (#DC0A00 / #6E8CB4 / #F0F5FF)
+      {{0, 220, 255}, {0, 120, 255},  {255, 255, 255}},  // 6  Blade Storm      (#00DCFF / #0078FF / #FFFFFF)
+      {{255, 0, 30},  {140, 0, 40},   {255, 180, 180}},  // 7  Predator Hunt    (#FF001E / #8C0028 / #FFB4B4)
+      {{0, 255, 230}, {255, 0, 180},  {255, 255, 255}},  // 8  Glitch Storm     (#00FFE6 / #FF00B4 / #FFFFFF)
+      {{40, 120, 255},{120, 200, 255},{255, 255, 255}},  // 9  Thunder          (#2878FF / #78C8FF / #FFFFFF)
+      {{200, 0, 25},  {255, 60, 0},   {255, 210, 170}},  // 10 Predator Slam    (#C80019 / #FF3C00 / #FFD2AA)
+      {{0, 255, 110}, {255, 0, 150},  {240, 255, 250}},  // 11 Glitch           (#00FF6E / #FF0096 / #F0FFFA)
+      {{255, 90, 0},  {255, 190, 20}, {255, 245, 200}},  // 12 Volley Fire      (#FF5A00 / #FFBE14 / #FFF5C8)
+      {{255, 12, 20}, {220, 0, 120},  {255, 200, 215}},  // 13 Rage Burst       (#FF0C14 / #DC0078 / #FFC8D7)
+      {{20, 80, 255}, {0, 235, 255},  {230, 250, 255}},  // 14 Hyper Scan       (#1450FF / #00EBFF / #E6FAFF)
+      {{255, 115, 0}, {255, 220, 0},  {255, 250, 215}},  // 15 Ignition Crank   (#FF7300 / #FFDC00 / #FFFAD7)
+      {{0, 200, 170}, {0, 140, 255},  {230, 255, 250}},  // 16 Blade Cross      (#00C8AA / #008CFF / #E6FFFA)
+      {{130, 50, 255},{90, 170, 255}, {255, 255, 255}},  // 17 Lightning        (#8232FF / #5AAAFF / #FFFFFF)
+      {{230, 55, 0},  {255, 140, 20}, {255, 225, 165}},  // 18 Piston           (#E63700 / #FF8C14 / #FFE1A5)
+      {{70, 130, 230},{160, 200, 255},{255, 255, 255}},  // 19 Shutter Slam     (#4682E6 / #A0C8FF / #FFFFFF)
+      {{0, 220, 60},  {140, 255, 0},  {235, 255, 225}},  // 20 Crossfire        (#00DC3C / #8CFF00 / #EBFFE1)
+      {{245, 70, 0},  {255, 165, 0},  {255, 238, 175}},  // 21 Burst Fire       (#F54600 / #FFA500 / #FFEEAF)
+      {{215, 15, 15}, {255, 175, 10}, {255, 240, 210}},  // 22 Twin Barrel      (#D70F0F / #FFAF0A / #FFF0D2)
+      {{255, 30, 145},{0, 220, 240},  {255, 235, 250}},  // 23 Ricochet         (#FF1E91 / #00DCF0 / #FFEBFA)
+      {{90, 60, 255}, {180, 205, 255},{255, 255, 255}},  // 24 Katana Strike    (#5A3CFF / #B4CDFF / #FFFFFF)
+      {{255, 0, 0},   {255, 120, 0},  {255, 230, 180}},  // 25 Lock-On          (#FF0000 / #FF7800 / #FFE6B4)
+      {{225, 0, 45},  {255, 70, 110}, {255, 240, 245}},  // 26 Sniper           (#E1002D / #FF466E / #FFF0F5)
+      {{255, 205, 0}, {255, 95, 0},   {255, 250, 210}},  // 27 Caution Stripes  (#FFCD00 / #FF5F00 / #FFFAD2)
+      {{210, 0, 120}, {255, 110, 0},  {255, 240, 220}},  // 28 Impact           (#D20078 / #FF6E00 / #FFF0DC)
+      {{255, 10, 10}, {255, 150, 20}, {255, 235, 200}},  // 29 Corner Draw      (#FF0A0A / #FF9614 / #FFEBC8)
+  };
+  return table;
+}
+
+inline const Palette& paletteFor(uint8_t effectId) {
+  const uint8_t idx = (effectId >= 3u && effectId <= TS_STARTUP_EFFECT_MAX)
+                          ? static_cast<uint8_t>(effectId - 3u)
+                          : 0u;
+  return paletteTable()[idx];
+}
+
 inline const char* nameFor(uint8_t effectId) {
   switch (effectId) {
     case 0: return "Comet Fill";
@@ -1013,6 +1071,7 @@ inline void approach(float& cur, float target, float dec) {
 class Renderer {
  public:
   void reset() {
+    ++m_resetCount;
     for (uint8_t s = 0; s < 2u; ++s) {
       for (uint16_t i = 0; i < TWINSIGNAL_MAX_PIXELS; ++i) {
         m_cur[s][i][0] = 0.0f;
@@ -1022,14 +1081,19 @@ class Renderer {
     }
   }
 
+  uint32_t resetCount() const { return m_resetCount; }
+
   // Renders one startup frame. `elapsedMs` is the time since startup began.
-  // `effectColor`/`tailColor` come from the runtime config so the app colour
-  // picker still applies; the sketch's white-hot and orange accents are literal.
+  // Effects 4..29 use their built-in v1.7.2 Palette looked up once per frame;
+  // `effectColor` (cfg.startupColor) is kept in protocol/NVS for IDs 0..2 and
+  // ignored here.
   void render(uint8_t effectId, uint32_t elapsedMs, uint32_t effectColor, uint32_t tailColor,
               Adafruit_NeoPixel& left, Adafruit_NeoPixel& right, bool leftReverse, bool rightReverse) {
+    (void)effectColor;
     const Style* style = styleFor(effectId);
     if (style == nullptr) return;
     const float dec = decayFor16ms(style->decayPct10);
+    const Palette& pal = paletteFor(effectId);
 
     Adafruit_NeoPixel* strips[2] = {&left, &right};
     const bool reverse[2] = {leftReverse, rightReverse};
@@ -1042,7 +1106,7 @@ class Renderer {
         style->fn(static_cast<int>(s), d, static_cast<int>(n), elapsedMs, o);
 
         float r = 0, g = 0, b = 0;
-        resolve(o, effectColor, r, g, b);
+        resolve(o, pal, r, g, b);
         approach(m_cur[s][i][0], r, dec);
         approach(m_cur[s][i][1], g, dec);
         approach(m_cur[s][i][2], b, dec);
@@ -1053,23 +1117,42 @@ class Renderer {
     }
   }
 
-  // sketch fxRGB(): effect colour scaled by lvl, then orange, then white-hot.
+  // Palette resolver (v1.7.2):
+  //   - When o.og > 0 (Corner Draw, ID 29), blend primary -> secondary (o.og)
+  //     and then -> accent (o.hot), preserving the original corner-sweep timing.
+  //   - Otherwise (IDs 4..28), map o.hot across primary (0.0) -> secondary (0.5)
+  //     -> accent (1.0) so every effect renders all three colours from its own
+  //     built-in palette with no per-LED transcendental math.
   // The idle blend (o.k) is applied at output, after gamma, so the settle lands
   // on the exact steady-tail bytes and gamma never touches the tail colour.
-  static void resolve(const Fx& o, uint32_t effectColor, float& r, float& g, float& b) {
+  static void resolve(const Fx& o, const Palette& pal, float& r, float& g, float& b) {
     const float k = o.lvl / 255.0f;
-    float er = static_cast<float>((effectColor >> 16) & 0xFFu) * k;
-    float eg = static_cast<float>((effectColor >> 8) & 0xFFu) * k;
-    float eb = static_cast<float>(effectColor & 0xFFu) * k;
-    if (o.og > 0.0f) {
-      er = er * (1.0f - o.og) + 255.0f * o.og;
-      eg = eg * (1.0f - o.og) + 150.0f * o.og;
-      eb = eb * (1.0f - o.og) + 20.0f * o.og;
-    }
-    if (o.hot > 0.0f) {
-      er = er * (1.0f - o.hot) + 255.0f * o.hot;
-      eg = eg * (1.0f - o.hot) + 235.0f * o.hot;
-      eb = eb * (1.0f - o.hot) + 200.0f * o.hot;
+    float er = static_cast<float>(pal.primary.r) * k;
+    float eg = static_cast<float>(pal.primary.g) * k;
+    float eb = static_cast<float>(pal.primary.b) * k;
+    const float og = clampF(o.og, 0.0f, 1.0f);
+    const float hot = clampF(o.hot, 0.0f, 1.0f);
+    if (og > 0.0f) {
+      er = er * (1.0f - og) + static_cast<float>(pal.secondary.r) * og;
+      eg = eg * (1.0f - og) + static_cast<float>(pal.secondary.g) * og;
+      eb = eb * (1.0f - og) + static_cast<float>(pal.secondary.b) * og;
+      if (hot > 0.0f) {
+        er = er * (1.0f - hot) + static_cast<float>(pal.accent.r) * hot;
+        eg = eg * (1.0f - hot) + static_cast<float>(pal.accent.g) * hot;
+        eb = eb * (1.0f - hot) + static_cast<float>(pal.accent.b) * hot;
+      }
+    } else if (hot > 0.0f) {
+      if (hot <= 0.5f) {
+        const float m = hot * 2.0f;
+        er = er * (1.0f - m) + static_cast<float>(pal.secondary.r) * m;
+        eg = eg * (1.0f - m) + static_cast<float>(pal.secondary.g) * m;
+        eb = eb * (1.0f - m) + static_cast<float>(pal.secondary.b) * m;
+      } else {
+        const float m = (hot - 0.5f) * 2.0f;
+        er = static_cast<float>(pal.secondary.r) * (1.0f - m) + static_cast<float>(pal.accent.r) * m;
+        eg = static_cast<float>(pal.secondary.g) * (1.0f - m) + static_cast<float>(pal.accent.g) * m;
+        eb = static_cast<float>(pal.secondary.b) * (1.0f - m) + static_cast<float>(pal.accent.b) * m;
+      }
     }
     r = er;
     g = eg;
@@ -1091,6 +1174,7 @@ class Renderer {
 
  private:
   float m_cur[2][TWINSIGNAL_MAX_PIXELS][3];
+  uint32_t m_resetCount = 0;
 };
 
 inline Renderer& renderer() {
