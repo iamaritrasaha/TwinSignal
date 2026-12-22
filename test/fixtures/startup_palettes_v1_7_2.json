@@ -1,0 +1,32 @@
+{
+  "version": "1.7.2",
+  "palettes": [
+    {"id": 3, "name": "Energy Spin-Up", "primary": "#B90800", "secondary": "#FF4012", "accent": "#FFDCAF"},
+    {"id": 4, "name": "Gatling Stretch", "primary": "#FF7814", "secondary": "#FFB428", "accent": "#FFF0C8"},
+    {"id": 5, "name": "War Machine", "primary": "#DC0A00", "secondary": "#6E8CB4", "accent": "#F0F5FF"},
+    {"id": 6, "name": "Blade Storm", "primary": "#00DCFF", "secondary": "#0078FF", "accent": "#FFFFFF"},
+    {"id": 7, "name": "Predator Hunt", "primary": "#FF001E", "secondary": "#8C0028", "accent": "#FFB4B4"},
+    {"id": 8, "name": "Glitch Storm", "primary": "#00FFE6", "secondary": "#FF00B4", "accent": "#FFFFFF"},
+    {"id": 9, "name": "Thunder", "primary": "#2878FF", "secondary": "#78C8FF", "accent": "#FFFFFF"},
+    {"id": 10, "name": "Predator Slam", "primary": "#C80019", "secondary": "#FF3C00", "accent": "#FFD2AA"},
+    {"id": 11, "name": "Glitch", "primary": "#00FF6E", "secondary": "#FF0096", "accent": "#F0FFFA"},
+    {"id": 12, "name": "Volley Fire", "primary": "#FF5A00", "secondary": "#FFBE14", "accent": "#FFF5C8"},
+    {"id": 13, "name": "Rage Burst", "primary": "#FF0C14", "secondary": "#DC0078", "accent": "#FFC8D7"},
+    {"id": 14, "name": "Hyper Scan", "primary": "#1450FF", "secondary": "#00EBFF", "accent": "#E6FAFF"},
+    {"id": 15, "name": "Ignition Crank", "primary": "#FF7300", "secondary": "#FFDC00", "accent": "#FFFAD7"},
+    {"id": 16, "name": "Blade Cross", "primary": "#00C8AA", "secondary": "#008CFF", "accent": "#E6FFFA"},
+    {"id": 17, "name": "Lightning", "primary": "#8232FF", "secondary": "#5AAAFF", "accent": "#FFFFFF"},
+    {"id": 18, "name": "Piston", "primary": "#E63700", "secondary": "#FF8C14", "accent": "#FFE1A5"},
+    {"id": 19, "name": "Shutter Slam", "primary": "#4682E6", "secondary": "#A0C8FF", "accent": "#FFFFFF"},
+    {"id": 20, "name": "Crossfire", "primary": "#00DC3C", "secondary": "#8CFF00", "accent": "#EBFFE1"},
+    {"id": 21, "name": "Burst Fire", "primary": "#F54600", "secondary": "#FFA500", "accent": "#FFEEAF"},
+    {"id": 22, "name": "Twin Barrel", "primary": "#D70F0F", "secondary": "#FFAF0A", "accent": "#FFF0D2"},
+    {"id": 23, "name": "Ricochet", "primary": "#FF1E91", "secondary": "#00DCF0", "accent": "#FFEBFA"},
+    {"id": 24, "name": "Katana Strike", "primary": "#5A3CFF", "secondary": "#B4CDFF", "accent": "#FFFFFF"},
+    {"id": 25, "name": "Lock-On", "primary": "#FF0000", "secondary": "#FF7800", "accent": "#FFE6B4"},
+    {"id": 26, "name": "Sniper", "primary": "#E1002D", "secondary": "#FF466E", "accent": "#FFF0F5"},
+    {"id": 27, "name": "Caution Stripes", "primary": "#FFCD00", "secondary": "#FF5F00", "accent": "#FFFAD2"},
+    {"id": 28, "name": "Impact", "primary": "#D20078", "secondary": "#FF6E00", "accent": "#FFF0DC"},
+    {"id": 29, "name": "Corner Draw", "primary": "#FF0A0A", "secondary": "#FF9614", "accent": "#FFEBC8"}
+  ]
+}

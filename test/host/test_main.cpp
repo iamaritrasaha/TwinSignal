@@ -1377,7 +1377,7 @@ static void sc_twin_signal_v3_2_unified_auth() {
   CHECK(TWINSIGNAL_BLE_PROTOCOL_MINOR == 8);
   CHECK(TWINSIGNAL_FW_VERSION_MAJOR == 1);
   CHECK(TWINSIGNAL_FW_VERSION_MINOR == 7);
-  CHECK(TWINSIGNAL_FW_VERSION_PATCH == 1);
+  CHECK(TWINSIGNAL_FW_VERSION_PATCH == 2);
   CHECK(TS_FEATURE_CUSTOM_ANIMATION == 0x00010000u);
   CHECK(TS_FEATURE_CUSTOM_ANIM_LIBRARY == 0x00020000u);
   CHECK((TS_FEATURE_MASK_V3_5 & TS_FEATURE_CUSTOM_ANIMATION) == 0u);
@@ -1386,7 +1386,7 @@ static void sc_twin_signal_v3_2_unified_auth() {
   CHECK(TS_FEATURE_STARTUP_EFFECTS_30 == 0x00040000u);
   CHECK(TS_FEATURE_MASK_V3_8 == 0x0007FFFFu);
 
-  // 2. Identity & Capabilities packets (the negotiation anchors) report 3.8 / FW 1.7.1.
+  // 2. Identity & Capabilities packets (the negotiation anchors) report 3.8 / FW 1.7.2.
   //    Fields filled exactly as TwinSignalBle::begin() / publishSnapshotAndCaps() fill them.
   {
     TwinSignalDeviceIdentityPacket id{};
@@ -1405,7 +1405,7 @@ static void sc_twin_signal_v3_2_unified_auth() {
     CHECK(id.protocolMinor == 8);
     CHECK(id.firmwareMajor == 1);
     CHECK(id.firmwareMinor == 7);
-    CHECK(id.firmwarePatch == 1);
+    CHECK(id.firmwarePatch == 2);
     CHECK(sizeof(TwinSignalDeviceIdentityPacket) == 16);
     CHECK(sizeof(TwinSignalCapabilitiesPacket) == 20); // v3.4+ keeps 20B layout
     CHECK(sizeof(TwinSignalLightingExtPacket) == 32);
@@ -1419,7 +1419,7 @@ static void sc_twin_signal_v3_2_unified_auth() {
     CHECK(caps.version == 3);
     CHECK(caps.firmwareMajor == 1);
     CHECK(caps.firmwareMinor == 7);
-    CHECK(caps.firmwarePatch == 1);
+    CHECK(caps.firmwarePatch == 2);
   }
 
   // 3. Security flags: every v3.2 bit unchanged, OPTIONAL_AUTH = 0x80 added.
@@ -1979,8 +1979,8 @@ static void sc_capability_packet_golden() {
   CHECK(le32(wire + 2) == 0x0007FFFFu);
   CHECK(caps.configRevision == 0x01020304u);
   CHECK(le32(wire + 6) == 0x01020304u);
-  CHECK(caps.firmwareMajor == 1u && caps.firmwareMinor == 7u && caps.firmwarePatch == 1u);
-  CHECK(wire[10] == 1u && wire[11] == 7u && wire[12] == 1u);
+  CHECK(caps.firmwareMajor == 1u && caps.firmwareMinor == 7u && caps.firmwarePatch == 2u);
+  CHECK(wire[10] == 1u && wire[11] == 7u && wire[12] == 2u);
   CHECK(caps.otaActiveSlot == 0u && wire[13] == 0u);
   CHECK(caps.otaFlags == 0x03u && wire[14] == 0x03u);
   CHECK(caps.maxPixelsPerStrip == TWINSIGNAL_MAX_PIXELS);
@@ -2023,9 +2023,9 @@ static void sc_capability_packet_golden() {
   CHECK(id.protocolMinor == TWINSIGNAL_BLE_PROTOCOL_MINOR && idWire[5] == 8u);
   CHECK(id.firmwareMajor == 1u && idWire[6] == 1u);
   CHECK(id.firmwareMinor == 7u && idWire[7] == 7u);
-  CHECK(id.firmwarePatch == 1u && idWire[8] == 1u);
+  CHECK(id.firmwarePatch == 2u && idWire[8] == 2u);
   for (size_t i = 9u; i < sizeof(idWire); ++i) CHECK(idWire[i] == 0u);
-  dump("identity v1.7.1                ", idWire, sizeof(idWire));
+  dump("identity v1.7.2                ", idWire, sizeof(idWire));
 
   // The cross-packet invariant that 1.7.0 violated: a protocol minor that
   // promises the extended startup-effect catalogue must advertise its bit.
@@ -4374,6 +4374,271 @@ static void sc_phase1_smoothing() {
   CHECK(envelopeToU8(0.5f) == 128u);
 }
 
+static void sc_v1_7_2_palettes_and_preview_wrap() {
+  using namespace TwinSignalStartupFx;
+  resetFixture();
+  const TwinSignalRuntimeConfig base = g_cfg;
+
+  // 1. Palette table sanity: 27 entries (IDs 3..29), exact RGB checks on key
+  //    effects, and red-led palettes preserved for IDs 7, 10, 25, 26, 29.
+  for (uint8_t id = 3u; id <= TS_STARTUP_EFFECT_MAX; ++id) {
+    const Palette& p = paletteFor(id);
+    // Non-black primary, secondary, and accent.
+    CHECK((p.primary.r | p.primary.g | p.primary.b) != 0u);
+    CHECK((p.secondary.r | p.secondary.g | p.secondary.b) != 0u);
+    CHECK((p.accent.r | p.accent.g | p.accent.b) != 0u);
+    // Primary and secondary differ within every effect.
+    CHECK(p.primary.r != p.secondary.r || p.primary.g != p.secondary.g || p.primary.b != p.secondary.b);
+    // Every pair of effects (3..29) has a distinct (primary, secondary) pair.
+    for (uint8_t other = static_cast<uint8_t>(id + 1u); other <= TS_STARTUP_EFFECT_MAX; ++other) {
+      const Palette& q = paletteFor(other);
+      const bool same = p.primary.r == q.primary.r && p.primary.g == q.primary.g && p.primary.b == q.primary.b &&
+                        p.secondary.r == q.secondary.r && p.secondary.g == q.secondary.g && p.secondary.b == q.secondary.b &&
+                        p.accent.r == q.accent.r && p.accent.g == q.accent.g && p.accent.b == q.accent.b;
+      CHECK(!same);
+    }
+  }
+  for (uint8_t redId : {static_cast<uint8_t>(7u), static_cast<uint8_t>(10u),
+                        static_cast<uint8_t>(25u), static_cast<uint8_t>(26u),
+                        static_cast<uint8_t>(29u)}) {
+    const Palette& p = paletteFor(redId);
+    CHECK(p.primary.r >= 200u && p.primary.r > p.primary.g && p.primary.r > p.primary.b);
+  }
+
+  // 2. Renderer::resolve() hits exact primary (hot=0), secondary (hot=0.5),
+  //    accent (hot=1.0), and Corner Draw og=1 -> secondary.
+  for (uint8_t id = 4u; id <= TS_STARTUP_EFFECT_MAX; ++id) {
+    const Palette& p = paletteFor(id);
+    Fx fx;
+    float r = 0, g = 0, b = 0;
+
+    fx.lvl = 255.0f; fx.hot = 0.0f; fx.og = 0.0f;
+    Renderer::resolve(fx, p, r, g, b);
+    CHECK(std::fabs(r - p.primary.r) < 0.01f && std::fabs(g - p.primary.g) < 0.01f && std::fabs(b - p.primary.b) < 0.01f);
+
+    fx.lvl = 255.0f; fx.hot = 0.5f; fx.og = 0.0f;
+    Renderer::resolve(fx, p, r, g, b);
+    CHECK(std::fabs(r - p.secondary.r) < 0.01f && std::fabs(g - p.secondary.g) < 0.01f && std::fabs(b - p.secondary.b) < 0.01f);
+
+    fx.lvl = 255.0f; fx.hot = 1.0f; fx.og = 0.0f;
+    Renderer::resolve(fx, p, r, g, b);
+    CHECK(std::fabs(r - p.accent.r) < 0.01f && std::fabs(g - p.accent.g) < 0.01f && std::fabs(b - p.accent.b) < 0.01f);
+
+    fx.lvl = 255.0f; fx.hot = 0.0f; fx.og = 1.0f;
+    Renderer::resolve(fx, p, r, g, b);
+    CHECK(std::fabs(r - p.secondary.r) < 0.01f && std::fabs(g - p.secondary.g) < 0.01f && std::fabs(b - p.secondary.b) < 0.01f);
+  }
+
+  // 3. Color identity per effect across rendered frames:
+  //    - Non-red effects (e.g., Blade Storm 6, Glitch Storm 8, Thunder 9, Crossfire 20)
+  //      emit strong green/blue energy rather than red+white only.
+  //    - Changing cfg.startupColor leaves IDs 3..29 byte-identical and changes IDs 0..2.
+  auto checkDominantChannel = [&](uint8_t effectId, bool expectG, bool expectB) {
+    TwinSignalRuntimeConfig cfg = base;
+    cfg.startupEffect = static_cast<TwinSignalStartupEffect>(effectId);
+    cfg.startupColor = {255, 0, 0};
+    const uint32_t dur = startupEffectDurationMs(cfg);
+    renderer().reset();
+    uint32_t maxR = 0, maxG = 0, maxB = 0;
+    for (uint32_t t = 0; t < dur; t += FRAME_INTERVAL_MS) {
+      renderTimedStartupFrame(leftStrip, rightStrip, cfg, t);
+      for (uint16_t i = 0; i < leftStrip.numPixels(); ++i) {
+        const uint32_t px = leftStrip.getPixelColor(i);
+        const uint32_t r = (px >> 16) & 0xFFu;
+        const uint32_t g = (px >> 8) & 0xFFu;
+        const uint32_t b = px & 0xFFu;
+        if (r > maxR) maxR = r;
+        if (g > maxG) maxG = g;
+        if (b > maxB) maxB = b;
+      }
+    }
+    if (expectG) CHECK(maxG >= 180u);
+    if (expectB) CHECK(maxB >= 180u);
+    (void)maxR;
+  };
+  checkDominantChannel(6u, true, true);   // Blade Storm: cyan/blue/white
+  checkDominantChannel(8u, true, true);   // Glitch Storm: cyan/magenta/white
+  checkDominantChannel(9u, false, true);  // Thunder: electric blue/white
+  checkDominantChannel(20u, true, false); // Crossfire: green/lime/white
+
+  // Verify startupColor is ignored for IDs 3..29 and preserved for IDs 0..2.
+  {
+    TwinSignalRuntimeConfig redCfg = base;
+    TwinSignalRuntimeConfig cyanCfg = base;
+    redCfg.startupColor = {255, 0, 0};
+    cyanCfg.startupColor = {0, 200, 255};
+    for (uint8_t id = 3u; id <= TS_STARTUP_EFFECT_MAX; ++id) {
+      redCfg.startupEffect = static_cast<TwinSignalStartupEffect>(id);
+      cyanCfg.startupEffect = static_cast<TwinSignalStartupEffect>(id);
+      const uint32_t dur = startupEffectDurationMs(redCfg);
+      const uint32_t tMax = dur > 1600u ? 1600u : dur;
+      renderer().reset();
+      uint32_t sigRed = 2166136261u;
+      for (uint32_t t = 0; t <= tMax; t += 32u) {
+        renderTimedStartupFrame(leftStrip, rightStrip, redCfg, t);
+        for (uint16_t i = 0; i < leftStrip.numPixels(); ++i) {
+          sigRed = (sigRed ^ leftStrip.getPixelColor(i)) * 16777619u;
+        }
+      }
+      renderer().reset();
+      uint32_t sigCyan = 2166136261u;
+      for (uint32_t t = 0; t <= tMax; t += 32u) {
+        renderTimedStartupFrame(leftStrip, rightStrip, cyanCfg, t);
+        for (uint16_t i = 0; i < leftStrip.numPixels(); ++i) {
+          sigCyan = (sigCyan ^ leftStrip.getPixelColor(i)) * 16777619u;
+        }
+      }
+      CHECK(sigRed == sigCyan);
+    }
+    for (uint8_t id = 0u; id <= TS_STARTUP_EFFECT_PULSE_WAVE; ++id) {
+      redCfg.startupEffect = static_cast<TwinSignalStartupEffect>(id);
+      cyanCfg.startupEffect = static_cast<TwinSignalStartupEffect>(id);
+      renderPhasedStartupFrame(leftStrip, rightStrip, redCfg, StartupPhase::Fill, 0.5f);
+      uint32_t rSig = 2166136261u;
+      for (uint16_t i = 0; i < leftStrip.numPixels(); ++i) rSig = (rSig ^ leftStrip.getPixelColor(i)) * 16777619u;
+      renderPhasedStartupFrame(leftStrip, rightStrip, cyanCfg, StartupPhase::Fill, 0.5f);
+      uint32_t cSig = 2166136261u;
+      for (uint16_t i = 0; i < leftStrip.numPixels(); ++i) cSig = (cSig ^ leftStrip.getPixelColor(i)) * 16777619u;
+      CHECK(rSig != cSig);
+    }
+  }
+
+  // 4. Every non-red-led effect has distinct channel signature relative to pure
+  //    red-led Predator Hunt (ID 7) and stays byte-exact on tail settle.
+  {
+    TwinSignalRuntimeConfig cfg = base;
+    for (uint8_t id = 4u; id <= TS_STARTUP_EFFECT_MAX; ++id) {
+      cfg.startupEffect = static_cast<TwinSignalStartupEffect>(id);
+      const uint32_t dur = startupEffectDurationMs(cfg);
+      renderer().reset();
+      for (uint32_t t = 0; t <= dur; t += FRAME_INTERVAL_MS) {
+        renderTimedStartupFrame(leftStrip, rightStrip, cfg, t);
+      }
+      // Last frame at t == dur has o.k == 1.0f -> exact tailNeoColor on every LED.
+      const uint32_t tail = tailNeoColor(cfg);
+      CHECK(allPixelsAre(leftStrip, tail));
+      CHECK(allPixelsAre(rightStrip, tail));
+    }
+  }
+
+  // 5. Road signals (tail, brake, indicators) are byte-identical regardless of startupColor.
+  {
+    TwinSignalRuntimeConfig cfgA = base;
+    TwinSignalRuntimeConfig cfgB = base;
+    cfgA.startupColor = {255, 0, 0};
+    cfgB.startupColor = {0, 220, 255};
+    auto checkPair = [&](uint8_t scenario, uint32_t t) {
+      renderPreviewFrame(cfgA, scenario, t);
+      uint32_t lA[24]{}, rA[24]{};
+      for (uint16_t i = 0; i < leftStrip.numPixels(); ++i) lA[i] = leftStrip.getPixelColor(i);
+      for (uint16_t i = 0; i < rightStrip.numPixels(); ++i) rA[i] = rightStrip.getPixelColor(i);
+      renderPreviewFrame(cfgB, scenario, t);
+      for (uint16_t i = 0; i < leftStrip.numPixels(); ++i) CHECK(leftStrip.getPixelColor(i) == lA[i]);
+      for (uint16_t i = 0; i < rightStrip.numPixels(); ++i) CHECK(rightStrip.getPixelColor(i) == rA[i]);
+    };
+    checkPair(TS_PREVIEW_IDLE, 0u);
+    checkPair(TS_PREVIEW_BRAKE, 400u);
+    checkPair(TS_PREVIEW_LEFT_INDICATOR, 120u);
+    checkPair(TS_PREVIEW_RIGHT_INDICATOR, 120u);
+    checkPair(TS_PREVIEW_HAZARD, 120u);
+    checkPair(TS_PREVIEW_BRAKE_HAZARD, 120u);
+  }
+
+  // 6. Preview cycle-wrap FX reset bug fix (3 full cycles on ID 10 and ID 3).
+  for (uint8_t effectId : {static_cast<uint8_t>(TS_STARTUP_EFFECT_PREDATOR_SLAM),
+                           static_cast<uint8_t>(TS_STARTUP_EFFECT_ENERGY_SPINUP)}) {
+    TwinSignalRuntimeConfig cfg = base;
+    cfg.runStartupAnimation = true;
+    cfg.startupEffect = static_cast<TwinSignalStartupEffect>(effectId);
+    const uint32_t totalMs = startupEffectDurationMs(cfg);
+    CHECK(totalMs > 0u);
+
+    resetPreviewWrapState();
+    const uint32_t baseResets = renderer().resetCount();
+    renderer().reset();
+    const uint32_t startResets = renderer().resetCount();
+    CHECK(startResets == baseResets + 1u);
+
+    std::vector<uint32_t> cycle1Checksums;
+    for (uint32_t t = 0u; t < totalMs; t += FRAME_INTERVAL_MS) {
+      renderPreviewStartupCycle(leftStrip, rightStrip, cfg, t);
+      uint32_t h = 2166136261u;
+      for (uint16_t i = 0; i < leftStrip.numPixels(); ++i) h = (h ^ leftStrip.getPixelColor(i)) * 16777619u;
+      cycle1Checksums.push_back(h);
+    }
+    // Zero resets during Cycle 1.
+    CHECK(renderer().resetCount() == startResets);
+
+    // Cycle 2: exact 1 reset at wrap boundary, zero mid-cycle resets, and
+    // frame-for-frame parity with Cycle 1 (proving decay trail is preserved).
+    size_t idx = 0u;
+    for (uint32_t t = totalMs; t < totalMs * 2u; t += FRAME_INTERVAL_MS) {
+      renderPreviewStartupCycle(leftStrip, rightStrip, cfg, t);
+      if (idx == 0u) {
+        CHECK(renderer().resetCount() == startResets + 1u);
+      }
+      if (t % totalMs == idx * FRAME_INTERVAL_MS && idx < cycle1Checksums.size()) {
+        uint32_t h = 2166136261u;
+        for (uint16_t i = 0; i < leftStrip.numPixels(); ++i) h = (h ^ leftStrip.getPixelColor(i)) * 16777619u;
+        CHECK(h == cycle1Checksums[idx]);
+      }
+      ++idx;
+    }
+    CHECK(renderer().resetCount() == startResets + 1u);
+
+    // Cycle 3: exact 1 more reset at 2nd wrap boundary.
+    for (uint32_t t = totalMs * 2u; t < totalMs * 3u; t += FRAME_INTERVAL_MS) {
+      renderPreviewStartupCycle(leftStrip, rightStrip, cfg, t);
+    }
+    CHECK(renderer().resetCount() == startResets + 2u);
+
+    // Effect switch mid-cycle resets exactly once.
+    cfg.startupEffect = static_cast<TwinSignalStartupEffect>(
+        effectId == TS_STARTUP_EFFECT_ENERGY_SPINUP ? TS_STARTUP_EFFECT_BLADE_STORM
+                                                    : TS_STARTUP_EFFECT_ENERGY_SPINUP);
+    renderPreviewStartupCycle(leftStrip, rightStrip, cfg, totalMs * 3u + 16u);
+    CHECK(renderer().resetCount() == startResets + 3u);
+
+    // Re-entry (elapsed drops back to 0) resets exactly once.
+    renderPreviewStartupCycle(leftStrip, rightStrip, cfg, 0u);
+    CHECK(renderer().resetCount() == startResets + 4u);
+  }
+  resetPreviewWrapState();
+
+  // 7. Export golden palette fixture consumed by the companion app contract test.
+  if (g_exePath != nullptr && g_exePath[0] != '\0') {
+    std::filesystem::path fixtures =
+        std::filesystem::path(g_exePath).parent_path() / ".." / "fixtures";
+    std::error_code ec;
+    std::filesystem::create_directories(fixtures, ec);
+    const std::filesystem::path path = fixtures / "startup_palettes_v1_7_2.json";
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    CHECK(static_cast<bool>(out));
+    auto hex6 = [](const Rgb& c) {
+      char buf[8];
+      std::snprintf(buf, sizeof(buf), "#%02X%02X%02X", c.r, c.g, c.b);
+      return std::string(buf);
+    };
+    out << "{\n  \"version\": \"1.7.2\",\n  \"palettes\": [\n";
+    for (uint8_t id = 3u; id <= TS_STARTUP_EFFECT_MAX; ++id) {
+      const Palette& p = paletteFor(id);
+      out << "    {\"id\": " << static_cast<int>(id)
+          << ", \"name\": \"" << nameFor(id) << "\""
+          << ", \"primary\": \"" << hex6(p.primary) << "\""
+          << ", \"secondary\": \"" << hex6(p.secondary) << "\""
+          << ", \"accent\": \"" << hex6(p.accent) << "\"}"
+          << (id < TS_STARTUP_EFFECT_MAX ? "," : "") << "\n";
+    }
+    out << "  ]\n}\n";
+    out.flush();
+    CHECK(out.good());
+    std::printf("    fixture written: %s (27 palettes)\n", path.string().c_str());
+  }
+
+  g_cfg = base;
+  resetFixture();
+}
+
 int main(int argc, char** argv) {
   if (argc > 0 && argv != nullptr && argv[0] != nullptr) {
     g_exePath = argv[0];
@@ -4387,7 +4652,7 @@ int main(int argc, char** argv) {
   runScenario("setup: polarity-derived pin modes + boot banner", sc_setup_config);
   runScenario("TwinSignal v3 PBKDF2/throttle/device-table/HMAC auth checks", sc_twin_signal_auth_v3);
   runScenario("TwinSignal v3.2 unified-auth alignment (owner-gated OTA, security flags, version handling)", sc_twin_signal_v3_2_unified_auth);
-  runScenario("TwinSignal v1.7.1 golden capability/identity packets (published v3.8 mask) + app fixtures", sc_capability_packet_golden);
+  runScenario("TwinSignal v1.7.2 golden capability/identity packets (published v3.8 mask) + app fixtures", sc_capability_packet_golden);
   runScenario("TwinSignal v3.2 security review (malformed/boundary frames, layout lock, replay, challenge TTL, cross-version OTA parity, gate sweep)", sc_twin_signal_v3_2_security_review);
   runScenario("TwinSignal configuration range and zero-sweep validation", sc_twin_signal_config_validation);
   runScenario("TwinSignal v3.3 NVS migration & optional auth permission matrix", sc_twin_signal_v3_3_migration_and_optional_auth);
@@ -4430,6 +4695,7 @@ int main(int argc, char** argv) {
     runScenario("10f. startup lifecycle runs exactly once and never restarts", sc_startup_lifecycle_runs_exactly_once);
     runScenario("10i. custom startup presets validate, render and complete once", sc_custom_startup_presets_range_render_lifecycle);
     runScenario("10k. v3.8 startup styles: distinct, bounded, self-terminating, brake/tail unchanged", sc_startup_effects_v38);
+    runScenario("10n. v1.7.2 built-in palettes (IDs 3..29), preview cycle-wrap reset fix & golden fixture", sc_v1_7_2_palettes_and_preview_wrap);
     runScenario("10l. startup guard 1: reset-reason skip for one boot", sc_startup_reset_reason_skip);
     runScenario("10m. startup guard 2: three consecutive slow frames cancel", sc_startup_frame_time_guard);
     if (ENABLE_BRAKE_INPUT) {

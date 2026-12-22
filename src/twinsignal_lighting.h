@@ -538,14 +538,21 @@ constexpr TwinSignalVolley kCustomVolleys[12] = {
 };
 
 inline uint32_t spinUpBackground(uint32_t idle, float p1, float normPos) {
-  const uint32_t deepGlowPeak = Adafruit_NeoPixel::Color(185, 8, 0);
+  const TwinSignalStartupFx::Palette& pal =
+      TwinSignalStartupFx::paletteFor(TS_STARTUP_EFFECT_ENERGY_SPINUP);
+  const uint32_t deepGlowPeak =
+      Adafruit_NeoPixel::Color(pal.primary.r, pal.primary.g, pal.primary.b);
   const float centerWeightedGlow = smoothstep(p1) * (0.78f + 0.22f * (1.0f - normPos));
   return lerpColor(idle, deepGlowPeak, centerWeightedGlow);
 }
 
 inline uint32_t spinUpVolleyBlend(uint32_t background, float p1, float normPos, uint32_t timelineMs) {
-  const uint32_t volleyCoreStart = Adafruit_NeoPixel::Color(255, 22, 4);
-  const uint32_t volleyCorePeak = Adafruit_NeoPixel::Color(255, 64, 18);
+  const TwinSignalStartupFx::Palette& pal =
+      TwinSignalStartupFx::paletteFor(TS_STARTUP_EFFECT_ENERGY_SPINUP);
+  const uint32_t volleyCoreStart =
+      Adafruit_NeoPixel::Color(pal.secondary.r, pal.secondary.g, pal.secondary.b);
+  const uint32_t volleyCorePeak =
+      Adafruit_NeoPixel::Color(pal.accent.r, pal.accent.g, pal.accent.b);
   float volleyAlpha = 0.0f;
   for (const auto& volley : kCustomVolleys) {
     if (timelineMs < volley.startMs || timelineMs >= volley.endMs) continue;
@@ -573,7 +580,10 @@ inline void renderSpinUpStrip(Adafruit_NeoPixel& strip, const TwinSignalRuntimeC
   const uint16_t count = strip.numPixels();
   if (count == 0u) return;
   const uint32_t idle = tailNeoColor(cfg);
-  const uint32_t deepGlowPeak = Adafruit_NeoPixel::Color(185, 8, 0);
+  const TwinSignalStartupFx::Palette& pal =
+      TwinSignalStartupFx::paletteFor(TS_STARTUP_EFFECT_ENERGY_SPINUP);
+  const uint32_t deepGlowPeak =
+      Adafruit_NeoPixel::Color(pal.primary.r, pal.primary.g, pal.primary.b);
   const float p1 = smoothstep(clamp01(static_cast<float>(timelineMs) / 3900.0f));
   for (uint16_t i = 0; i < count; ++i) {
     const float normPos = (count > 1u) ? static_cast<float>(i) / static_cast<float>(count - 1u) : 0.0f;
@@ -724,6 +734,22 @@ inline void renderStartupFrame(uint32_t nowMs) {
   renderTimedStartupFrame(leftStrip, rightStrip, g_cfg, elapsed);
 }
 
+struct PreviewWrapState {
+  uint32_t loopIndex = 0u;
+  uint32_t lastElapsedMs = 0u;
+  uint8_t effect = 0xFFu;
+  bool valid = false;
+};
+
+inline PreviewWrapState& previewWrapState() {
+  static PreviewWrapState state;
+  return state;
+}
+
+inline void resetPreviewWrapState() {
+  previewWrapState() = PreviewWrapState{};
+}
+
 inline void renderPreviewStartupCycle(Adafruit_NeoPixel& left, Adafruit_NeoPixel& right,
                                       const TwinSignalRuntimeConfig& cfg, uint32_t elapsedMs) {
   if (!cfg.runStartupAnimation) {
@@ -733,11 +759,23 @@ inline void renderPreviewStartupCycle(Adafruit_NeoPixel& left, Adafruit_NeoPixel
     return;
   }
   if (cfg.startupEffect > TS_STARTUP_EFFECT_PULSE_WAVE) {
-    // Timed styles: replay the full effect duration on the strip. The FX
-    // accumulators restart at each wrap so the preview loop is repeatable.
+    // Timed styles: replay the full effect duration on the strip. Reset the FX
+    // accumulators only on a cycle-wrap boundary, effect switch, or re-entry
+    // (fixes v1.7.1 bug where `cycle < elapsedMs` reset every frame after loop 1).
     const uint32_t totalMs = startupEffectDurationMs(cfg);
     const uint32_t cycle = totalMs > 0u ? (elapsedMs % totalMs) : 0u;
-    if (cycle < elapsedMs) TwinSignalStartupFx::renderer().reset();
+    const uint32_t loopIndex = totalMs > 0u ? (elapsedMs / totalMs) : 0u;
+    PreviewWrapState& wrap = previewWrapState();
+    const bool effectChanged = wrap.valid && wrap.effect != cfg.startupEffect;
+    const bool restarted = wrap.valid && elapsedMs < wrap.lastElapsedMs;
+    const bool wrapped = wrap.valid && loopIndex != wrap.loopIndex;
+    if (effectChanged || restarted || wrapped) {
+      TwinSignalStartupFx::renderer().reset();
+    }
+    wrap.loopIndex = loopIndex;
+    wrap.lastElapsedMs = elapsedMs;
+    wrap.effect = cfg.startupEffect;
+    wrap.valid = true;
     renderTimedStartupFrame(left, right, cfg, cycle);
     return;
   }
